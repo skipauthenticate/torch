@@ -553,17 +553,28 @@ void launch_gemm(const GemmArgs& a, cudaStream_t stream) {
 // staged by the block, two stages) each warp takes 16 rows x 2 of the 4 n-tiles, runs their units in the butterfly's
 // depth-first order (lanes 0, 16, 8, 24, ...: bitrev5) and folds each finished pair into the tree at once, as
 // gemm_bf16_kernel folds its passes: no tree through shared memory. Measured (Orin, 2026-11-14) against gemm_kernel on
-// the experts' IQ4_NL down projections of a 4,096-token prompt: 1,115 -> 707 ms.
-constexpr int kShortUnits = 20, kShortRows = 128, kShortThreads = 512, kShortTilesN = 2;  // n-tiles a warp
-constexpr int kShortActQ = kShortUnits * 32 * 32, kShortActD = kShortUnits * 32 * 4;
-constexpr int kShortStage = kShortActQ + kShortActD + kShortUnits * 32 * 2;
-template <Type T>
-__host__ __device__ constexpr int short_pitch() {  // a row's raw run, 16-byte aligned with its offset kept
-    return ((kShortUnits + Fmt<T>::kUnits - 1) / Fmt<T>::kUnits * Fmt<T>::kBytes + 15 + 15) / 16 * 16 + 16;
+// the experts' IQ4_NL down projections of a 4,096-token prompt: 1,115 -> 707 ms; Qwen4's Q6_K ones (K = 512),
+// 2026-12-04: 724 -> 590 ms. kU is the most units an instantiation takes: 20 (K = 640) for IQ4_NL and Q2_0, 16 (K =
+// 512) for Q4_K, Q5_K, Q6_K and Q8_0, whose raw rows of 20 units would not fit the shared memory (kShortMax).
+constexpr int kShortRows = 128, kShortThreads = 512, kShortTilesN = 2;  // n-tiles a warp
+__host__ __device__ constexpr int short_act_q(int units) {
+    return units * 32 * 32;
 }
-template <Type T>
+__host__ __device__ constexpr int short_act_d(int units) {
+    return units * 32 * 4;
+}
+__host__ __device__ constexpr int short_stage(int units) {
+    return short_act_q(units) + short_act_d(units) + units * 32 * 2;
+}
+template <Type T, int kU>
+__host__ __device__ constexpr int short_pitch() {  // a row's raw run, 16-byte aligned with its offset kept
+    return ((kU + Fmt<T>::kUnits - 1) / Fmt<T>::kUnits * Fmt<T>::kBytes + 15 + 15) / 16 * 16 + 16;
+}
+template <Type T, int kU>
 constexpr int kShortShared =
-    kShortRows / 16 * kShortUnits * 640 + std::max(2 * kShortStage, kShortRows* short_pitch<T>());
+    kShortRows / 16 * kU * 640 + std::max(2 * short_stage(kU), kShortRows* short_pitch<T, kU>());
+template <Type T>
+constexpr int kShortMax = T == Type::IQ4_NL || T == Type::Q2_0 ? 20 : 16;
 
 template <int L>
 __device__ __forceinline__ void short_fold(float (&node)[5][kShortTilesN][4], float (&s)[kShortTilesN][4]) {
@@ -582,10 +593,12 @@ __device__ __forceinline__ void short_fold(float (&node)[5][kShortTilesN][4], fl
         }
 }
 
-template <Type T>
+template <Type T, int kU>
 __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a) {
     using F = Fmt<T>;
-    constexpr int kPitch = short_pitch<T>(), kRawChunks = kPitch / 16, kTiles = kShortRows / 16;
+    constexpr int kPitch = short_pitch<T, kU>(), kRawChunks = kPitch / 16, kTiles = kShortRows / 16;
+    constexpr int kShortUnits = kU, kShortActQ = short_act_q(kU), kShortActD = short_act_d(kU);
+    constexpr int kShortStage = short_stage(kU);
     extern __shared__ uint4 smem[];
     uint8_t* const frags = reinterpret_cast<uint8_t*>(smem);   // [tile][unit][32 lanes][16 B]
     uint8_t* const recs = frags + kTiles * kShortUnits * 512;  // [tile][unit][8 g][16 B]
@@ -732,21 +745,24 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
     }
 }
 
-// K <= 640 in IQ4_NL or Q2_0 with whole 128-row items: gemm_short_kernel, one block an SM.
+// Whole 128-row items of K <= 640 in IQ4_NL or Q2_0, or K <= 512 in Q4_K, Q5_K, Q6_K or Q8_0: gemm_short_kernel, one
+// block an SM.
 template <Type T>
 bool launch_short(const GemmArgs& a, cudaStream_t stream) {
-    if constexpr (T != Type::IQ4_NL && T != Type::Q2_0) {
+    if constexpr (T != Type::IQ4_NL && T != Type::Q2_0 && T != Type::Q4_K && T != Type::Q5_K && T != Type::Q6_K &&
+                  T != Type::Q8_0) {
         return false;
     } else {
-        if (a.units > kShortUnits || a.rows % kShortRows != 0)
+        constexpr int kU = kShortMax<T>;
+        if (a.units > kU || a.rows % kShortRows != 0)
             return false;
         static int sms = 0;
         if (sms == 0) {
-            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  kShortShared<T>));
+            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<T, kU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kShortShared<T, kU>));
             TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         }
-        gemm_short_kernel<T><<<sms, kShortThreads, kShortShared<T>, stream>>>(a);
+        gemm_short_kernel<T, kU><<<sms, kShortThreads, kShortShared<T, kU>, stream>>>(a);
         return true;
     }
 }

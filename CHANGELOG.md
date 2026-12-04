@@ -15,10 +15,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
     and the shared expert's Q8_0 gate and up run with their SwiGLU in one.
   - The draft head takes the first 40,960 rows of the Qwen4 file's vocabulary instead of 81,920, since its Q8_0 rows
     are read at every draft step. The server's head takes as many rows as the shipped list has, at most 81,920.
-- Faster Qwen4-35B-A3B prompts: 1.0 s less for a 4,107-token prompt (5.6-7.0 s against 6.6-8.0 s on the race
-  prompts at a 262,144-token context), with the same results. `gemm_q8` takes row counts that are not a multiple of 16
-  (its last tile repeats the last row and stores only the real ones), so each mixer's 4 inject rows run in one launch
-  per chunk instead of one per 8 columns, and they share the down projection's quantized, re-laid input.
+- Faster Qwen4-35B-A3B prompts, with the same results: 5.4-6.8 s for the 4,107-token race prompts at a 262,144-token
+  context, against 6.6-8.0 s.
+  - `gemm_q8` takes row counts that are not a multiple of 16 (its last tile repeats the last row and stores only the
+    real ones), so each mixer's 4 inject rows run in one launch per chunk instead of one per 8 columns, and they share
+    the down projection's quantized, re-laid input.
+  - The short-row kernel (K up to 640, one tree per warp) also takes K up to 512 in Q4_K, Q5_K, Q6_K and Q8_0: the
+    experts' down projections, the shared expert's and the mixers' up rows.
 - `torch_bench_kernels` times Qwen4's rank-256 mixer up projections as the engine runs them.
 
 ## [0.6.0] - 2026-12-04
