@@ -5,6 +5,18 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Faster Qwen4-35B-A3B decoding, with the same tokens. On the Jetson AGX Orin with the nine 4,107-token race prompts,
+  UD-Q6_K_XL decodes 53.8 tok/s on code review (0.6.0: 51.5), 53.7 on prose (51.3) and 115.2 on repetition (109.4),
+  and 38.3 tok/s one token at a time (36.4):
+  - The mixers' up projection and collapse share one launch at rank 256 too, as they did at Qwen3.8's 320.
+  - Q8_0 matrices that read one input share a launch (DeltaNet's qkv, gate, beta and alpha; attention's q, k and v),
+    and the shared expert's Q8_0 gate and up run with their SwiGLU in one.
+  - The draft head takes the first 40,960 rows of the Qwen4 file's vocabulary instead of 81,920, since its Q8_0 rows
+    are read at every draft step. The server's head takes as many rows as the shipped list has, at most 81,920.
+- `torch_bench_kernels` times Qwen4's rank-256 mixer up projections as the engine runs them.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

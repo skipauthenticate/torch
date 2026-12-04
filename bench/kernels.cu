@@ -493,7 +493,8 @@ std::vector<Matvec> matvec_cases(const gguf::File& file, const model::Config& cf
                 }
                 m.silu_scale = 1.0f / static_cast<float>(cfg.hc);
                 add_case(m);
-            } else if (type == Type::Q8_0 && mixer_up && cfg.hc == 4 && cols == 320 && rows % (32 * cfg.hc) == 0) {
+            } else if (type == Type::Q8_0 && mixer_up && cfg.hc == 4 && (cols == 320 || cols == 256) &&
+                       rows % (32 * cfg.hc) == 0) {
                 Matvec m{"mixer_up_q8", name, type, rows, cols, false};
                 m.collapse_hc = cfg.hc;
                 m.quantizes = false;
@@ -569,7 +570,7 @@ Row time_matrix(const Matvec& c, cudaStream_t stream, Rng& rng) {
         row.us = time_graph(stream, launches, [&](int i) {
             const uint8_t* w = weights.device() + stride * (static_cast<uint64_t>(i) % copies);
             if (c.type == Type::Q8_0)
-                kernels::mixer_up_q8(w, n, x.get(), xn.get(), mixed.get(), q8.get(), T, stream);
+                kernels::mixer_up_q8(w, n, c.cols, x.get(), xn.get(), mixed.get(), q8.get(), T, stream);
             else
                 kernels::gemv_bf16_collapse(w, n, c.collapse_hc, c.cols, x.get(), xn.get(), mixed.get(), q8.get(),
                                             stream, T);

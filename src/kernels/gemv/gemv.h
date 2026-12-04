@@ -65,10 +65,10 @@ struct Q8Part {
     float* y;
 };
 
-// True for the formats a group launch takes: Q4_K, Q5_K, Q6_K and IQ4_XS, the projections that share an input.
+// True for the formats a group launch takes: Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS, the projections that share an input.
 bool gemv_q8_groups(Type type);
 
-// Up to 3 dense matrices of one width that read the same activations, in one launch, each row bitwise as gemv_q8
+// Up to 4 dense matrices of one width that read the same activations, in one launch, each row bitwise as gemv_q8
 // computes it: parts[i].y = W_i x. With `swiglu` (2 parts of equal rows, gate then up): parts[0].y = silu(W_0 x) *
 // (W_1 x), bitwise as swiglu (kernels/moe) of the two products. Every part's format must pass gemv_q8_groups.
 void gemv_q8_group(const Q8Part* parts, int count, int cols, const BlockQ8* x, bool swiglu, cudaStream_t stream,
@@ -101,10 +101,11 @@ constexpr bool mixer_down_q8_fuses(int columns, bool inject) {
 void mixer_down_q8(const uint8_t* w, const uint8_t* inject, int rows, int inject_rows, int cols, const BlockQ8* xq,
                    const float* x, float* low, float* skip, float scale, int columns, cudaStream_t stream);
 
-// A Q8_0 mixer with 320 input values and four streams of n values (n divisible by 32). Quantizes the input and
-// collapses its projected streams into mixed and its Q8 blocks. Supports one to eight columns.
-void mixer_up_q8(const uint8_t* w, int n, const float* low, const float* xn, float* mixed, BlockQ8* q8, int columns,
-                 cudaStream_t stream);
+// A Q8_0 mixer up projection of `cols` input values (320 or 256: the mixer's rank) and four streams of n values (n
+// divisible by 32). Quantizes the input and collapses its projected streams into mixed and its Q8 blocks, bitwise
+// gemv_q8 and hc_collapse. Supports one to eight columns.
+void mixer_up_q8(const uint8_t* w, int n, int cols, const float* low, const float* xn, float* mixed, BlockQ8* q8,
+                 int columns, cudaStream_t stream);
 
 // Routed experts. For each slot s < slots, W_s = table[s] (a device-readable pointer table, so a resident expert and
 // one read into a staging slot run the same code) and x_s = x + s * x_stride blocks:
