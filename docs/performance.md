@@ -296,8 +296,10 @@ int8 tensor cores, so the flag changes little there.
 The release figures for UD-Q6_K_XL use the nine 4,096-token server prompts of the release benchmark rendered with
 Qwen4's template (4,107 tokens each: it adds a system line for thinking off), in one `torch run` process with a
 262,144-token context and F16 KV: decode 51.5 tok/s on code review, 51.3 on prose and 109.4 on repetition (medians;
-48.3 to 109.5 over the nine requests), 36.4 tok/s one token at a time, the prompt in 6.6 to 8.0 s. Every request
-generated the same ids with speculation on and off.
+48.3 to 109.5 over the nine requests), 36.4 tok/s one token at a time. Every request generated the same ids with
+speculation on and off. The prompt, read with the draft layer as the server reads it (in a separate session the same
+day, one generated token): 7.0 s on code review and 8.0 s on prose and repetition by default, 6.8 and 7.8 s with
+`--fast-prefill` (medians of three; 587 and 604 tokens/s at best). Without the draft layer it takes 0.2-0.3 s less.
 
 ## Measured so far
 
