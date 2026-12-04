@@ -30,7 +30,10 @@ UNSUPPORTED = {
     "audio": "Audio output is not supported by this server.",
     "prediction": "Predicted outputs are not supported by this server.",
 }
-EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+# A request's reasoning effort in the chat template's names, closest first: the first one the template takes is used
+# (Qwen3.8-Flash-Next's take low, medium and xhigh, and high as xhigh; Qwen4-35B-A3B's low, high and xhigh).
+EFFORT = {"minimal": ("low",), "low": ("low",), "medium": ("medium", "high", "xhigh"), "high": ("high", "xhigh"),
+          "xhigh": ("xhigh",)}
 
 
 class RequestError(Exception):
@@ -373,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         kwargs = body.get("chat_template_kwargs") or {}
         if isinstance(kwargs, dict) and isinstance(kwargs.get("enable_thinking"), bool):
             thinking = kwargs["enable_thinking"]
-        template_effort = EFFORT.get(effort) if thinking and effort else None
+        template_effort = s.chat.effort(EFFORT[effort]) if thinking and effort else None
         try:
             ids, stable = s.chat.prompt(rendered, thinking, template_effort, tools)
         except ChatError as e:

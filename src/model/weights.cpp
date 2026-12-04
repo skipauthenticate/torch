@@ -3,9 +3,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/cuda_check.h"
@@ -58,6 +61,21 @@ public:
         return {type, static_cast<int>(rows), static_cast<int>(cols), data};
     }
 
+    // Two matrices that read the same input, stored as two tensors or as one merged [a | b] tensor (the rows of a, then
+    // the rows of b; Qwen4's files merge the DeltaNet qkv and gate, beta and alpha, and each mixer's down and inject
+    // rows). Merged halves are views of its rows, so nothing is copied and each half computes what it would alone.
+    std::pair<Matrix, Matrix> matrices(const std::string& merged, const std::string& a, const std::string& b,
+                                       int64_t cols, int64_t rows_a, int64_t rows_b) {
+        if (f_.tensor(merged) == nullptr)
+            return {matrix(a, cols, rows_a), matrix(b, cols, rows_b)};
+        const Matrix m = matrix(merged, cols, rows_a + rows_b);
+        Matrix first = m, second = m;
+        first.rows = static_cast<int>(rows_a);
+        second.rows = static_cast<int>(rows_b);
+        second.data = m.data ? m.data + m.row_bytes() * static_cast<uint64_t>(rows_a) : nullptr;
+        return {first, second};
+    }
+
     const float* vector(const std::string& name, std::initializer_list<int64_t> shape) {
         const gguf::TensorInfo& t = tensor(name, shape);
         const int64_t n = t.elements();
@@ -74,11 +92,12 @@ public:
         return out;
     }
 
-    // A [cols, rows, n_expert] tensor: its layout only; runtime::ExpertStore reads the experts.
-    ExpertTensor experts(const std::string& name, int64_t cols, int64_t rows) {
+    // A [cols, rows, n_expert] tensor: its layout only; runtime::ExpertStore reads the experts. `bf16`: the draft
+    // layer also takes BF16 experts, which it quantizes at load (DraftWeights).
+    ExpertTensor experts(const std::string& name, int64_t cols, int64_t rows, bool bf16 = false) {
         const gguf::TensorInfo& t = tensor(name, {cols, rows, n_expert_});
         const Type type = static_cast<Type>(t.type);
-        if (!kernels::gemv_q8_supports(type))
+        if (!kernels::gemv_q8_supports(type) && !(bf16 && type == Type::BF16))
             throw Error("Expert tensor " + name + " is " + std::string(type_info(t.type)->name) +
                         ", which the expert kernels do not read; use the supported model file.");
         return {type, static_cast<int>(rows), static_cast<int>(cols), t.slice_bytes(), f_.data_offset() + t.offset};
@@ -140,19 +159,19 @@ void bind_layer(WeightLoader& w, const Config& c, const std::string& b, Layer& L
     const int64_t QK = int64_t{c.ssm_k_heads} * c.ssm_head_dim, V = int64_t{c.ssm_v_heads} * c.ssm_head_dim;
     const int64_t D = c.head_dim, KV = int64_t{c.n_head_kv} * D;
     L.hc_attn_norm = w.vector(b + "hc_attn_norm.weight", {HCD});
-    L.hc_attn_down = w.matrix(b + "hc_attn_down.weight", HCD, LR);
+    std::tie(L.hc_attn_down, L.hc_attn_inject) = w.matrices(b + "hc_attn_down_inject.weight", b + "hc_attn_down.weight",
+                                                            b + "hc_attn_inject.weight", HCD, LR, c.hc);
     L.hc_attn_up = w.matrix(b + "hc_attn_up.weight", LR, HCD);
-    L.hc_attn_inject = w.matrix(b + "hc_attn_inject.weight", HCD, c.hc);
     L.hc_ffn_norm = w.vector(b + "hc_ffn_norm.weight", {HCD});
-    L.hc_ffn_down = w.matrix(b + "hc_ffn_down.weight", HCD, LR);
+    std::tie(L.hc_ffn_down, L.hc_ffn_inject) = w.matrices(b + "hc_ffn_down_inject.weight", b + "hc_ffn_down.weight",
+                                                          b + "hc_ffn_inject.weight", HCD, LR, c.hc);
     L.hc_ffn_up = w.matrix(b + "hc_ffn_up.weight", LR, HCD);
-    L.hc_ffn_inject = w.matrix(b + "hc_ffn_inject.weight", HCD, c.hc);
 
     if (L.recurrent) {
-        L.qkv = w.matrix(b + "attn_qkv.weight", E, 2 * QK + V);
-        L.z = w.matrix(b + "attn_gate.weight", E, V);
-        L.beta = w.matrix(b + "ssm_beta.weight", E, c.ssm_v_heads);
-        L.alpha = w.matrix(b + "ssm_alpha.weight", E, c.ssm_v_heads);
+        std::tie(L.qkv, L.z) =
+            w.matrices(b + "attn_qkv_gate.weight", b + "attn_qkv.weight", b + "attn_gate.weight", E, 2 * QK + V, V);
+        std::tie(L.beta, L.alpha) = w.matrices(b + "ssm_beta_alpha.weight", b + "ssm_beta.weight",
+                                               b + "ssm_alpha.weight", E, c.ssm_v_heads, c.ssm_v_heads);
         L.conv = w.vector(b + "ssm_conv1d.weight", {c.ssm_conv, c.conv_channels()});
         L.dt_bias = w.vector(b + "ssm_dt.bias", {c.ssm_v_heads});
         L.a = w.vector(b + "ssm_a", {c.ssm_v_heads});
@@ -172,9 +191,10 @@ void bind_layer(WeightLoader& w, const Config& c, const std::string& b, Layer& L
     L.shared_gate = w.matrix(b + "ffn_gate_shexp.weight", E, c.n_ff_shared);
     L.shared_up = w.matrix(b + "ffn_up_shexp.weight", E, c.n_ff_shared);
     L.shared_down = w.matrix(b + "ffn_down_shexp.weight", c.n_ff_shared, E);
-    L.gate_exps = w.experts(b + "ffn_gate_exps.weight", E, c.n_ff_expert);
-    L.up_exps = w.experts(b + "ffn_up_exps.weight", E, c.n_ff_expert);
-    L.down_exps = w.experts(b + "ffn_down_exps.weight", c.n_ff_expert, E);
+    const bool draft = !L.recurrent && b == "blk." + std::to_string(c.n_layer) + ".";
+    L.gate_exps = w.experts(b + "ffn_gate_exps.weight", E, c.n_ff_expert, draft);
+    L.up_exps = w.experts(b + "ffn_up_exps.weight", E, c.n_ff_expert, draft);
+    L.down_exps = w.experts(b + "ffn_down_exps.weight", c.n_ff_expert, E, draft);
     if (L.gate_exps.type != L.up_exps.type)
         throw Error("The tensors " + b +
                     "ffn_gate_exps and ffn_up_exps are stored in different formats; use the "
@@ -237,6 +257,46 @@ uint8_t* load_arena(const gguf::File& f, const runtime::DirectFile& file, runtim
         throw;
     }
     return static_cast<uint8_t*>(arena);
+}
+
+// F32 to F16 bits, rounded to nearest even (finite inputs; a Q8_0 scale is max|x| / 127).
+uint16_t f32_to_fp16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const auto sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+    x &= 0x7fffffffu;
+    if (x >= 0x477ff000u)  // 65,520 and above round to infinity
+        return sign | 0x7c00u;
+    if (x < 0x38800000u) {  // below 2^-14: a subnormal F16, in units of 2^-24
+        float a;
+        std::memcpy(&a, &x, 4);
+        return sign | static_cast<uint16_t>(std::nearbyint(a * 16777216.0f));
+    }
+    x += 0xfffu + ((x >> 13) & 1u);
+    return sign | static_cast<uint16_t>((x - 0x38000000u) >> 13);
+}
+
+// The draft layer's BF16 experts (Qwen4's UD-Q8_K_XL file) quantized to Q8_0 in place, as the format's reference
+// quantizer does (d = max|x| / 127 stored as F16, q = round(x / d)), so the expert kernels read them. The draft only
+// proposes tokens that the trunk verifies, so its precision moves the acceptance rate, never the output. Block b reads
+// bytes [64b, 64b + 64) before writing [34b, 34b + 34), which overlaps only blocks already read.
+void bf16_experts_to_q8_0(uint8_t* data, ExpertTensor& t, int n_expert) {
+    const int64_t blocks = int64_t{t.rows} * t.cols / 32 * n_expert;
+    for (int64_t b = 0; b < blocks; ++b) {
+        float x[32], amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            x[i] = bf16_to_f32(load_u16(data + 2 * (32 * b + i)));
+            amax = std::max(amax, std::fabs(x[i]));
+        }
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* out = data + 34 * b;
+        const uint16_t h = f32_to_fp16(d);
+        std::memcpy(out, &h, 2);
+        for (int i = 0; i < 32; ++i)
+            out[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(std::lround(x[i] * id)));
+    }
+    t.type = Type::Q8_0;
+    t.slice_bytes = static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols / 32) * 34;
 }
 
 }  // namespace
@@ -322,6 +382,11 @@ DraftWeights::DraftWeights(const Config& config, const gguf::File& draft, const 
             "The draft file has no qwen4exp.nextn_predict_layers = 1, so it is not a draft-layer file; build "
             "one with tools/make_draft.py.");
     arena_ = load_arena(draft, file, pool, config.n_expert, arena_bytes_, [&](WeightLoader& w) { bind(w, config); });
+    for (auto [data, t] : {std::pair{gate_exps, &layer.gate_exps}, std::pair{up_exps, &layer.up_exps},
+                           std::pair{down_exps, &layer.down_exps}}) {
+        if (t->type == Type::BF16)
+            bf16_experts_to_q8_0(const_cast<uint8_t*>(data), *t, config.n_expert);
+    }
     // eh_proj's rows are [fc_embedding row | fc_hidden row]: split them into two matrices, in place.
     const uint64_t half = torch::row_bytes(*type_info(static_cast<uint32_t>(eh_proj.type)), config.n_embd);
     if (2 * half != eh_proj.row_bytes())

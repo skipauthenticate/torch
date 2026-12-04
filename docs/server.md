@@ -21,6 +21,20 @@ a time without a draft file) and the draft head's 81,920-row vocabulary; `--plac
 The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident after each window) defaults to 128 and `--prefill` to 4,096. A window whose
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
 turns that off (and `--lend-kv` does).
+
+**Qwen4-35B-A3B.** Its draft layer is in shard 1, so `--draft` names the model's shard 1 too:
+
+```sh
+PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
+  --library build/libtorch_engine.so --torch-bin build/torch \
+  --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --draft Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+```
+
+Its calibration (`calibration/85a51187-Qwen4-UD-Q6_K_XL/`) is a draft vocabulary only: every expert stays resident, so
+there is no placement. Its chat template names the reasoning efforts low, high (its default) and xhigh: the server
+sends `minimal` and `low` as low, `medium` and `high` as high, `xhigh` as xhigh, and `none` turns thinking off. Its
+tokenizer marks `<think>`, `<tool_call>` and the other tags as special, so a malformed tool call that comes back as
+`content` comes back without its tags.
 `python -m torch_server --help` lists every option.
 
 `--fast-prefill` (off by default) runs the prompt's BF16 products on the Orin's tensor cores with the activations

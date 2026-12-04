@@ -17,8 +17,10 @@ class Calibration(unittest.TestCase):
         for shard1, folder in CALIBRATIONS.items():
             path = calibration_for(f"/models/{shard1}")
             self.assertEqual(path, ROOT / "calibration" / folder)
-            for name in ("calib-g.txt", "calib-g-spec.txt", "draft-vocab.txt"):
-                self.assertTrue((path / name).is_file(), f"{folder}/{name}")
+            self.assertTrue((path / "draft-vocab.txt").is_file(), f"{folder}/draft-vocab.txt")
+            # both placements or none (a file whose experts all stay resident has nothing to place)
+            placements = [(path / name).is_file() for name in ("calib-g.txt", "calib-g-spec.txt")]
+            self.assertIn(placements, ([True, True], [False, False]), folder)
 
     def test_other_files_have_none(self):
         self.assertIsNone(calibration_for("/models/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"))

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "server"))
 from torch_server import engine as E  # noqa: E402
 from torch_server.chat import END_THINK, Chat, Output, common_prefix  # noqa: E402
-from torch_server.http import Server  # noqa: E402
+from torch_server.http import EFFORT, Server  # noqa: E402
 
 LIBRARY = os.environ.get("TORCH_ENGINE_LIBRARY", "")
 TOKENIZER = os.environ.get("TORCH_TOKENIZER_DIR", "")
@@ -111,6 +111,39 @@ class Options(unittest.TestCase):
         STUB.torch_engine_close(handle)
         o.struct_size = E.Options.fast_prefill.offset - 4
         self.assertNotEqual(STUB.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error)), E.OK)
+
+
+class Templates(unittest.TestCase):
+    def test_generation_blocks(self):
+        # Qwen4's template marks assistant text with {% generation %} for training masks: it renders as its body.
+        folder = Path(tempfile.mkdtemp())
+        (folder / "tokenizer.json").write_bytes((Path(TOKENIZER) / "tokenizer.json").read_bytes())
+        (folder / "chat_template.jinja").write_text(  # newlines as expressions: {%- trims literal ones
+            "{%- for m in messages -%}{{ '<|im_start|>' + m.role + '\\n' }}{%- if m.role == 'assistant' -%}"
+            "{%- generation -%}{{ m.content + '<|im_end|>' }}{%- endgeneration -%}{%- else -%}"
+            "{{ m.content + '<|im_end|>' }}{%- endif -%}{{ '\\n' }}{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\\n' }}{%- endif -%}")
+        chat = Chat(folder)
+        messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+        self.assertEqual(chat.render(messages, False, None, True),
+                         "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n"
+                         "<|im_start|>assistant\n")
+
+    def test_efforts_in_the_template_names(self):
+        # A template with Qwen4's levels (low, high, xhigh): medium takes the next one up, high stays high.
+        folder = Path(tempfile.mkdtemp())
+        (folder / "tokenizer.json").write_bytes((Path(TOKENIZER) / "tokenizer.json").read_bytes())
+        (folder / "chat_template.jinja").write_text(
+            "{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+            "{{- raise_exception('Unexpected reasoning effort') -}}{%- endif -%}{{ messages[0].content }}")
+        chat = Chat(folder)
+        self.assertEqual(chat.efforts, {"low", "high", "xhigh"})
+        self.assertEqual(chat.effort(EFFORT["medium"]), "high")
+        self.assertEqual(chat.effort(EFFORT["high"]), "high")
+        self.assertEqual(chat.effort(EFFORT["minimal"]), "low")
+        # The exported template's own levels; Qwen3.8-Flash-Next's reads high as xhigh, so its prompts are unchanged.
+        if "medium" in CHAT.efforts:
+            self.assertEqual(CHAT.prompt(USER, True, CHAT.effort(EFFORT["high"])), CHAT.prompt(USER, True, "xhigh"))
 
 
 class Prefixes(unittest.TestCase):

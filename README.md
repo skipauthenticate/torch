@@ -1,7 +1,7 @@
 <h1 align="center">Torch</h1>
 
 <h3 align="center">A fast, exact local LLM engine for the NVIDIA Jetson.</h3>
-<p align="center">Qwen3.8-Flash-Next on the Jetson AGX Orin 64 GB, offline, with an OpenAI-compatible API.</p>
+<p align="center">Qwen4-35B-A3B and Qwen3.8-Flash-Next on the Jetson AGX Orin 64 GB, offline, with an OpenAI-compatible API.</p>
 
 <p align="center">
   <a href="#speed">Speed</a> · <a href="#install"><b>Install</b></a> · <a href="#use-it">Use it</a> ·
@@ -14,8 +14,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-**Free, open source, and built for one board.** Torch runs Qwen3.8-Flash-Next, a large mixture-of-experts LLM,
-locally on an NVIDIA Jetson AGX Orin 64 GB with its full 262,144-token context. It serves the model over an
+**Free, open source, and built for one board.** Torch runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, mixture-of-experts
+LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with their full 262,144-token context. It serves the model over an
 OpenAI-compatible chat API, so your apps, agents and coding tools get a private, offline LLM at the edge. Every CUDA
 kernel and default is tuned for this one device, and the output is exactly what the GGUF model file computes:
 speculative decoding changes the speed, never the tokens.
@@ -26,12 +26,18 @@ Jetson AGX Orin 64 GB, full 262K context, 4,096-token prompts, 256-token answers
 
 | Model file | Output | Prompt (4K) | Prompt (4K), `--fast-prefill` |
 | --- | ---: | ---: | ---: |
-| IQ3_S (default) | 33.2 to 70.2 tokens/s | 285 to 304 tokens/s | 358 to 391 tokens/s |
-| UD-IQ3_XXS | 33.9 to 69.5 tokens/s | 323 to 350 tokens/s | 337 to 365 tokens/s |
+| Qwen4-35B-A3B UD-Q6_K_XL | 48.3 to 109.5 tokens/s | 513 to 622 tokens/s | about the same |
+| Qwen3.8-Flash-Next IQ3_S (default) | 33.2 to 70.2 tokens/s | 285 to 304 tokens/s | 358 to 391 tokens/s |
+| Qwen3.8-Flash-Next UD-IQ3_XXS | 33.9 to 69.5 tokens/s | 323 to 350 tokens/s | 337 to 365 tokens/s |
 
-A 4,096-token prompt is the wait before the first answer token: 11.7-14.4 s by default; with `--fast-prefill`,
-10.5-11.4 s on IQ3_S and 11.2-12.2 s on UD-IQ3_XXS. With `--prefix-memory-gib 2`, a new conversation that shares a
-2,073-token system prompt and tools starts answering in 2.3 s instead of 8.7 s.
+Qwen4-35B-A3B keeps all its experts in memory (28.3 GiB) and drafts with its own multi-token-prediction layer; its row
+was measured with `torch run` on the same nine prompts rendered with its chat template
+([performance](docs/performance.md#qwen4-35b-a3b)).
+
+A 4,096-token prompt is the wait before the first answer token: 6.6-8.0 s on Qwen4-35B-A3B; on Qwen3.8-Flash-Next
+11.7-14.4 s by default, and with `--fast-prefill` 10.5-11.4 s on IQ3_S and 11.2-12.2 s on UD-IQ3_XXS. With
+`--prefix-memory-gib 2`, a new conversation that shares a 2,073-token system prompt and tools starts answering in 2.3 s
+instead of 8.7 s.
 
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)
 
@@ -63,7 +69,8 @@ builds the model's draft layer on your machine. It shows the model licenses and 
 anything is downloaded. A run from scratch takes about 20 minutes plus the download, and you can run it again at any
 time: it resumes where it stopped. Read the script first; don't pipe it from the network into a shell.
 
-For the UD-IQ3_XXS file instead of the default, run `scripts/install.sh --quant UD-IQ3_XXS`
+For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (52.2 GB, no draft layer to build). For
+Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run `scripts/install.sh --quant UD-IQ3_XXS`
 ([model files](docs/model-files.md)).
 
 [Install guide](docs/install.md) · [Model files and checksums](docs/model-files.md) · [Uninstall](docs/install.md#uninstalling)
@@ -103,7 +110,7 @@ For scripts and C programs there is also `torch run` and a small C API (`include
 
 | Supported hardware | Needs |
 | --- | --- |
-| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), about 85 GB of free NVMe space |
+| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), about 85 GB of free NVMe space (55 GB for Qwen4-35B-A3B) |
 
 That is the only device. Supporting one board is what lets every kernel, memory decision and default fit the Orin's
 unified memory, small L2 cache and 16 streaming multiprocessors.

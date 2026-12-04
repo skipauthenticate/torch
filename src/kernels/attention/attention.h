@@ -5,7 +5,7 @@
 // The KV cache is [max_ctx][kv_heads * 256] F16 for keys and again for values; row p holds position p.
 //
 // Parity test: tests/parity/attention_test.cpp. Bytes moved by attention_decode: the K and V rows 0..*pos once
-// (2 * (pos + 1) * kv_heads * 256 * 2 bytes; the 12 query heads of a KV head share one read), plus the scratch the
+// (2 * (pos + 1) * kv_heads * 256 * 2 bytes; the 8 or 12 query heads of a KV head share one read), plus the scratch the
 // two passes write and read (heads * chunks * 258 floats at most).
 #pragma once
 
@@ -45,12 +45,12 @@ int64_t attention_scratch_floats(int heads, int max_ctx, int columns);
 // Dense causal attention of the window's queries: column t (1 <= columns <= kMaxColumns) attends to cache rows
 // 0..*pos + t. Query head h of column t is q + (t * heads + h) * q_stride and its gate gate + (t * heads + h) *
 // q_stride (the projection interleaves [q | gate] per head, so q_stride is 512 and gate = q + 256); it reads KV head
-// h / (heads / kv_heads), and heads / kv_heads must be 12. out + (t * heads + h) * 256 = softmax(q . k * scale) v *
-// sigmoid(gate), in F32 from F16 cache values; *pos + columns - 1 must be < max_ctx. The rows of every column must
-// already be in the cache (qk_norm_rope_store writes them first).
+// h / (heads / kv_heads), and heads / kv_heads must be 8 or 12. out + (t * heads + h) * 256 =
+// softmax(q . k * scale) v * sigmoid(gate), in F32 from F16 cache values; *pos + columns - 1 must be < max_ctx. The
+// rows of every column must already be in the cache (qk_norm_rope_store writes them first).
 //
 // Split-K in two launches. Pass 1 gives each (KV head, 128-row chunk) one block that reads its K rows once for all
-// columns and all 12 query heads, then its V rows for each column, and writes the chunk's maximum score, sum of
+// columns and all 8 or 12 query heads, then its V rows for each column, and writes the chunk's maximum score, sum of
 // exp(score - maximum) and unnormalized weighted sum of V per (column, head) to scratch (attention_scratch_floats
 // floats of device memory); blocks past the last column's row exit. Pass 2 merges the used chunks of each (column,
 // head) in ascending order and applies the gate. Scores, softmax and sums are F32 with IEEE expf; every reduction has

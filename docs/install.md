@@ -8,7 +8,8 @@ writes.
 git clone https://github.com/skipauthenticate/torch.git && cd torch
 scripts/install.sh --check                    # the system checks only
 scripts/install.sh                            # prints the model licenses and asks you to accept them
-scripts/install.sh --quant UD-IQ3_XXS         # the other supported model file instead (model-files.md)
+scripts/install.sh --quant UD-IQ3_XXS         # Qwen3.8-Flash-Next's other supported file (model-files.md)
+scripts/install.sh --quant Qwen4-UD-Q6_K_XL   # Qwen4-35B-A3B instead (model-files.md)
 ~/.local/bin/torch-server --context 16384     # then http://127.0.0.1:8080/v1 (docs/server.md)
 ```
 
@@ -22,8 +23,9 @@ Without `--quant`, the installer uses the model file it installed last (it write
 1. **Checks** JetPack 7 (`nvidia-jetpack` 7.x), a Jetson AGX Orin (tegra234, sm_87), CUDA 13.x (`CUDACXX`, `nvcc`
    on the path or `/usr/local/cuda`), 64 GB of memory, cmake 3.24 or later, ninja, a C++20 compiler, Python 3.12 with
    `venv`, curl and sha256sum. When something is missing it prints the one `sudo apt-get install` line to run.
-2. **Licenses**: prints both model repositories' licenses and links and needs `--accept-model-licenses` or a typed
-   `yes` before anything is downloaded. This project's code is MIT; the model files are not part of it (NOTICE).
+2. **Licenses**: prints the model repositories' licenses and links (for Qwen4-35B-A3B one repository, Apache-2.0) and
+   needs `--accept-model-licenses` or a typed `yes` before anything is downloaded. This project's code is MIT; the model
+   files are not part of it (NOTICE).
 3. **build**: CMake Release into `PREFIX/share/torch/build` (`nice`, 4 jobs; `--jobs N`), then installs
    `PREFIX/bin/torch`, `PREFIX/lib/libtorch_engine.so` and `PREFIX/include/torch_engine.h`.
 4. **server**: a virtual environment in `PREFIX/share/torch/venv` with `server/requirements.txt` (`--no-deps
@@ -32,7 +34,8 @@ Without `--quant`, the installer uses the model file it installed last (it write
    [calibration/](../calibration/), one folder per model file) and the launcher `PREFIX/bin/torch-server`, which
    passes the installed library, model and draft file. The models step writes the launcher again, so it always names
    the model file installed last.
-5. **models**: the shards of the model `--quant` names (IQ3_S, the default: 2 shards; UD-IQ3_XXS: 4) in `--models
+5. **models**: the shards of the model `--quant` names (IQ3_S, the default: 2 shards; UD-IQ3_XXS: 4; Qwen4-UD-Q6_K_XL:
+   2) in `--models
    DIR` (default `PREFIX/share/torch/models`). A shard already there is verified in place; a missing one is
    downloaded from the repository and revision [model-files.md](model-files.md) gives for it with `curl --fail
    --location --continue-at -` into `NAME.part`, which a later run resumes. Before the first download, one check
@@ -43,12 +46,13 @@ Without `--quant`, the installer uses the model file it installed last (it write
    checked file's hash, size and time, and the server never hashes the 83.6 GB again. `HF_TOKEN`, when set, goes to
    Hugging Face as a bearer token through a file descriptor; it is never printed or put on a command line.
    `HF_ENDPOINT`, when set, replaces `https://huggingface.co` for the shards (a mirror).
-6. **draft**: builds the draft-layer file on this machine with `tools/make_draft.py` (numpy pinned with hashes in
-   `scripts/draft-requirements.txt`, its own environment in `PREFIX/share/torch/draft-venv`): it reads the 31 `mtp.*`
-   tensors of `Qwen/Qwen3.8-Flash-Next` by range requests (5.2 GB), checks that BF16 intermediate's sha256 before
-   quantizing, writes `PREFIX/share/torch/draft/draft-iq4.gguf`, checks its sha256 and deletes the intermediate. The
-   file is never uploaded. A different final sha256 (another machine's floating point) is a warning, not a failure:
-   the draft layer changes speed, never output.
+6. **draft**: for Qwen4-UD-Q6_K_XL nothing: its draft layer is the multi-token-prediction block in shard 1, which the
+   launcher passes as `--draft`. For the Qwen3.8 files it builds the draft-layer file on this machine with
+   `tools/make_draft.py` (numpy pinned with hashes in `scripts/draft-requirements.txt`, its own environment in
+   `PREFIX/share/torch/draft-venv`): it reads the 31 `mtp.*` tensors of `Qwen/Qwen3.8-Flash-Next` by range requests
+   (5.2 GB), checks that BF16 intermediate's sha256 before quantizing, writes `PREFIX/share/torch/draft/draft-iq4.gguf`,
+   checks its sha256 and deletes the intermediate. The file is never uploaded. A different final sha256 (another
+   machine's floating point) is a warning, not a failure: the draft layer changes speed, never output.
 7. **smoke**: 16 greedy tokens of a fixed prompt must equal the ids recorded in the script for that model. It prints
    the model file it ran, and `PREFIX/share/torch/smoke.log` starts with it.
 
@@ -57,8 +61,9 @@ CMD (a shared machine's GPU lock).
 
 ## Disk space
 
-About 92 GB at the peak: 83.6 GB of shards, 6.7 GB while the draft layer is built (5.2 GB of it freed after), and
-about 2 GB of build files. The script checks free space for all the missing shards before the first download, and
+About 92 GB at the peak for a Qwen3.8-Flash-Next file: 83.6 GB of shards, 6.7 GB while the draft layer is built
+(5.2 GB of it freed after), and about 2 GB of build files. Qwen4-UD-Q6_K_XL needs 52.2 GB of shards and no draft
+build. The script checks free space for all the missing shards before the first download, and
 before the draft build.
 
 ## Prerequisites

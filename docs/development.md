@@ -197,6 +197,41 @@ reference's greedy token is a newline (log-probability -0.52; Torch -1.09) and T
 `--fast-prefill` fails model parity, although its mean KL (0.00430) is under the threshold. The default path passes
 both conditions on both files, and so does `--fast-prefill` on the IQ3_S file.
 
+**Qwen4-35B-A3B.** Each file has its own reference from the second implementation (commit `a274a394`), made with
+`tests/model/make_reference.py` from its server with everything on the GPU (both files fit), flash attention on and the
+n-gram table on the CPU: `tests/model/reference-qwen4-ud-q8_k_xl.json` and `reference-qwen4-ud-q6_k_xl.json`.
+Measured on the Orin on 2026-12-04:
+
+| Pair | Greedy tokens agreeing | Mean KL | Largest top-5 gap |
+| --- | ---: | ---: | ---: |
+| Reference, flash attention on vs off (UD-Q8_K_XL) | 107 positions compared | 0.00259 | 1.04 |
+| Reference, prompt batches of 512 vs 8 (UD-Q8_K_XL) | 130 positions compared | 0.00088 | 0.93 |
+| Torch vs the reference, UD-Q8_K_XL | 154 of 160 (5 near-ties, 1 miss) | 0.00729 | 2.38 |
+| Torch vs the reference, UD-Q6_K_XL | 155 of 160 (5 near-ties) | 0.00622 | 2.04 |
+
+Twice the larger spread is 0.00518, which both files exceed. Two prompts carry the excess, "The capital of France is"
+(0.0206 on UD-Q8_K_XL) and "Q: What is 17 times 23?" (0.0103); on the other three Torch is within the reference's own
+spread (0.0012 to 0.0030). They are the prompts on which the reference moves most against itself: its greedy runs with
+flash attention on and off part at the 9th and the 2nd token. Every block of Torch's forward pass equals a numpy
+computation from the file's weights (the mixers, DeltaNet, attention and the experts, to 1e-7 where the inputs are F32
+and to the 8-bit rounding of the activations otherwise). The runs part where a router near-tie flips: in the first
+prompt at the third position, layer 22's 8th and 9th experts are 0.0055 apart, and the 8-bit activations move the
+router logits by 0.026.
+
+To tell which side is closer to the model, `tests/model/float_reference.py` computes the UD-Q8_K_XL file in float32,
+without the activation rounding both engines do (`reference-qwen4-ud-q8_k_xl-float32.json`, those two prompts on the
+first reference's tokens):
+
+| Prompt | Torch vs float32 | Reference vs float32 |
+| --- | ---: | ---: |
+| "The capital of France is" | 0.0173 (29 of 32 top-1) | 0.0326 (29 of 32) |
+| "Q: What is 17 times 23?" | 0.0209 (32 of 32) | 0.0229 (31 of 32) |
+
+So on this model the reference is no closer to the exact computation than Torch is, and its spread understates its own
+error. For Qwen4 the gate is the float32 computation: Torch's mean KL against it no larger than the reference's, and
+its top-1 agreement with it no lower. The other three prompts still need their float32 run (about 8 s a token on the
+Orin's CPU), and so does UD-Q6_K_XL, whose Q6_K experts float_reference.py does not read yet.
+
 **Long prompts.** The three prompts of 4,046, 4,028 and 32,700 tokens use a reference with the experts of 4 layers on
 the CPU: with 2, its 33,000-token context would leave about 7.1 GiB. Torch reads each prompt in prefill chunks of 4,096
 and then generates 32 greedy tokens; `spread` compares the two runs up to the first token where they differ. The pairs
