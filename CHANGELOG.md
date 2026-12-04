@@ -15,13 +15,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
     and the shared expert's Q8_0 gate and up run with their SwiGLU in one.
   - The draft head takes the first 40,960 rows of the Qwen4 file's vocabulary instead of 81,920, since its Q8_0 rows
     are read at every draft step. The server's head takes as many rows as the shipped list has, at most 81,920.
-- Faster Qwen4-35B-A3B prompts, with the same results: 5.4-6.8 s for the 4,107-token race prompts at a 262,144-token
+- Faster Qwen4-35B-A3B prompts, with the same results: 5.3-5.8 s for the 4,107-token race prompts at a 262,144-token
   context, against 6.6-8.0 s.
   - `gemm_q8` takes row counts that are not a multiple of 16 (its last tile repeats the last row and stores only the
     real ones), so each mixer's 4 inject rows run in one launch per chunk instead of one per 8 columns, and they share
     the down projection's quantized, re-laid input.
   - The short-row kernel (K up to 640, one tree per warp) also takes K up to 512 in Q4_K, Q5_K, Q6_K and Q8_0: the
     experts' down projections, the shared expert's and the mixers' up rows.
+  - A chunk's PLE rows arrive sooner. The read pool searched its buffers from the first one for every read, so a batch
+    of 4,096 reads tried 8.4 million taken buffers: a prose prompt's rows (about 50,000 distinct) took 1.2 s against
+    the 0.14 s of the first layer, which is all they overlap. They take 0.3 s now. Qwen3.8-Flash-Next IQ3_S's rows for
+    the same prompt took 1.2 s and take 0.4 s: its 4,107 tokens in 14.1 s against 14.8 s.
 - `torch_bench_kernels` times Qwen4's rank-256 mixer up projections as the engine runs them.
 
 ## [0.6.0] - 2026-12-04
