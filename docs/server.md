@@ -20,7 +20,7 @@ for the UD-IQ3_XXS file, chosen by the name of `--model`): the placement for spe
 a time without a draft file) and the draft head's 81,920-row vocabulary; `--placement none` turns the placement off.
 The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident after each window) defaults to 128 and `--prefill` to 4,096. A window whose
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
-turns that off (and `--lend-kv` does).
+turns that off (and `--lend-kv` does). `python -m torch_server --help` lists every option.
 
 **Qwen4-35B-A3B.** Its draft layer is in shard 1, so `--draft` names the model's shard 1 too:
 
@@ -35,7 +35,6 @@ there is no placement. Its chat template names the reasoning efforts low, high (
 sends `minimal` and `low` as low, `medium` and `high` as high, `xhigh` as xhigh, and `none` turns thinking off. Its
 tokenizer marks `<think>`, `<tool_call>` and the other tags as special, so a malformed tool call that comes back as
 `content` comes back without its tags.
-`python -m torch_server --help` lists every option.
 
 `--fast-prefill` (off by default) runs the prompt's BF16 products on the Orin's tensor cores with the activations
 rounded to BF16, instead of the default exact kernels. On the nine 4,096-token benchmark prompts (2026-11-14) the time
@@ -45,8 +44,9 @@ the default's (7 of the 9 benchmark answers did, from a near-tie onwards). It st
 result at any `--prefill` chunk size. On the IQ3_S file it stays within the model parity gate against the reference
 implementation (mean KL 0.00179 against the default's 0.00143; gate 0.00328). On the UD-IQ3_XXS file it fails that
 gate at one token: Torch ends the turn where the reference writes a newline (development.md, "Model parity").
-Decoding is unchanged. `TORCH_FAST_PREFILL=1` in the
-environment turns it on where no option reaches (C API callers set `fast_prefill`, ABI 2).
+Decoding is unchanged: the flag changes the time to the first token, never the speed of the answer. Prompts of 32K
+tokens or more and sampled answers have not been checked with it. `TORCH_FAST_PREFILL=1` in the environment turns it
+on where no option reaches (C API callers set `fast_prefill`, ABI 2).
 
 ## Endpoints
 
