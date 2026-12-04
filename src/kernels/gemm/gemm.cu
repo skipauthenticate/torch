@@ -346,7 +346,11 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
     uint8_t* ring = kDirect ? frag : rec + size_t{128} * a.units;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
     const int ls = warp % 8, half = warp / 8;
-    const int octets = (a.units + 7) / 8, row_tiles = a.rows / 16;  // a last octet may be short (K = 640: 20 units)
+    const int octets = (a.units + 7) / 8;  // a last octet may be short (K = 640: 20 units)
+    // A last row tile may be short (Qwen4's 4 inject rows): its rows past the end repeat the last row and are not
+    // stored.
+    const int row_tiles = (a.rows + 15) / 16;
+    const auto row_at = [&](const uint8_t* w, int r) { return w + int64_t{min(r, a.rows - 1)} * a.row_bytes; };
     const bool routed = a.table != nullptr;
     const int ranges = routed ? *a.buckets.n_list : (a.x.columns + a.range - 1) / a.range, items = row_tiles * ranges;
     for (int item = blockIdx.x; item < items; item += gridDim.x) {
@@ -360,7 +364,7 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
         if constexpr (!kDirect) {
             // ---- decode the 16 rows, 32 units at a time
             const int chunks = (a.units + kRunUnits - 1) / kRunUnits;
-            const auto run_of = [&](int i, int c) { return w + int64_t{row0 + i} * a.row_bytes + c * kRun; };
+            const auto run_of = [&](int i, int c) { return row_at(w, row0 + i) + c * kRun; };
             const auto issue_raw = [&](int c) {
                 uint8_t* stage = ring + (c % 2) * 16 * kRawPitch;
                 const int bytes = min(kRunUnits, a.units - kRunUnits * c) / F::kUnits * F::kBytes;
@@ -447,8 +451,8 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
                         continue;
                     uint4 fr, rc;
                     if constexpr (kDirect) {  // wide Q8 rows read their two weight blocks for this pass only
-                        const uint8_t* ra = w + int64_t{row0 + g} * a.row_bytes + F::kBytes * u;
-                        const uint8_t* rb = ra + 8 * a.row_bytes;
+                        const uint8_t* ra = row_at(w, row0 + g) + F::kBytes * u;
+                        const uint8_t* rb = row_at(w, row0 + g + 8) + F::kBytes * u;
                         F::words(ra, 0, t, fr.x, fr.z);
                         F::words(rb, 0, t, fr.y, fr.w);
                         rc = F::record(ra, rb, 0);
@@ -495,7 +499,7 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
 #pragma unroll
             for (int m = 0; m < kOuts; ++m) {  // ^4, ^2, ^1 across the lane sets
                 const int i = static_cast<int>(threadIdx.x) + kT * m, row = i % 16, c = i / 16, out = outs[m];
-                if (out < 0)
+                if (out < 0 || row0 + row >= a.rows)
                     continue;
                 float v[8];
 #pragma unroll
@@ -1346,11 +1350,11 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
 
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream) {
     const TypeInfo& info = *type_info(static_cast<uint32_t>(type));
-    if (!gemm_q8_can_run(type, cols, x.columns) || rows % 16 != 0 ||
-        cols % static_cast<int>(info.block_elements) != 0 || x.units != cols / 32 || x.columns < 1)
+    if (!gemm_q8_can_run(type, cols, x.columns) || rows < 1 || cols % static_cast<int>(info.block_elements) != 0 ||
+        x.units != cols / 32 || x.columns < 1)
         throw Error(
-            "gemm_q8 takes Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL or Q8_0 rows (a multiple of 16 rows of whole "
-            "blocks, with a supported width and column count) and their columns.");
+            "gemm_q8 takes Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL or Q8_0 rows (of whole blocks, with a supported width and "
+            "column count) and their columns.");
     // Items of one column range run on every SM at once, so the range's activations stay in the 4 MB L2: 256
     // columns at K = 6,144 (1.8 MB), 512 below.
     const bool direct = type == Type::Q8_0 && !gemm_q8_fits(cols);
@@ -1358,7 +1362,7 @@ void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x
     const auto row = static_cast<int64_t>(row_bytes(info, static_cast<uint64_t>(cols)));
     const GemmArgs a{w, rows, cols / 32, row, x, range, y, nullptr, {}, nullptr};
     if (direct) {
-        const int blocks = (rows / 16) * blocks_for(x.columns, range);
+        const int blocks = (rows + 15) / 16 * blocks_for(x.columns, range);
         gemm_kernel<Type::Q8_0, 256, true><<<blocks, 256, kRing256<Type::Q8_0>, stream>>>(a);
         return;
     }

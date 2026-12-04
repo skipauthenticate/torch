@@ -61,8 +61,9 @@ inline bool gemm_q8_can_run(Type type, int cols, int columns) {
     return gemm_q8_supports(type) && (gemm_q8_fits(cols) || (type == Type::Q8_0 && columns >= 64));
 }
 
-// y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. rows % 16 == 0, cols a
-// whole number of the format's blocks that gemm_q8_can_run accepts, and x.units == cols / 32.
+// y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. Any number of rows (the
+// kernel's tiles are 16 rows; a short last one costs a whole tile), cols a whole number of the format's blocks that
+// gemm_q8_can_run accepts, and x.units == cols / 32.
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream);
 
 // ---- Routed experts over a chunk --------------------------------------------------------------------------------
