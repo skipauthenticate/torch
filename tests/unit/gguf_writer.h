@@ -42,6 +42,15 @@ struct Writer {
     Writer& key_string(std::string_view key, std::string_view value) {
         return string(key).put(gguf::ValueType::String).string(value);
     }
+    Writer& key_f32(std::string_view key, float value) { return string(key).put(gguf::ValueType::F32).put(value); }
+    // An array of scalars of `type`, each stored as T.
+    template <class T>
+    Writer& key_array(std::string_view key, gguf::ValueType type, const std::vector<T>& values) {
+        string(key).put(gguf::ValueType::Array).put(type).put<uint64_t>(values.size());
+        for (const T& v : values)
+            put(v);
+        return *this;
+    }
     Writer& tensor(std::string_view name, std::initializer_list<int64_t> shape, uint32_t type, uint64_t offset) {
         string(name).put(static_cast<uint32_t>(shape.size()));
         for (int64_t d : shape)

@@ -5,6 +5,35 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- Qwen4-35B-A3B ([model files](docs/model-files.md#qwen4-35b-a3b)): the same `qwen4exp` architecture as
+  Qwen3.8-Flash-Next at 40 layers and hidden size 2,048, from unsloth's GGUF files, with all 10,240 experts resident.
+  `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` installs the UD-Q6_K_XL file (52.2 GB) and needs no draft build: the
+  file's own multi-token-prediction block is the draft layer, and the launcher passes shard 1 as `--draft`. UD-Q8_K_XL
+  runs too. On the Jetson AGX Orin 64 GB on 2026-12-04, UD-Q6_K_XL decoded 51.5 tok/s on code review, 51.3 on prose and
+  109.4 on repetition (medians of three 4,107-token prompts, 262,144-token context) and read the prompt in 6.6-8.0 s
+  ([performance](docs/performance.md#qwen4-35b-a3b)).
+- What the engine needed for it: the merged matrices (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) read as
+  views of their halves, attention with 8 query heads per KV head, a Q8_0 n-gram table, the `qwen4` tokenizer name,
+  and Q4_K, Q5_K, Q6_K and Q8_0 experts in prefill chunks. A merged mixer's Q8_0 inject rows share the down
+  projection's launch.
+- The server renders chat templates that mark assistant text with `{% generation %}` (Qwen4's), and sends a
+  request's `reasoning_effort` as the nearest effort the model's template takes (Qwen4's has low, high and xhigh). The
+  Qwen4 file's calibration is a draft vocabulary from its own outputs on the held-out prompts; a model file whose
+  experts all stay resident ships no placement.
+- `tests/model/make_reference.py` writes a parity reference from the second implementation's server, and
+  `tests/model/float_reference.py` computes Qwen4 in float32 from the file's exact weights
+  ([development](docs/development.md#model-parity)).
+
+### Fixed
+
+- A shared expert stored as BF16 was skipped: its gate and up projections went to the quantized kernels, which launched
+  nothing for BF16. The quantized launches now refuse a format they do not take instead of doing nothing. The Qwen3.8
+  files store those projections quantized, so they were not affected.
+
 ## [0.5.1] - 2026-11-20
 
 ### Fixed

@@ -1,7 +1,7 @@
 // Parity of the attention kernels (src/kernels/attention) with a scalar double reference: rope_neox, store_kv (bit
 // for bit against the CPU F16 conversion) and attention_decode at positions around the 128-row chunk boundaries, a
-// middle position and the last one of the cache, with the model's grouped-query layout (24 query heads, 2 KV heads, 256
-// dimensions).
+// middle position and the last one of the cache, with both models' grouped-query layouts (24 or 16 query heads, 2 KV
+// heads, 256 dimensions).
 #include "kernels/attention/attention.h"
 
 #include <algorithm>
@@ -17,7 +17,8 @@ using test::DeviceBuffer;
 
 namespace {
 
-constexpr int kHeads = 24, kKvHeads = 2, kD = 256, kMaxCtx = 2048;
+int kHeads = 24;  // Qwen3.8-Flash-Next; main also runs 16 (Qwen4-35B-A3B)
+constexpr int kKvHeads = 2, kD = 256, kMaxCtx = 2048;
 constexpr int kRowLen = kKvHeads * kD;
 
 uint16_t to_f16(float x) {
@@ -193,31 +194,40 @@ void check_window(int first, int columns) {
                 same ? "ok" : "FAIL");
 }
 
+// Every check with kHeads query heads.
+void check_all() {
+    for (int pos : {0, 11, 300})
+        check_rope(pos);
+    check_store_kv();
+    for (int first : {0, 5, 126, 127, 1800, 2040})
+        for (int columns = 1; columns <= 8; ++columns)
+            if (first + columns <= kMaxCtx)
+                check_window(first, columns);
+    for (int pos : {0, 3, 1800, kMaxCtx - 1})
+        check_fused(pos);
+    std::vector<uint16_t> kc(static_cast<size_t>(kMaxCtx) * kRowLen), vc(kc.size());
+    const std::vector<float> k = test::random_floats(kc.size(), -1, 1, 30),
+                             v = test::random_floats(kc.size(), -1, 1, 31);
+    for (size_t i = 0; i < kc.size(); ++i) {
+        kc[i] = to_f16(k[i]);
+        vc[i] = to_f16(v[i]);
+    }
+    // [q | gate] per head, as the projection lays it out
+    const std::vector<float> qg = test::random_floats(static_cast<size_t>(kHeads) * 2 * kD, -1, 1, 32);
+    // 127, 128, 129 and 255, 256, 257 straddle the 128-row chunks; 1920 starts the last one
+    for (int pos : {0, 1, 63, 127, 128, 129, 255, 256, 257, 777, 1800, 1920, kMaxCtx - 1})
+        check_attention(pos, kc, vc, qg);
+}
+
 }  // namespace
 
 int main() {
     try {
-        for (int pos : {0, 11, 300})
-            check_rope(pos);
-        check_store_kv();
-        for (int first : {0, 5, 126, 127, 1800, 2040})
-            for (int columns = 1; columns <= 8; ++columns)
-                if (first + columns <= kMaxCtx)
-                    check_window(first, columns);
-        for (int pos : {0, 3, 1800, kMaxCtx - 1})
-            check_fused(pos);
-        std::vector<uint16_t> kc(static_cast<size_t>(kMaxCtx) * kRowLen), vc(kc.size());
-        const std::vector<float> k = test::random_floats(kc.size(), -1, 1, 30),
-                                 v = test::random_floats(kc.size(), -1, 1, 31);
-        for (size_t i = 0; i < kc.size(); ++i) {
-            kc[i] = to_f16(k[i]);
-            vc[i] = to_f16(v[i]);
+        for (int heads : {24, 16}) {
+            kHeads = heads;
+            std::printf("%d query heads, %d KV heads\n", kHeads, kKvHeads);
+            check_all();
         }
-        // [q | gate] per head, as the projection lays it out
-        const std::vector<float> qg = test::random_floats(static_cast<size_t>(kHeads) * 2 * kD, -1, 1, 32);
-        // 127, 128, 129 and 255, 256, 257 straddle the 128-row chunks; 1920 starts the last one
-        for (int pos : {0, 1, 63, 127, 128, 129, 255, 256, 257, 777, 1800, 1920, kMaxCtx - 1})
-            check_attention(pos, kc, vc, qg);
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "attention_test: %s\n", e.what());

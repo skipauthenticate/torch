@@ -1,11 +1,12 @@
 // The per-layer embedding (PLE) input of a token: one row from each of 16 hashed n-gram tables, read from the model's
 // table shard.
 //
-// The rows of head h hash the token and its predecessors (bigrams for heads 0-7, trigrams for 8-15) into a
-// prime-sized slice of per_layer_token_embd, 320,001,536 IQ4_NL rows of 160 values (26.8 GiB) that stay on the SSD.
-// A row is 90 bytes, so each lookup is one O_DIRECT read of the page (or two) holding it; the 16 reads run in
-// parallel, hedged like the expert reads (hedged_reads.h: one 4 KiB read here once stalled for 30 s), and the rows are
-// dequantized to F32 on the CPU. Architecture decision 9 adds a row cache and read-ahead in M5.
+// The rows of head h hash the token and its predecessors (bigrams for heads 0-7, trigrams for 8-15) into a prime-sized
+// slice of per_layer_token_embd (Qwen3.8-Flash-Next: 320,001,536 IQ4_NL rows of 160 values, 26.8 GiB; Qwen4-35B-A3B:
+// 160,003,584 rows of 128 values, IQ4_NL or Q8_0), which stays on the SSD. A row is 72 to 136 bytes, so each lookup is
+// one O_DIRECT read of the page (or two) holding it; the 16 reads run in parallel, hedged like the expert reads
+// (hedged_reads.h: one 4 KiB read here once stalled for 30 s), and the rows are dequantized to F32 on the CPU.
+// Architecture decision 9 adds a row cache and read-ahead in M5.
 #pragma once
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <span>
 #include <vector>
 
+#include "formats/types.h"
 #include "gguf/gguf.h"
 #include "model/config.h"
 #include "runtime/direct_io.h"
@@ -53,6 +55,7 @@ public:
 private:
     const model::Config& config_;
     uint64_t table_offset_ = 0;  // of row 0, where `file` reads it
+    Type type_ = Type::IQ4_NL;   // of the table
     uint64_t row_bytes_ = 0;
     int columns_ = 1;
     uint8_t* buffers_ = nullptr;  // page-aligned two-page buffers: one per (column, head) and kSpareBuffers

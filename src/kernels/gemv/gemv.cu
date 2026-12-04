@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <string>
+#include <utility>
 
 #include "core/cuda_check.h"
 #include "core/error.h"
@@ -322,7 +324,9 @@ __device__ __forceinline__ void bf16_chunk(float& acc, uint4 v, float4 a, float4
     acc += bf16_high(v.w) * b.w;
 }
 
-// A warp reuses each weight across its columns. The inject rows use the original F32 input.
+// A warp reuses each weight across its columns. BF16 inject rows (`inject`) use the original F32 input and come first;
+// with `inject` null the inject rows are Q8_0 rows of w after its `rows` down rows (Qwen4's merged hc_*_down_inject)
+// and take the quantized input as the down rows do.
 template <int kColumns>
 __global__ void __launch_bounds__(kThreads)
     mixer_down_q8_kernel(const uint8_t* w, const uint8_t* inject, int rows, int inject_rows, int cols,
@@ -331,8 +335,11 @@ __global__ void __launch_bounds__(kThreads)
     const int row = blockIdx.y * kRowsPerBlock + threadIdx.x / kWarp;
     if (row >= rows + inject_rows)
         return;
+    const bool q8_inject = inject == nullptr;
+    const bool is_inject = q8_inject ? row >= rows : row < inject_rows;
+    const int w_row = q8_inject ? row : row - inject_rows, out_row = is_inject ? row - (q8_inject ? rows : 0) : w_row;
     float sums[kColumns]{};
-    if (row < inject_rows) {
+    if (!q8_inject && is_inject) {
         const auto* weights = reinterpret_cast<const uint4*>(inject + int64_t{row} * cols * 2);
         for (int u = lane; u < cols / 8; u += kWarp) {
             const uint4 weight = weights[u];
@@ -346,7 +353,7 @@ __global__ void __launch_bounds__(kThreads)
         }
     } else {
         const int units = cols / 32;
-        const uint8_t* weight = w + int64_t{row - inject_rows} * units * 34;
+        const uint8_t* weight = w + int64_t{w_row} * units * 34;
         for (int u = lane; u < units; u += kWarp) {
             const Unit decoded = decode_unit<Type::Q8_0>(weight, u, nullptr);
 #pragma unroll
@@ -360,10 +367,10 @@ __global__ void __launch_bounds__(kThreads)
         if (kColumns == 1 || first + c < columns) {
             const float sum = warp_sum(sums[c]);
             if (lane == 0) {
-                if (row < inject_rows)
-                    skip[int64_t{first + c} * inject_rows + row] = sum;
+                if (is_inject)
+                    skip[int64_t{first + c} * inject_rows + out_row] = sum;
                 else
-                    low[int64_t{first + c} * rows + row - inject_rows] = silu(sum * scale);
+                    low[int64_t{first + c} * rows + out_row] = silu(sum * scale);
             }
         }
     }
@@ -1193,6 +1200,16 @@ bool with_q8_type(Type type, F&& f) {
     }
 }
 
+// with_q8_type for a launch: a format the kernels do not take (BF16 goes to gemv_bf16) is a bug in the caller, which
+// would otherwise launch nothing and leave its output as it was.
+template <class F>
+void launch_q8_type(Type type, F&& f) {
+    if (!with_q8_type(type, std::forward<F>(f)))
+        throw Error("The quantized matrix-vector kernels do not take " +
+                    std::string(type_info(static_cast<uint32_t>(type))->name) +
+                    " weights; this is a bug in the engine.");
+}
+
 int64_t q8_row_bytes(Type type, int cols) {
     return static_cast<int64_t>(row_bytes(*type_info(static_cast<uint32_t>(type)), static_cast<uint64_t>(cols)));
 }
@@ -1246,7 +1263,7 @@ void launch_q8_short(const Q8Args& a, cudaStream_t stream) {
 // 2560x640: 141 against 127 as short rows). Rows of fewer than 32 units take the short-row kernel, others 16 lanes
 // when their units fill them (2,560 and 6,144 columns), else a warp.
 void launch_q8(Type type, const Q8Args& a, cudaStream_t stream) {
-    with_q8_type(type, [&]<Type T>() {
+    launch_q8_type(type, [&]<Type T>() {
         const bool swiglu = a.up_table != nullptr;
         if constexpr (T == Type::Q4_K || T == Type::Q5_K || T == Type::Q8_0)
             swiglu ? launch_q8_direct<T, true>(a, stream) : launch_q8_direct<T, false>(a, stream);
@@ -1281,7 +1298,7 @@ void allow_shared(K kernel, size_t bytes) {
 // Every format stages its columns' activations, Q4_K, Q5_K and Q8_0 too: their unstaged one-column kernel, which
 // converts each column's activations per unit, took Q5_K 2560x6144 at 8 columns 886 us against 652 staged.
 void launch_q8_columns(Type type, const ColumnsArgs& a, cudaStream_t stream) {
-    with_q8_type(type, [&]<Type T>() {
+    launch_q8_type(type, [&]<Type T>() {
         if (a.units < kWarp) {
             // runs of 8 rows keep each column's unit sums in registers: four columns a pass
             const size_t shared = kColumnGridBytes<T> + sizeof(Act) * static_cast<size_t>(a.columns) * a.units;
@@ -1511,7 +1528,7 @@ void gemv_q8_experts(Type type, const uint8_t* const* table, const uint8_t* cons
     // not depend on its launch.
     const int units = cols / 32;
     int per = slots;
-    with_q8_type(type, [&]<Type T>() {
+    launch_q8_type(type, [&]<Type T>() {
         const size_t fixed = kGridBytes<T> + (x_stride == 0 ? sizeof(Act) * units : 0) +
                              (units < kWarp ? q8_short_static_bytes(up_table != nullptr) : 0);
         const size_t each = 2 * sizeof(const uint8_t*) + (x_stride == 0 ? 0 : sizeof(Act) * units);
@@ -1539,7 +1556,7 @@ void gemv_q8_experts_window(Type type, const uint8_t* const* gate, const uint8_t
     const ExpertsWindowArgs a{gate, up, columns, rank, count, slots, k, rows, cols / 32, q8_row_bytes(type, cols),
                               x,    h,  window};
     const int64_t items = int64_t{slots} * ((rows + 1) / 2);
-    with_q8_type(type, [&]<Type T>() {
+    launch_q8_type(type, [&]<Type T>() {
         const size_t shared = kColumnGridBytes<T> + sizeof(Act) * static_cast<size_t>(window) * a.units;
         with_columns(std::min(window, kWindowPass), [&]<int C>() {
             const auto kernel = gemv_q8_experts_window_kernel<T, C>;
@@ -1568,7 +1585,7 @@ void gemv_q8_experts_down_window(Type type, const uint8_t* const* down, const ui
         throw Error("gemv_q8_experts_down_window takes rows of fewer than 1,024 values.");
     const DownWindowArgs a{down, columns, rank, count, slots, k, rows, units, q8_row_bytes(type, cols), x, y};
     const int64_t items = int64_t{slots} * ((rows + kQ8ShortRows * kDownRuns - 1) / (kQ8ShortRows * kDownRuns));
-    with_q8_type(type, [&]<Type T>() {
+    launch_q8_type(type, [&]<Type T>() {
         const size_t shared =
             kColumnGridBytes<T> + sizeof(Act) * kThreads / kWarp * kDownColumns * static_cast<size_t>(units);
         const auto kernel = gemv_q8_down_window_kernel<T>;

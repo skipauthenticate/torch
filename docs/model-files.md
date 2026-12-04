@@ -75,6 +75,45 @@ The engine narrows the 264 F32 matrices to BF16 at load and checks that every va
 are), so it computes what the file holds. A Q8_0 matrix takes its input quantized to 8 bits per 32 values, as every
 quantized matrix does ([architecture.md](architecture.md), numerics).
 
+## Qwen4-35B-A3B
+
+Repository [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), revision `85a51187`
+(`85a51187d937d87d799be9a10fa30732ee31432c`), folder `UD-Q8_K_XL/`, the highest-precision file that fits next to the
+operating system in 64 GB. `general.license` in the header: apache-2.0.
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | 40,530,169,952 | `fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7` |
+| `Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
+
+Together 62.3 GB (58.0 GiB) on disk, checked on the Orin on 2026-12-04. Shard 2 is the n-gram table
+(`per_layer_token_embd.weight`, Q8_0, [128, 160,003,584]); unsloth's other quants up to UD-Q4_K_XL carry it as IQ4_NL.
+
+The faster choice is `UD-Q6_K_XL/` at the same revision: Q6_K routed experts and Q8_0 for the other matrices (28.3 GiB
+of weights, 3.36 GB read per token against UD-Q8_K_XL's 5.08). Its shard 2 is the same Q8_0 table, byte for byte (the
+repository lists one sha256 for both), so a link to UD-Q8_K_XL's shard 2 under the UD-Q6_K_XL name serves both.
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` | 30,450,999,392 | `078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d` |
+| `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
+
+The architecture is the same `qwen4exp` as Qwen3.8-Flash-Next's, smaller: 40 layers (every fourth full attention),
+hidden size 2,048, 16 query heads and 2 KV heads of 256, DeltaNet with 16 key and 32 value heads, 8 of 256 experts of
+width 512 plus a shared expert, hyper-connection rank 256, and PLE rows of 128 values (16 heads x 128 = 2,048). What
+the engine handles differently from the Qwen3.8 files:
+
+- **The draft layer is in the file.** `block_count` is 41: `blk.40` is the multi-token-prediction block
+  (`qwen4exp.nextn_predict_layers` = 1), with the `blk.40.nextn.*` tensors this project's draft file defines. Pass
+  shard 1 as `--draft` too. Its routed experts are BF16 in this file; the engine quantizes them to Q8_0 at load (the
+  draft only proposes tokens the model verifies, so this changes the acceptance rate, never the output).
+- **Merged matrices.** The converter writes three pairs of matrices that read the same input as one tensor, the rows of
+  the first then the rows of the second: `attn_qkv_gate` (DeltaNet qkv and gate), `ssm_beta_alpha` and each mixer's
+  `hc_*_down_inject` (down and inject rows). The engine views each as its two halves, so nothing is copied.
+- **Formats.** Q8_0 33.06 GiB (routed experts, mixer down and inject rows, DeltaNet beta and alpha, output head and
+  token embeddings), BF16 4.59 GiB (attention, DeltaNet, shared experts, mixer up projections, indexer, PLE layer and
+  the draft layer's experts), F32 and F16 0.09 GiB. All 10,240 routed experts (32.0 GiB) stay resident.
+
 ## The tokenizer
 
 `torch inspect --header-only --export-tokenizer DIR shard1` writes `DIR/tokenizer.json` (Hugging Face `tokenizers`
@@ -120,8 +159,9 @@ project defines (architecture decision 12):
 
 ## Disk space
 
-About 85 GB of free NVMe space: the two shards (83.6 GB) and the draft layer (1.48 GB). Building the draft layer
-also needs 5.2 GB for its BF16 intermediate, which make_draft.py keeps to resume and to quantize from.
+About 85 GB of free NVMe space for a Qwen3.8-Flash-Next file: the two shards (83.6 GB) and the draft layer (1.48 GB).
+Building that draft layer also needs 5.2 GB for its BF16 intermediate, which make_draft.py keeps to resume and to
+quantize from. Qwen4-35B-A3B UD-Q6_K_XL needs 52.2 GB and UD-Q8_K_XL 62.3 GB: their draft layer is in shard 1.
 
 ## Verifying
 

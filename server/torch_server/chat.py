@@ -14,6 +14,7 @@ import secrets
 from pathlib import Path
 
 from jinja2.exceptions import TemplateError
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
@@ -64,6 +65,17 @@ def common_prefix(a, b):
     return n
 
 
+class _Generation(Extension):
+    """{% generation %} ... {% endgeneration %}: a mark Hugging Face templates put around assistant text for training
+    masks (Qwen4's); rendering keeps its body as if the tags were not there."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 class Chat:
     def __init__(self, tokenizer_dir):
         d = Path(tokenizer_dir)
@@ -71,7 +83,8 @@ class Chat:
         self.tokenizer = Tokenizer.from_file(str(self.tokenizer_file))
         self.system_start = self.encode("<|im_start|>system\n")
         self.system_end = self.encode("<|im_end|>\n")
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = _tojson
         env.globals["raise_exception"] = _raise
         env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
@@ -110,6 +123,23 @@ class Chat:
             return self.template.render(messages=messages, add_generation_prompt=add_generation_prompt, **kwargs)
         except TemplateError as e:
             raise ChatError(f"The chat template cannot render these messages: {e}") from None
+
+    @functools.cached_property
+    def efforts(self):
+        """The reasoning efforts the template renders, found by rendering one message with each."""
+        taken = set()
+        for effort in ("low", "medium", "high", "xhigh"):
+            try:
+                self.render([{"role": "user", "content": "x"}], True, effort, True)
+                taken.add(effort)
+            except ChatError:
+                pass
+        return taken
+
+    def effort(self, choices):
+        """The first of `choices` (a request's effort in template names, closest first) this template takes; None
+        leaves the template's default."""
+        return next((c for c in choices if c in self.efforts), None)
 
     def encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids

@@ -258,6 +258,47 @@ the cache build missed the kernel bandwidth requirements. The benchmark file inc
 token hashes, expert counts, cache-size comparisons and bandwidth results.
 [Benchmark results](../bench/results/2026-11-19-9dc2360-prefix-cache.json)
 
+## Qwen4-35B-A3B
+
+Bytes read per decoded token before speculation, from the files' tensor tables [file] (the dense matrices and the
+output head once, 8 routed experts per layer; the indexer, the token embedding and the n-gram rows left out):
+
+| File | Weights | Dense | Routed experts | Per token |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next IQ3_S, for comparison | 51.0 GiB | 4.14 GB | 0.98 GB | 5.12 GB |
+| UD-Q8_K_XL (BF16 attention, DeltaNet, shared experts and mixer up rows; Q8_0 experts) | 37.7 GiB | 4.01 GB | 1.07 GB | 5.08 GB |
+| UD-Q6_K_XL (Q8_0 dense; Q6_K experts) | 28.3 GiB | 2.53 GB | 0.83 GB | 3.36 GB |
+| UD-Q4_K_XL, not run | 23.0 GiB | 2.41 GB | 0.67 GB | 3.08 GB |
+
+All 10,240 experts of either file stay resident, so nothing is read from the SSD but the n-gram rows. Measured on the
+Orin on 2026-12-04 with `bench/run_workloads.py` (the 1,455-1,529-token benchmark prompts, 256 greedy tokens, medians of
+three; speculative: the file's own draft layer, `--spec 5 --spec-policy adaptive-stop`, a 40,960-row draft head):
+
+| File | Code review | Prose | Repetition | One token at a time |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next IQ3_S | 39.6 | 43.6 | 64.0 | 25.3 |
+| Qwen4 UD-Q8_K_XL | 40.7 | 39.8 | 70.7 | 28.0 |
+| Qwen4 UD-Q6_K_XL | 50.7 | 51.8 | 92.4 | 37.3 |
+
+A 4,096-token prompt in prefill chunks of 4,096 (`torch run --prefill 4096 --context 8192`, three runs each, all
+within 0.1 s):
+
+| File | Default | `--fast-prefill` |
+| --- | ---: | ---: |
+| Qwen3.8-Flash-Next IQ3_S | 13.4 s | 10.5 s |
+| Qwen4 UD-Q8_K_XL | 13.8 s | 7.5 s |
+| Qwen4 UD-Q6_K_XL | 6.8 s | 6.7 s |
+
+UD-Q8_K_XL's dense matrices are BF16, which the default prefill multiplies with F32 activations on the CUDA cores;
+`--fast-prefill` takes them to the tensor cores. UD-Q6_K_XL's are Q8_0, which the default already multiplies on the
+int8 tensor cores, so the flag changes little there.
+
+The release figures for UD-Q6_K_XL use the nine 4,096-token server prompts of the release benchmark rendered with
+Qwen4's template (4,107 tokens each: it adds a system line for thinking off), in one `torch run` process with a
+262,144-token context and F16 KV: decode 51.5 tok/s on code review, 51.3 on prose and 109.4 on repetition (medians;
+48.3 to 109.5 over the nine requests), 36.4 tok/s one token at a time, the prompt in 6.6 to 8.0 s. Every request
+generated the same ids with speculation on and off.
+
 ## Measured so far
 
 On the development Orin (JetPack 7, MAXN, GPU at 1.3 GHz), 2026-11-03 and 2026-11-04 [M2]:

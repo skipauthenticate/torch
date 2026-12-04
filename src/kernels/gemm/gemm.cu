@@ -1305,7 +1305,8 @@ bool gemm_q8_fits(int cols) {
 
 bool gemm_q8_experts_supports(Type type) {
     return type == Type::IQ2_S || type == Type::IQ3_XXS || type == Type::IQ3_S || type == Type::IQ4_XS ||
-           type == Type::IQ4_NL || type == Type::Q2_0;
+           type == Type::IQ4_NL || type == Type::Q2_0 || type == Type::Q4_K || type == Type::Q5_K ||
+           type == Type::Q6_K || type == Type::Q8_0;
 }
 
 void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets& b, int n_expert, int rows, int cols,
@@ -1314,8 +1315,8 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
     if (!gemm_q8_experts_supports(type) || rows % 16 != 0 || cols % static_cast<int>(info.block_elements) != 0 ||
         x.units != cols / 32 || x.columns < b.slots)
         throw Error(
-            "gemm_q8_experts takes IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL or Q2_0 experts (a multiple of 16 "
-            "rows of whole blocks) and their buckets' slots.");
+            "gemm_q8_experts takes IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K or Q8_0 experts (a "
+            "multiple of 16 rows of whole blocks) and their buckets' slots.");
     (void)n_expert;
     const auto row = static_cast<int64_t>(row_bytes(info, static_cast<uint64_t>(cols)));
     const GemmArgs a{nullptr, rows, cols / 32, row, x, 64, y, table, b, index};
@@ -1330,6 +1331,14 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
             return launch_gemm<Type::IQ4_XS>(a, stream);
         case Type::IQ4_NL:
             return launch_gemm<Type::IQ4_NL>(a, stream);
+        case Type::Q4_K:
+            return launch_gemm<Type::Q4_K>(a, stream);
+        case Type::Q5_K:
+            return launch_gemm<Type::Q5_K>(a, stream);
+        case Type::Q6_K:
+            return launch_gemm<Type::Q6_K>(a, stream);
+        case Type::Q8_0:
+            return launch_gemm<Type::Q8_0>(a, stream);
         default:
             return launch_gemm<Type::Q2_0>(a, stream);
     }

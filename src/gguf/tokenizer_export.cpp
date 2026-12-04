@@ -64,9 +64,10 @@ void write_file(const std::filesystem::path& path, std::string_view bytes) {
 TokenizerCounts export_tokenizer(const File& f, const std::filesystem::path& dir) {
     const auto model = required<std::string>(f, "tokenizer.ggml.model");
     const auto pre = required<std::string>(f, "tokenizer.ggml.pre");
-    if (model != "gpt2" || pre != "qwen35")
+    // Qwen4's files name the same split "qwen4" (its tokenizer.json has the same pre-tokenizer as qwen35's).
+    if (model != "gpt2" || (pre != "qwen35" && pre != "qwen4"))
         throw Error("The tokenizer is " + model + " with pre-tokenizer " + pre +
-                    "; only gpt2 with qwen35 can be exported: use the model files docs/model-files.md lists.");
+                    "; only gpt2 with qwen35 or qwen4 can be exported: use the model files docs/model-files.md lists.");
     const auto tokens = required<std::vector<std::string>>(f, "tokenizer.ggml.tokens");
     const auto types = required<std::vector<int32_t>>(f, "tokenizer.ggml.token_type");
     const auto merges = required<std::vector<std::string>>(f, "tokenizer.ggml.merges");

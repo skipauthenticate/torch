@@ -19,7 +19,7 @@ template <class T>
 T required(const gguf::File& f, const std::string& name) {
     const std::optional<T> v = f.get<T>(name);
     if (!v)
-        throw Error("The model file has no usable " + name + "; use the Qwen3.8-Flash-Next GGUF this engine supports.");
+        throw Error("The model file has no usable " + name + "; use a model file docs/model-files.md lists.");
     return *v;
 }
 
@@ -31,11 +31,11 @@ int count(const gguf::File& f, std::string_view name) {
     return static_cast<int>(v);
 }
 
-// The kernels are written for these values of Qwen3.8-Flash-Next.
+// The kernels are written for the shapes of Qwen3.8-Flash-Next and Qwen4-35B-A3B.
 void expect(bool ok, std::string_view what) {
     if (!ok)
         throw Error("The model file's " + std::string(what) +
-                    " differs from Qwen3.8-Flash-Next's; this engine runs only that model.");
+                    " is not one this engine supports; use a model file docs/model-files.md lists.");
 }
 
 }  // namespace
@@ -43,7 +43,11 @@ void expect(bool ok, std::string_view what) {
 Config Config::read(const gguf::File& f) {
     expect(f.get<std::string>("general.architecture") == std::string(kArch), "general.architecture");
     Config c;
-    c.n_layer = count(f, "block_count");
+    // block_count includes the multi-token-prediction block a file may carry after the trunk (Qwen4: blk.40); the
+    // draft layer reads it as blk.<n_layer>.
+    c.n_nextn = static_cast<int>(f.get<uint32_t>(key("nextn_predict_layers")).value_or(0));
+    expect(c.n_nextn == 0 || c.n_nextn == 1, "nextn_predict_layers");
+    c.n_layer = count(f, "block_count") - c.n_nextn;
     c.n_embd = count(f, "embedding_length");
     c.context_length = count(f, "context_length");
     c.eps = required<float>(f, key("attention.layer_norm_rms_epsilon"));
@@ -91,14 +95,22 @@ Config Config::read(const gguf::File& f) {
             c.n_vocab_used = static_cast<int>(v - 1);
 
     // The shapes the kernels are written for (src/kernels/*/ headers).
-    expect(c.head_dim == 256 && c.n_head % c.n_head_kv == 0 && c.n_rot % 2 == 0 && c.n_rot <= c.head_dim,
+    const int group = c.n_head / c.n_head_kv;  // query heads per KV head: kernels/attention takes 8 or 12
+    expect(c.head_dim == 256 && c.n_head % c.n_head_kv == 0 && (group == 8 || group == 12) && c.n_rot % 2 == 0 &&
+               c.n_rot <= c.head_dim,
            "attention shape");
     expect(c.ssm_head_dim == 128 && c.ssm_conv == 4 && c.ssm_v_heads % c.ssm_k_heads == 0, "DeltaNet shape");
     expect(c.n_expert <= 1024 && c.n_expert_used <= 16 && c.n_embd % 256 == 0 && c.n_ff_expert % 32 == 0 &&
                c.n_ff_shared % 32 == 0,
            "expert shape");
     expect(c.ple_ngram == 3 && c.ple_conv == 4 && c.ple_heads() * c.ple_dim == c.n_embd, "PLE shape");
-    expect(c.ple_layer >= 0 && c.ple_layer < c.n_layer && c.recurrent(c.ple_layer), "ple.layers");
+    expect(c.n_layer > 0 && c.ple_layer >= 0 && c.ple_layer < c.n_layer && c.recurrent(c.ple_layer), "ple.layers");
+    // A file that lists its recurrent layers must list the ones full_attention_interval implies.
+    if (const auto recurrent = f.get<std::vector<bool>>(key("attention.recurrent_layers"))) {
+        expect(static_cast<int>(recurrent->size()) >= c.n_layer, "attention.recurrent_layers");
+        for (int il = 0; il < c.n_layer; ++il)
+            expect((*recurrent)[static_cast<size_t>(il)] == c.recurrent(il), "attention.recurrent_layers");
+    }
     expect(static_cast<int>(c.ple_multipliers.size()) >= c.ple_ngram &&
                static_cast<int>(c.ple_head_offsets.size()) >= c.ple_heads() &&
                static_cast<int>(c.ple_head_vocab.size()) >= c.ple_heads(),

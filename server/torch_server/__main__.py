@@ -19,6 +19,7 @@ from .http import Server
 CALIBRATIONS = {
     "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf": "ed59f920",
     "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf": "f5d175de-UD-IQ3_XXS",
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": "85a51187-Qwen4-UD-Q6_K_XL",
 }
 
 
@@ -73,8 +74,9 @@ def main(argv=None):
 
     calibration = calibration_for(a.model)
     if calibration:  # the published configuration
-        if a.placement is None:
-            a.placement = str(calibration / ("calib-g-spec.txt" if a.draft else "calib-g.txt"))
+        placement = calibration / ("calib-g-spec.txt" if a.draft else "calib-g.txt")
+        if a.placement is None and placement.is_file():  # a file whose experts all stay resident ships none
+            a.placement = str(placement)
         if a.draft and a.draft_vocab is None:
             a.draft_vocab, a.draft_head_rows = str(calibration / "draft-vocab.txt"), a.draft_head_rows or 81920
     if a.placement == "none":

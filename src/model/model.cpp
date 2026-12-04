@@ -1032,7 +1032,8 @@ struct Model::Impl {
             kernels::Q8Columns xc{};
             for (int i = 0; i < nq; ++i) {
                 const Matrix& m = *q8[i].m;
-                if (wide && kernels::gemm_q8_can_run(m.type, m.cols, columns)) {
+                // gemm_q8 takes whole 16-row tiles; shorter matrices (Qwen4's Q8_0 inject rows) run as windows.
+                if (wide && m.rows % 16 == 0 && kernels::gemm_q8_can_run(m.type, m.cols, columns)) {
                     if (xc.q == nullptr) {
                         xc = kernels::q8_columns_at(ops->q8_columns, m.cols / 32, columns);
                         kernels::q8_to_columns(xq, xc, stream);
@@ -1119,8 +1120,11 @@ struct Model::Impl {
         // they share its launch.
         const float scale = 1.0f / static_cast<float>(cfg.hc);
         const bool q8_down = !prefilling && down.type == Type::Q8_0;
-        const bool paired =
-            inject && (down.type == Type::BF16 || q8_down) && inject->type == Type::BF16 && inject->cols == down.cols;
+        // Qwen4's merged hc_*_down_inject: Q8_0 inject rows right after the down rows share the down launch.
+        const bool merged = inject && q8_down && inject->type == Type::Q8_0 && inject->cols == down.cols &&
+                            inject->data == down.data + down.row_bytes() * static_cast<uint64_t>(down.rows);
+        const bool paired = merged || (inject && (down.type == Type::BF16 || q8_down) && inject->type == Type::BF16 &&
+                                       inject->cols == down.cols);
         if (down.type == Type::BF16 && prefilling && kernels::gemm_bf16_wins(down.cols)) {  // a chunk: all columns
             stage(kBf16, [&] {
                 bf16_chunk(down.data, down.rows, down.cols, c.xn, c.lo, columns, scale, paired ? inject->data : nullptr,
@@ -1138,8 +1142,9 @@ struct Model::Impl {
         } else if (q8_down) {
             BlockQ8* xq = q8_of(c.xn);
             kernels::quantize_q8(c.xn, int64_t{columns} * down.cols, xq, stream);
-            kernels::mixer_down_q8(down.data, paired ? inject->data : nullptr, down.rows, paired ? inject->rows : 0,
-                                   down.cols, xq, c.xn, c.lo, c.inject, scale, columns, stream);
+            kernels::mixer_down_q8(down.data, paired && !merged ? inject->data : nullptr, down.rows,
+                                   paired ? inject->rows : 0, down.cols, xq, c.xn, c.lo, c.inject, scale, columns,
+                                   stream);
         } else {
             matvec(down, c.xn, c.lo, false, columns);
             kernels::silu_scale(c.lo, cfg.hc_rank, scale, stream, columns);
@@ -1483,13 +1488,8 @@ struct Model::Impl {
                     kernels::gemv_q8_group(parts, 2, E, c.q8 + int64_t{g} * (E / 32), true, stream, n);  // b.mixed's Q8
                 });
             });
-        } else {
-            groups(columns, [&](int g, int n) {
-                kernels::gemv_q8(sg.type, sg.data, sg.rows, E, c.q8 + int64_t{g} * (E / 32), c.shared_g + g * SH,
-                                 stream, n);
-                kernels::gemv_q8(su.type, su.data, su.rows, E, c.q8 + int64_t{g} * (E / 32), c.shared_u + g * SH,
-                                 stream, n);
-            });
+        } else {  // any other formats (Qwen4's UD-Q8_K_XL: BF16, which the BF16 kernels take in one launch)
+            products(c.mixed, {{&sg, c.shared_g}, {&su, c.shared_u}}, true, columns);  // b.mixed's Q8 is written
             for (int t = 0; t < columns; ++t)
                 kernels::swiglu(c.shared_g + t * SH, c.shared_u + t * SH, c.shared_h + t * SH, cfg.n_ff_shared, stream);
         }

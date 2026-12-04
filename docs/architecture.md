@@ -1,7 +1,9 @@
 # Architecture
 
-Torch runs one model, Qwen3.8-Flash-Next, on one device, the NVIDIA Jetson AGX Orin 64 GB. Every design choice
-below follows from that narrow target: we never trade speed on the Orin for portability.
+Torch runs the `qwen4exp` models, Qwen3.8-Flash-Next and Qwen4-35B-A3B, on one device, the NVIDIA Jetson AGX Orin 64
+GB. Every design choice below follows from that narrow target: we never trade speed on the Orin for portability. This
+page describes Qwen3.8-Flash-Next, for which the engine was built; Qwen4-35B-A3B is the same architecture, smaller (see
+the end of "The model").
 
 This document explains what the engine does and why. [performance.md](performance.md) has the numbers it is built
 around and [model-files.md](model-files.md) the files it reads.
@@ -76,6 +78,13 @@ The weights come from the ISTA-DASLab GSQ-RCO "IQ3_S" GGUF, a mixed-precision fi
 | PLE table (shard 2) | 26.82 GiB | IQ4_NL | 16 rows |
 
 Thirteen formats in all. One expert (gate, up and down) is 2.0 to 2.3 MB depending on the layer's formats.
+
+
+**Qwen4-35B-A3B** is the same `qwen4exp` architecture at 40 layers and hidden size 2,048: 16 query and 2 KV heads of
+256, DeltaNet with 16 key and 32 value heads, 8 of 256 experts of width 512 plus the shared expert, mixers of rank 256,
+and PLE rows of 128 values. Its file carries the multi-token-prediction block as `blk.40`, which is its draft layer, and
+merges three pairs of matrices that read the same input (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`); the
+engine reads each half as a view. Every expert stays resident ([model-files.md](model-files.md#qwen4-35b-a3b)).
 
 ## How a token is generated
 

@@ -469,6 +469,7 @@ template std::optional<int64_t> File::get<int64_t>(std::string_view) const;
 template std::optional<float> File::get<float>(std::string_view) const;
 template std::optional<double> File::get<double>(std::string_view) const;
 template std::optional<std::string> File::get<std::string>(std::string_view) const;
+template std::optional<std::vector<bool>> File::get<std::vector<bool>>(std::string_view) const;
 template std::optional<std::vector<int32_t>> File::get<std::vector<int32_t>>(std::string_view) const;
 template std::optional<std::vector<uint32_t>> File::get<std::vector<uint32_t>>(std::string_view) const;
 template std::optional<std::vector<uint64_t>> File::get<std::vector<uint64_t>>(std::string_view) const;

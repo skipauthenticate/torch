@@ -18,10 +18,15 @@ constexpr int kSpareBuffers = 4;  // for reads that lost to their hedge and are 
 PleRows::PleRows(const model::Config& config, const gguf::File& model, const DirectFile& file, int columns)
     : config_(config), columns_(columns) {
     const gguf::TensorInfo* t = model.tensor("per_layer_token_embd.weight");
+    // IQ4_NL (Qwen3.8-Flash-Next, Qwen4 up to UD-Q4_K_XL) or Q8_0 (Qwen4 UD-Q6_K and up): any format the CPU
+    // reference dequantizes.
+    float probe[8];
+    const uint8_t zeros[64] = {};
     if (t == nullptr || t->n_dims != 2 || t->shape[0] != config.ple_dim ||
-        t->type != static_cast<uint32_t>(Type::IQ4_NL))
-        throw Error("The model has no IQ4_NL per_layer_token_embd.weight of width " + std::to_string(config.ple_dim) +
-                    "; use a supported model file with its n-gram table shard.");
+        !dequant_row(static_cast<Type>(t->type), zeros, 8, probe))
+        throw Error("The model has no per_layer_token_embd.weight of width " + std::to_string(config.ple_dim) +
+                    " in a format the engine reads; use a supported model file with its n-gram table shard.");
+    type_ = static_cast<Type>(t->type);
     for (int h = 0; h < config.ple_heads(); ++h) {
         if (config.ple_head_offsets[h] + config.ple_head_vocab[h] > static_cast<uint64_t>(t->shape[1]))
             throw Error("The PLE head ranges in the metadata exceed the n-gram table; use matching shards.");
@@ -83,7 +88,7 @@ void PleRows::read_window(std::span<const int32_t> history, size_t first, int co
             reads_->release();
             throw Error("A read of the PLE rows from the n-gram table failed; check the SSD and the file.");
         }
-        dequant_row(Type::IQ4_NL, data[r], config_.ple_dim, out + r * static_cast<size_t>(config_.ple_dim));
+        dequant_row(type_, data[r], config_.ple_dim, out + r * static_cast<size_t>(config_.ple_dim));
     }
     reads_->release();
 }
@@ -119,7 +124,7 @@ void PleRows::read_tokens(std::span<const int32_t> history, size_t first, int co
                 reads_->release();
                 throw Error("A read of the PLE rows from the n-gram table failed; check the SSD and the file.");
             }
-            dequant_row(Type::IQ4_NL, data[i], config_.ple_dim, values.data() + (b + i) * D);
+            dequant_row(type_, data[i], config_.ple_dim, values.data() + (b + i) * D);
         }
         reads_->release();
     }

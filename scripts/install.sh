@@ -15,9 +15,10 @@ usage() {
     cat <<'EOF'
 usage: scripts/install.sh [options]
 
-  --quant NAME             the quantized model: IQ3_S or UD-IQ3_XXS (docs/model-files.md); default: the one
-                           installed last (PREFIX/share/torch/quant), else IQ3_S
-  --accept-model-licenses  accept the two model repositories' licenses (printed first) without a prompt
+  --quant NAME             the model file: IQ3_S or UD-IQ3_XXS (Qwen3.8-Flash-Next), or Qwen4-UD-Q6_K_XL
+                           (Qwen4-35B-A3B) (docs/model-files.md); default: the one installed last
+                           (PREFIX/share/torch/quant), else IQ3_S
+  --accept-model-licenses  accept the model repositories' licenses (printed first) without a prompt
   --prefix DIR             where to install (default ~/.local): bin/, lib/, include/ and share/torch/
   --models DIR             where the model's shards are or go (default PREFIX/share/torch/models); shards
                            already there are verified in place, missing ones downloaded, partial ones resumed
@@ -58,6 +59,7 @@ if [ -z "$QUANT" ]; then
     QUANT=${REMEMBERED:-IQ3_S}
     QUANT_FROM=$([ -n "$REMEMBERED" ] && echo "$SHARE/quant" || echo "the default")
 fi
+FOLDER=$QUANT BUILD_DRAFT=1  # the shards' folder in the repository; a Qwen3.8 file's draft layer is built here
 case "$QUANT" in
     IQ3_S)
         GGUF_REPO=ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF GGUF_LICENSE=Apache-2.0
@@ -69,7 +71,15 @@ case "$QUANT" in
         GGUF_REVISION=f5d175de2cf7f720d45d6064019a81fcf056e986
         SHARDS=(Qwen3.8-Flash-Next-UD-IQ3_XXS-0000{1,2,3,4}-of-00004.gguf)
         SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,248045,846,198,248046,198,248045 ;;
-    *) echo "install.sh: --quant takes IQ3_S or UD-IQ3_XXS, not $QUANT (from $QUANT_FROM)." >&2; exit 2 ;;
+    Qwen4-UD-Q6_K_XL)  # the draft layer is the multi-token-prediction block in shard 1
+        GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF GGUF_LICENSE=Apache-2.0 FOLDER=UD-Q6_K_XL BUILD_DRAFT=0
+        GGUF_REVISION=85a51187d937d87d799be9a10fa30732ee31432c
+        SHARDS=(Qwen4-35B-A3B-UD-Q6_K_XL-0000{1,2}-of-00002.gguf)
+        SMOKE_PROMPT=248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,3710,369,279,6511,314,9338,30,21134,303,799,11316,13,248046,198,248045,74455,198,248068,248069
+        SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,2,220,16,15,7891,88 ;;
+    *)
+        echo "install.sh: --quant takes IQ3_S, UD-IQ3_XXS or Qwen4-UD-Q6_K_XL, not $QUANT (from $QUANT_FROM)." >&2
+        exit 2 ;;
 esac
 SHARD1=${SHARDS[0]}
 mkdir_p() { [ -d "$1" ] || { mkdir -p "$1"; echo "wrote $1/"; }; }
@@ -144,7 +154,8 @@ fi
 check_system || die "fix the checks above and run again."
 
 # ---- licenses -------------------------------------------------------------------------------------------------------
-cat <<EOF
+if [ "$BUILD_DRAFT" = 1 ]; then
+    cat <<EOF
 
 This project's code is MIT. The model files are not part of it: the installer downloads them, and builds the draft
 layer from another model, under the repositories' own licenses:
@@ -155,9 +166,19 @@ layer from another model, under the repositories' own licenses:
     https://huggingface.co/$BASE_REPO/blob/$BASE_REVISION/LICENSE
 
 EOF
+else
+    cat <<EOF
+
+This project's code is MIT. The model file is not part of it: the installer downloads it under its repository's
+license:
+  $GGUF_REPO (revision ${GGUF_REVISION:0:8}, $FOLDER): $GGUF_LICENSE, as the model it is quantized from
+    https://huggingface.co/$GGUF_REPO
+
+EOF
+fi
 if [ "$ACCEPT" != 1 ]; then
     if [ -t 0 ]; then
-        read -r -p "Type yes to accept both licenses: " answer
+        read -r -p "Type yes to accept the licenses: " answer
         [ "$answer" = yes ] || die "the licenses were not accepted; nothing was downloaded."
     else
         die "read the licenses above and pass --accept-model-licenses to accept them."
@@ -165,6 +186,8 @@ if [ "$ACCEPT" != 1 ]; then
 fi
 
 MODELS="${MODELS:-$SHARE/models}"
+DRAFT="$SHARE/draft/draft-iq4.gguf"
+[ "$BUILD_DRAFT" = 1 ] || DRAFT="$MODELS/$SHARD1"
 mkdir_p "$SHARE"
 echo "model file: $QUANT (from $QUANT_FROM)"
 if [ "$REMEMBERED" != "$QUANT" ]; then  # a later run without --quant keeps this model file
@@ -178,7 +201,7 @@ write_launcher() {
 #!/bin/sh
 # torch_server with the files scripts/install.sh installed (docs/server.md); more options after these are passed on.
 PYTHONPATH="$SHARE/server" exec "$SHARE/venv/bin/python" -m torch_server --library "$PREFIX/lib/libtorch_engine.so" \\
-  --torch-bin "$PREFIX/bin/torch" --model "$MODELS/$SHARD1" --draft "$SHARE/draft/draft-iq4.gguf" "\$@"
+  --torch-bin "$PREFIX/bin/torch" --model "$MODELS/$SHARD1" --draft "$DRAFT" "\$@"
 EOF
     chmod 755 "$PREFIX/bin/torch-server"
     echo "wrote $PREFIX/bin/torch-server ($SHARD1)"
@@ -243,7 +266,7 @@ curl_auth() {  # the token reaches curl through a file descriptor, never the com
         curl "$@"
     fi
 }
-shard_url() { echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/$QUANT/$1"; }
+shard_url() { echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/$FOLDER/$1"; }
 part_bytes() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
 if step models; then
     mkdir_p "$MODELS"
@@ -287,7 +310,9 @@ if step models; then
 fi
 
 # ---- draft layer ----------------------------------------------------------------------------------------------------
-if step draft; then
+if step draft && [ "$BUILD_DRAFT" = 0 ]; then
+    echo "draft layer: the multi-token-prediction block in $SHARD1"
+elif step draft; then
     draft="$SHARE/draft/draft-iq4.gguf"
     if [ -f "$draft" ] && [ -f "$SHARE/verified/draft-iq4.gguf" ]; then
         echo "draft layer: $draft is built"

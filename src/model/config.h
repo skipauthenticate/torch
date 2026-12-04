@@ -1,8 +1,8 @@
 // The model's hyperparameters, read from the GGUF metadata of shard 1 and checked against what the kernels support.
 //
-// The engine supports one model, so instead of handling every value a qwen4exp file could hold, Config::read refuses
-// a file whose shape differs from Qwen3.8-Flash-Next's in any way a kernel depends on. The values are listed in
-// docs/architecture.md ("The model").
+// The engine supports the qwen4exp models docs/model-files.md lists (Qwen3.8-Flash-Next, Qwen4-35B-A3B), so instead of
+// handling every value a qwen4exp file could hold, Config::read refuses a file whose shape differs from theirs in any
+// way a kernel depends on. The values are listed in docs/architecture.md ("The model").
 #pragma once
 
 #include <cstdint>
@@ -13,8 +13,9 @@
 namespace torch::model {
 
 struct Config {
-    int n_layer = 0;
-    int n_embd = 0;  // width of one hyper-connection stream
+    int n_layer = 0;  // trunk layers, without the multi-token-prediction block
+    int n_nextn = 0;  // multi-token-prediction blocks in the file after the trunk (0 or 1): the draft layer
+    int n_embd = 0;   // width of one hyper-connection stream
     int n_vocab = 0;
     int context_length = 0;
     float eps = 0;  // RMS norm epsilon

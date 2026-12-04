@@ -523,6 +523,30 @@ void check_mixer_down_q8() {
                 CHECK(std::memcmp(result_inject.download().data(), expected_inject.data(), result_inject.bytes()) == 0);
         }
     }
+    // Qwen4's merged hc_*_down_inject: 256 down rows then 4 inject rows, all Q8_0, of 8,192 columns.
+    constexpr int kCols4 = 8192, kRows4 = 256;
+    DeviceBuffer<uint8_t> w4(random_matrix(Type::Q8_0, kRows4 + kInject, kCols4, 184));
+    DeviceBuffer<float> x4(activations(8 * kCols4, 185)), low4(8 * kRows4), inject4(8 * kInject);
+    DeviceBuffer<BlockQ8> q4(8 * kCols4 / 32);
+    kernels::quantize_q8(x4.get(), 8 * kCols4, q4.get(), nullptr);
+    const uint64_t row4 = kCols4 / 32 * 34;
+    for (int c = 0; c < 8; ++c) {
+        kernels::gemv_q8(Type::Q8_0, w4.get(), kRows4, kCols4, q4.get() + c * (kCols4 / 32), low4.get() + c * kRows4,
+                         nullptr);
+        kernels::silu_scale(low4.get() + c * kRows4, kRows4, 0.25f, nullptr);
+        kernels::gemv_q8(Type::Q8_0, w4.get() + kRows4 * row4, kInject, kCols4, q4.get() + c * (kCols4 / 32),
+                         inject4.get() + c * kInject, nullptr);
+    }
+    const auto expected4 = low4.download(), expected_inject4 = inject4.download();
+    for (int t = 1; t <= 8; ++t) {
+        DeviceBuffer<float> result(t * kRows4), result_inject(t * kInject);
+        TORCH_CUDA_CHECK(cudaMemset(result.get(), 0xff, result.bytes()));
+        TORCH_CUDA_CHECK(cudaMemset(result_inject.get(), 0xff, result_inject.bytes()));
+        kernels::mixer_down_q8(w4.get(), nullptr, kRows4, kInject, kCols4, q4.get(), x4.get(), result.get(),
+                               result_inject.get(), 0.25f, t, nullptr);
+        CHECK(std::memcmp(result.download().data(), expected4.data(), result.bytes()) == 0);
+        CHECK(std::memcmp(result_inject.download().data(), expected_inject4.data(), result_inject.bytes()) == 0);
+    }
 }
 
 }  // namespace

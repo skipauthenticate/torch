@@ -369,13 +369,18 @@ int main() {
             check_experts(t, 640, 2560, false, 37, 300u);  // gate and up: the columns' inputs
         for (const Type t : {Type::IQ4_NL, Type::Q2_0})
             check_experts(t, 2560, 640, true, 23, 400u);  // down: each route's h
-        check_bf16(320, 10240, 37, 0.25f, 500u);          // a mixer's down projection, its SiLU
-        check_bf16(320, 10240, 70, 0.25f, 501u, 4);       // with its inject rows paired in
-        check_bf16(10240, 320, 9, 0.0f, 502u);            // up (the short-row kernel's shape)
-        check_bf16(512, 2560, 130, 0.0f, 503u);           // the router
-        check_bf16(512, 2560, 70, 0.0f, 505u, 1);         // with the shared expert's gate row: one row past the tiles
-        check_bf16(78, 264, 257, 0.25f, 506u, 3);         // packed weights with incomplete tiles and a second matrix
-        check_bf16(48, 264, 5, 0.0f, 504u);               // 33 chunks: lane 0's pass has two; rows short of a tile
+        // Qwen4-35B-A3B's experts (rows 512, width 2,048) in the formats of its unsloth files
+        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S, Type::IQ3_XXS})
+            check_experts(t, 512, 2048, false, 37, 310u);
+        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S})
+            check_experts(t, 2048, 512, true, 23, 410u);
+        check_bf16(320, 10240, 37, 0.25f, 500u);     // a mixer's down projection, its SiLU
+        check_bf16(320, 10240, 70, 0.25f, 501u, 4);  // with its inject rows paired in
+        check_bf16(10240, 320, 9, 0.0f, 502u);       // up (the short-row kernel's shape)
+        check_bf16(512, 2560, 130, 0.0f, 503u);      // the router
+        check_bf16(512, 2560, 70, 0.0f, 505u, 1);    // with the shared expert's gate row: one row past the tiles
+        check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
+        check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
         check_expert_h();
         check_bf16_tc(320, 10240, 37, 0.25f, 600u);     // --fast-prefill: a mixer's down projection, its SiLU
         check_bf16_tc(320, 10240, 70, 0.25f, 601u, 4);  // with its inject rows paired in

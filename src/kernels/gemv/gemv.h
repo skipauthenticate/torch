@@ -95,7 +95,9 @@ constexpr bool mixer_down_q8_fuses(int columns, bool inject) {
     return inject || columns <= 3;
 }
 
-// The Q8_0 mixer down projection with its scaled SiLU and optional BF16 inject rows on the same F32 input.
+// The Q8_0 mixer down projection with its scaled SiLU and optional inject rows: BF16 rows `inject` on the same F32
+// input, or, with `inject` null and inject_rows > 0, the Q8_0 rows of w after its `rows` down rows (a merged
+// hc_*_down_inject) on the quantized input. Each output is bitwise gemv_q8 (Q8_0 rows) or gemv_bf16 (BF16 rows).
 void mixer_down_q8(const uint8_t* w, const uint8_t* inject, int rows, int inject_rows, int cols, const BlockQ8* xq,
                    const float* x, float* low, float* skip, float scale, int columns, cudaStream_t stream);
 
