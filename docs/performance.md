@@ -385,8 +385,8 @@ speculation on and off for every one of these requests.
 DeepSeek Harness (`dsh --profile headless`, thinking at its highest effort, the default sampling) on three coding
 tasks in a copy of the server's Python package (rename a helper across a file, write a rate limiter with its tests,
 add type hints to a module): 44,325 generated tokens at 52.3 tok/s with 0.8.0, and 48,072 at 55.6 tok/s with sampled
-copies (54.1, 57.1 and 54.7 tok/s per task against 52.1, 52.7 and 51.9). The steps that write or edit files gain the
-most, to 63-76 tok/s. The rate is each request's generated tokens over the time from its first streamed token to its
+copies (54.1, 57.1 and 54.7 tok/s per task against 52.1, 52.7 and 51.9). The steps that write a file gain the most:
+67.9 and 75.9 tok/s, against 55.2 and 55.0. The rate is each request's generated tokens over the time from its first streamed token to its
 last, from the client's session log.
 
 Tried and dropped: drafts drawn from the draft layer's own distribution with the request's random numbers (an exact
