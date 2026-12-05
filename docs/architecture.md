@@ -248,8 +248,10 @@ ms. The host's work per token is the embedding row, the PLE rows, one graph laun
   - With `adaptive-stop`, drafting stops once one or two more drafts could not beat the best window so far.
   - It is deterministic and changes only how many drafts are verified. The benchmarks use `--spec 5 --spec-policy
     adaptive-stop`: at most 5 drafts, 2.0-2.8 verified on average [M4].
-- **Copied passages.** When the last eight tokens match an earlier passage, Torch can propose the next seven
-  tokens from that passage. Each match must have the same continuation. The target checks each proposed token.
+- **Copied passages.** When the last eight tokens match an earlier passage anywhere in the prompt or the answer,
+  Torch can propose the next seven tokens from that passage. Each match must have the same continuation. The target
+  checks each proposed token: a greedy request against its argmax, a sampled one against its own draw, so the tokens
+  are the same either way. An agent's edits copy the files it read, often many turns earlier.
   A buffered greedy request can set `torch.long_copy` to check up to 256 positions together. The engine saves the
   state in unused prompt memory before the check. A wrong token restores that state and triggers a short check.
   An edit inside a previously matching passage also selects short checks. Streaming, sampling, tool calls, and custom

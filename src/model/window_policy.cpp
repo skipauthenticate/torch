@@ -19,7 +19,7 @@ constexpr int kProbeEvery = 32;  // windows of no drafts after which one draft i
 
 std::span<const int32_t> matching_continuation(std::span<const int32_t> history, int depth, size_t generated) {
     constexpr size_t suffix = 8;
-    const auto recent = history.last(std::min<size_t>(history.size(), 16384));
+    const auto recent = history;  // the whole prompt: an agent copies from files it read many turns before
     if (depth <= 0 || recent.size() < suffix + static_cast<size_t>(depth))
         return {};
     const auto key = recent.last(suffix);

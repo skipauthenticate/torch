@@ -338,7 +338,11 @@ Result Generator::generate(const Request& r, const Observer& o) {
             return policy.more(drafted, prob);
         };
         std::vector<model::Drafted> d = out.variants[0].drafts.back();
-        const int limit = adaptive && !r.sample ? std::max(r.spec, r.copy_depth) : r.spec;
+        // Copied passages: a greedy request checks up to copy_depth tokens (wide windows past kMaxColumns), a sampled
+        // one up to kMaxColumns - 1, since its accept step draws every column from one window's logits.
+        const int limit = !adaptive  ? r.spec
+                          : r.sample ? std::max(r.spec, std::min(r.copy_depth, model::kMaxColumns - 1))
+                                     : std::max(r.spec, r.copy_depth);
         out.depth_tried.assign(static_cast<size_t>(limit), 0), out.depth_accepted.assign(static_cast<size_t>(limit), 0);
         std::vector<int32_t> win, a(static_cast<size_t>(limit) + 1);
         std::vector<int32_t> copy;  // the next window's copied tokens: a copy, since `sequence` grows meanwhile
@@ -438,7 +442,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
             }
             const auto extend_start = Clock::now();
             const bool continuing = sequence.size() < total;
-            if (continuing && adaptive && !r.sample) {
+            if (continuing && adaptive) {
                 const auto next = next_copy();  // points into `sequence`: copied before it can grow
                 copy.assign(next.begin(), next.end());
             }
