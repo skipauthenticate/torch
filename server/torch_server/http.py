@@ -56,19 +56,46 @@ def _number(body, key, low, high, default, integer=False, low_open=False):
     return v
 
 
-def _text(content, role, param):
-    """A message's content as the template takes it: a string, or text parts; images and audio are refused."""
+MAX_IMAGES = 64  # a prompt's images (the engine's limit for a sequence)
+
+
+def _text(content, role, param, images=None, vision_tokens=0):
+    """A message's content as the template takes it: a string, or a list of text parts and, in a user message when
+    the server has a vision encoder, image_url parts with a data URL; each picture is decoded and resized here
+    (images.py), appended to `images` as (rgb, width, height), and becomes an empty image_url part for the template.
+    Audio is refused."""
     if content is None:
         return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
+        out = []
         for part in content:
-            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
-                raise RequestError(400, f"Only text content is supported; {role} content has a part that is not "
-                                        "text.", param)
-        return [{"type": "text", "text": p["text"]} for p in content]
-    raise RequestError(400, "A message's content must be a string or a list of text parts.", param)
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind == "text" and isinstance(part.get("text"), str):
+                out.append({"type": "text", "text": part["text"]})
+            elif kind == "image_url" and role == "user" and vision_tokens:
+                from .images import ImageError, from_url  # Pillow only when an image comes
+
+                url = part.get("image_url")
+                url = url.get("url") if isinstance(url, dict) else url
+                if len(images) == MAX_IMAGES:
+                    raise RequestError(400, f"A conversation may hold at most {MAX_IMAGES} images.", param)
+                try:
+                    images.append(from_url(url, vision_tokens))
+                except ImageError as e:
+                    raise RequestError(400, str(e), param) from None
+                out.append({"type": "image_url", "image_url": {}})  # the key and the type: templates test either
+            elif kind == "image_url":
+                raise RequestError(400, "Images go in user messages, and this server takes them only when it is "
+                                        "started with a vision encoder (--vision)." if vision_tokens else
+                                   "This server was started without a vision encoder (--vision): it takes text "
+                                   "only.", param)
+            else:
+                raise RequestError(400, f"Only text and image content is supported; {role} content has a part that "
+                                        "is neither.", param)
+        return out
+    raise RequestError(400, "A message's content must be a string or a list of text and image parts.", param)
 
 
 def _name(x):
@@ -344,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise RequestError(400, "messages must be a non-empty list.", "messages")
-        rendered = []
+        rendered, images = [], []
         for i, m in enumerate(messages):
             if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
                 raise RequestError(400, "Each message needs a role of system, developer, user, assistant or tool.",
@@ -353,7 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                                                           or rendered[-1].get("tool_calls"))):
                 raise RequestError(400, "Put each tool message after the assistant message that made the call.",
                                    f"messages[{i}]")
-            r = {"role": m["role"], "content": _text(m.get("content"), m["role"], f"messages[{i}].content")}
+            r = {"role": m["role"], "content": _text(m.get("content"), m["role"], f"messages[{i}].content", images,
+                                                     s.engine.vision_tokens)}
             if m["role"] == "assistant" and isinstance(m.get("reasoning_content"), str):
                 r["reasoning_content"] = m["reasoning_content"]
             if m["role"] == "assistant" and m.get("tool_calls"):
@@ -379,6 +407,8 @@ class Handler(BaseHTTPRequestHandler):
         template_effort = s.chat.effort(EFFORT[effort]) if thinking and effort else None
         try:
             ids, stable = s.chat.prompt(rendered, thinking, template_effort, tools)
+            # each image's one placeholder becomes its tokens (32 x 32 pixels each)
+            ids, stable, starts = s.chat.expand_images(ids, stable, [(w // 32) * (h // 32) for _, w, h in images])
         except ChatError as e:
             raise RequestError(400, str(e), "messages") from None
 
@@ -408,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
             "frequency_penalty": _number(body, "frequency_penalty", -2.0, 2.0, 0.0),
             "repetition_penalty": _number(body, "repetition_penalty", 0.0, 10.0, 1.0, low_open=True),
             "stop_ids": list(END_IDS),
+            "images": [(rgb, w, h, start) for (rgb, w, h), start in zip(images, starts)],
         }
         penalties = (params["presence_penalty"] != 0 or params["frequency_penalty"] != 0
                      or params["repetition_penalty"] != 1)

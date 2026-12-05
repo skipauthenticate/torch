@@ -1,0 +1,21 @@
+[
+ {
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What does the sign say, and what shapes are below it?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "images": [
+   "images/sign.ppm.gz"
+  ]
+ },
+ {
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Which day sold the most apples, and how many?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "images": [
+   "images/chart.ppm.gz"
+  ]
+ },
+ {
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHere are two pictures. <|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>Describe each one in a sentence.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "images": [
+   "images/sign.ppm.gz",
+   "images/chart.ppm.gz"
+  ]
+ }
+]

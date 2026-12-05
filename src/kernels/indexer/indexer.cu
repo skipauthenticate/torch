@@ -15,10 +15,13 @@ __device__ __forceinline__ float f16_load(uint16_t bits) {
 
 // The rotary embedding of dimension i < n_rot / 2 of a head held in shared memory (head[i], head[i + n_rot / 2]),
 // at `position`: the expressions of rope_kernel (kernels/attention).
-__device__ __forceinline__ void rotate(float* head, int i, int n_rot, int position, float base) {
+// kMrope: the position from the sequence's M-RoPE struct (kernels/attention/mrope.h); without it, `position`.
+template <bool kMrope>
+__device__ __forceinline__ void rotate(float* head, int i, int n_rot, int position, float base, const Mrope* mrope) {
     const int half_rot = n_rot / 2;
     const float theta_scale = powf(base, -2.0f / static_cast<float>(n_rot));
-    const float theta = static_cast<float>(position) * powf(theta_scale, static_cast<float>(i));
+    const int p = kMrope ? mrope_position(mrope, position, i) : position;
+    const float theta = static_cast<float>(p) * powf(theta_scale, static_cast<float>(i));
     const float c = cosf(theta), s = sinf(theta);
     const float x0 = head[i], x1 = head[i + half_rot];
     head[i] = x0 * c - x1 * s;
@@ -36,9 +39,10 @@ __device__ __forceinline__ float norm_value(float x, const float* w, float eps) 
 }
 
 // Block (head, column): heads 0-3 are the query heads, head 4 the raw key (to the ring, or to raw[t] for a chunk).
+template <bool kMrope>
 __global__ void __launch_bounds__(kThreads)
     index_prepare_kernel(const float* q_raw, const float* k_raw, const float* q_norm, float* q_out, uint16_t* ring,
-                         uint16_t* raw, const int32_t* pos, int n_rot, float base, float eps) {
+                         uint16_t* raw, const int32_t* pos, int n_rot, float base, float eps, const Mrope* mrope) {
     __shared__ float head[kIndexDim];
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int position = *pos + t;
@@ -54,15 +58,16 @@ __global__ void __launch_bounds__(kThreads)
     head[i] = norm_value(q_raw[at], q_norm, eps);
     __syncthreads();
     if (i < n_rot / 2)
-        rotate(head, i, n_rot, position, base);
+        rotate<kMrope>(head, i, n_rot, position, base, mrope);
     __syncthreads();
     q_out[at] = head[i];
 }
 
 // Block j pools block b = *pos / 4 + j when its last position 4b + 3 is inside the window.
+template <bool kMrope>
 __global__ void __launch_bounds__(kThreads)
     index_pool_kernel(const uint16_t* ring, const float* k_norm, uint16_t* pooled, const int32_t* pos, int n_rot,
-                      float base, float eps, int columns) {
+                      float base, float eps, int columns, const Mrope* mrope) {
     __shared__ float head[kIndexDim];
     const int p = *pos, b = p / kIndexPool + blockIdx.x, i = threadIdx.x;
     if (kIndexPool * b + kIndexPool - 1 < p || kIndexPool * b + kIndexPool - 1 > p + columns - 1)
@@ -73,16 +78,17 @@ __global__ void __launch_bounds__(kThreads)
     head[i] = norm_value(s * 0.25f, k_norm, eps);
     __syncthreads();
     if (i < n_rot / 2)
-        rotate(head, i, n_rot, kIndexPool * b, base);
+        rotate<kMrope>(head, i, n_rot, kIndexPool * b, base, mrope);
     __syncthreads();
     pooled[int64_t{b} * kIndexDim + i] = __half_as_ushort(__float2half_rn(head[i]));
 }
 
 // A chunk's pooling: block j pools block b = *pos / 4 + j when its last position 4b + 3 is inside the chunk, members
 // before the chunk from the ring and the others from raw[position - *pos]; the expressions of index_pool_kernel.
+template <bool kMrope>
 __global__ void __launch_bounds__(kThreads)
     index_pool_chunk_kernel(const uint16_t* ring, const uint16_t* raw, const float* k_norm, uint16_t* pooled,
-                            const int32_t* pos, int n_rot, float base, float eps, int columns) {
+                            const int32_t* pos, int n_rot, float base, float eps, int columns, const Mrope* mrope) {
     __shared__ float head[kIndexDim];
     const int p = *pos, b = p / kIndexPool + blockIdx.x, i = threadIdx.x;
     if (kIndexPool * b + kIndexPool - 1 < p || kIndexPool * b + kIndexPool - 1 > p + columns - 1)
@@ -97,7 +103,7 @@ __global__ void __launch_bounds__(kThreads)
     head[i] = norm_value(s * 0.25f, k_norm, eps);
     __syncthreads();
     if (i < n_rot / 2)
-        rotate(head, i, n_rot, kIndexPool * b, base);
+        rotate<kMrope>(head, i, n_rot, kIndexPool * b, base, mrope);
     __syncthreads();
     pooled[int64_t{b} * kIndexDim + i] = __half_as_ushort(__float2half_rn(head[i]));
 }
@@ -376,29 +382,35 @@ int64_t index_score_floats(int max_ctx, int columns) {
 }
 
 void index_prepare(const float* q_raw, const float* k_raw, const float* q_norm, float* q_out, uint16_t* ring,
-                   const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream) {
-    index_prepare_kernel<<<dim3(kIndexHeads + 1, columns), kThreads, 0, stream>>>(q_raw, k_raw, q_norm, q_out, ring,
-                                                                                  nullptr, pos, n_rot, base, eps);
+                   const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream,
+                   const Mrope* mrope) {
+    const auto kernel = mrope ? index_prepare_kernel<true> : index_prepare_kernel<false>;
+    kernel<<<dim3(kIndexHeads + 1, columns), kThreads, 0, stream>>>(q_raw, k_raw, q_norm, q_out, ring, nullptr, pos,
+                                                                    n_rot, base, eps, mrope);
 }
 
 void index_prepare_chunk(const float* q_raw, const float* k_raw, const float* q_norm, float* q_out, uint16_t* raw,
-                         const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream) {
-    index_prepare_kernel<<<dim3(kIndexHeads + 1, columns), kThreads, 0, stream>>>(q_raw, k_raw, q_norm, q_out, nullptr,
-                                                                                  raw, pos, n_rot, base, eps);
+                         const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream,
+                         const Mrope* mrope) {
+    const auto kernel = mrope ? index_prepare_kernel<true> : index_prepare_kernel<false>;
+    kernel<<<dim3(kIndexHeads + 1, columns), kThreads, 0, stream>>>(q_raw, k_raw, q_norm, q_out, nullptr, raw, pos,
+                                                                    n_rot, base, eps, mrope);
 }
 
 void index_pool_chunk(uint16_t* ring, const uint16_t* raw, const float* k_norm, uint16_t* pooled, const int32_t* pos,
-                      int n_rot, float base, float eps, int columns, cudaStream_t stream) {
-    index_pool_chunk_kernel<<<(columns + kIndexPool - 1) / kIndexPool + 1, kThreads, 0, stream>>>(
-        ring, raw, k_norm, pooled, pos, n_rot, base, eps, columns);
+                      int n_rot, float base, float eps, int columns, cudaStream_t stream, const Mrope* mrope) {
+    const auto pool = mrope ? index_pool_chunk_kernel<true> : index_pool_chunk_kernel<false>;
+    pool<<<(columns + kIndexPool - 1) / kIndexPool + 1, kThreads, 0, stream>>>(ring, raw, k_norm, pooled, pos, n_rot,
+                                                                               base, eps, columns, mrope);
     // after the pooling: the rows it overwrites may be the ones the block straddling the chunk start read
     index_ring_store_kernel<<<std::min(columns, kIndexRing), kThreads, 0, stream>>>(raw, ring, pos, columns);
 }
 
 void index_pool(const uint16_t* ring, const float* k_norm, uint16_t* pooled, const int32_t* pos, int n_rot, float base,
-                float eps, int columns, cudaStream_t stream) {
-    index_pool_kernel<<<(columns + kIndexPool - 1) / kIndexPool + 1, kThreads, 0, stream>>>(ring, k_norm, pooled, pos,
-                                                                                            n_rot, base, eps, columns);
+                float eps, int columns, cudaStream_t stream, const Mrope* mrope) {
+    const auto kernel = mrope ? index_pool_kernel<true> : index_pool_kernel<false>;
+    kernel<<<(columns + kIndexPool - 1) / kIndexPool + 1, kThreads, 0, stream>>>(ring, k_norm, pooled, pos, n_rot, base,
+                                                                                 eps, columns, mrope);
 }
 
 void index_score(const float* q, const uint16_t* pooled, float* scores, const int32_t* pos, int max_blocks, int columns,

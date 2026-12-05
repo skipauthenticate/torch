@@ -55,6 +55,11 @@ def main(argv=None):
     p.add_argument("--prefix-disk", type=Path, help="enable disk checkpoints in this private directory (mode 0700)")
     p.add_argument("--prefix-disk-gib", type=float, help="disk checkpoint limit in GiB (default 8 with --prefix-disk)")
     p.add_argument("--swaps", type=int, default=128, help="experts made resident after each generated window")
+    p.add_argument("--vision", help="the model's vision encoder (its mmproj file): user messages may hold images "
+                                    "(image_url parts with data URLs)")
+    p.add_argument("--vision-max-tokens", type=int, default=1024,
+                   help="the largest image in tokens of 32 x 32 pixels: bigger ones are scaled down to it "
+                        "(default %(default)s, about a megapixel)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--api-key", default=os.environ.get("TORCH_SERVER_API_KEY"),
@@ -71,6 +76,8 @@ def main(argv=None):
                                           or not 0 < a.prefix_disk_gib < 2**32):
         p.error("--prefix-disk-gib needs --prefix-disk and a positive finite size.")
     disk_bytes = int((a.prefix_disk_gib or 8) * 2**30) if a.prefix_disk else 0
+    if not 64 <= a.vision_max_tokens <= 16384:
+        p.error("--vision-max-tokens takes 64 to 16,384.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
     calibration = calibration_for(a.model)
@@ -101,13 +108,15 @@ def main(argv=None):
         try:
             engine = Engine(a.library, a.model, a.draft, a.draft_vocab, a.draft_head_rows, a.placement, a.context,
                             a.prefill, a.lend_kv, a.swaps, a.fast_prefill, int(a.prefix_memory_gib * 2**30),
-                            a.prefix_disk, disk_bytes)
+                            a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
         server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default)
-        logging.info("serving %s on http://%s:%d/v1 (context %d, speculative %s, placement %s, draft vocabulary %s)",
-                     name, a.host, server.server_address[1], a.context, "on" if engine.has_draft else "off",
-                     a.placement or "none", f"{a.draft_vocab} ({a.draft_head_rows} rows)" if a.draft_vocab else "all")
+        logging.info("serving %s on http://%s:%d/v1 (context %d, speculative %s, placement %s, draft vocabulary %s, "
+                     "images %s)", name, a.host, server.server_address[1], a.context,
+                     "on" if engine.has_draft else "off", a.placement or "none",
+                     f"{a.draft_vocab} ({a.draft_head_rows} rows)" if a.draft_vocab else "all",
+                     f"up to {engine.vision_tokens} tokens" if engine.vision_tokens else "off")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

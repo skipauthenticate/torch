@@ -118,6 +118,14 @@ Config Config::read(const gguf::File& f) {
     // M-RoPE sections: for text every position axis is equal, so they must cover exactly the n_rot / 2 pairs.
     const auto sections = required<std::vector<int32_t>>(f, key("rope.dimension_sections"));
     expect(std::accumulate(sections.begin(), sections.end(), 0) * 2 == c.n_rot, "rope.dimension_sections");
+    expect(sections.size() >= 3 && std::all_of(sections.begin(), sections.end(), [](int32_t s) { return s >= 0; }) &&
+               (sections.size() < 4 || sections[3] == 0),
+           "rope.dimension_sections");
+    c.rope_sections = {sections[0], sections[1], sections[2]};
+    if (const auto image = f.get<uint32_t>(key("ple.image_token_id"))) {
+        expect(*image < static_cast<uint32_t>(c.n_vocab), "ple.image_token_id");
+        c.image_token = static_cast<int32_t>(*image);
+    }
     return c;
 }
 

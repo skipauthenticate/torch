@@ -22,10 +22,12 @@
       computed on the CPU): the reference's own noise, from which the thresholds are set.
 
 A reference file is a JSON list of {"prompt", "tokens", "steps": [{"id", "top": [[token, logprob], ...]}], "text"},
-one entry per prompt. Standard library only.
+one entry per prompt, with "images" (PPM files next to it, one per image token of "tokens") for a prompt with images.
+Standard library only.
 """
 import argparse
 import glob
+import gzip
 import json
 import math
 import os
@@ -34,6 +36,23 @@ import subprocess
 import sys
 
 
+
+
+def ppm(path, work):
+    """The PPM file at path, or path's gzip-compressed one unpacked into work (tests/model/images/*.ppm.gz)."""
+    if not path.endswith(".gz"):
+        return path
+    out = os.path.join(work, os.path.basename(path)[:-3])
+    with gzip.open(path, "rb") as f, open(out, "wb") as g:
+        g.write(f.read())
+    return out
+
+
+def ppm_size(path):
+    """(width, height) of a binary PPM."""
+    with open(path, "rb") as f:
+        fields = f.read(64).split()
+    return int(fields[1]), int(fields[2])
 
 
 def kl(ref_top, other_top):
@@ -77,20 +96,34 @@ def compare(args):
     results, failures, all_kl = [], 0, []
     for i, case in enumerate(ref):
         forced = case["tokens"] + [s["id"] for s in case["steps"][:-1]]
+        # a prompt with images (an entry's "images": PPM files next to the reference, one per image token of
+        # "tokens"): prefill chunks up to the generated positions, which go one at a time; positions count each
+        # image's (width / 32) x (height / 32) tokens
+        images = [ppm(os.path.join(os.path.dirname(os.path.abspath(args.ref)), p), args.work)
+                  for p in case.get("images", [])]
         jsonl = f"{args.work}/parity-{i}.jsonl"
         ids = f"{args.work}/parity-{i}.tokens"
         with open(ids, "w") as f:
             f.write(",".join(map(str, forced)))
         cmd = [args.torch, "run", args.model, "--tokens", "@" + ids, "-n", "0", "--top", "5", "--json", jsonl]
-        if len(forced) > 2048:
-            cmd += ["--context", str(-(-len(forced) // 256) * 256)]
+        image_tokens = 0
+        if images:
+            if not args.vision:
+                sys.exit("this reference has images: give --vision MMPROJ")
+            cmd += ["--vision", args.vision, "--prefill", "4096", "--window-last", str(len(case["steps"]))]
+            for path in images:
+                cmd += ["--image", path]
+                w, h = ppm_size(path)
+                image_tokens += (w // 32) * (h // 32) - 1
+        if len(forced) + image_tokens > 2048:
+            cmd += ["--context", str(-(-(len(forced) + image_tokens) // 256) * 256)]
         if args.resident is not None:
             cmd += ["--resident", str(args.resident)]
         if args.placement:
             cmd += ["--placement", args.placement]
         if args.window is not None:
             cmd += ["--window", str(args.window)]
-        first = len(case["tokens"]) - 1  # the position that predicts the first generated token
+        first = len(case["tokens"]) + image_tokens - 1  # the position that predicts the first generated token
         dumps = f"{args.work}/gaps-{i}" if args.gaps and len(forced) > 2051 else None
         env = None
         if dumps:
@@ -103,8 +136,8 @@ def compare(args):
             print(run.stdout.split("\npos")[0])  # the budget table
         speed = [l for l in run.stdout.splitlines() if l.startswith("experts:")]
         with open(jsonl) as f:
-            lines = [json.loads(l) for l in f]
-        ours = [{t: lp for t, lp in line["top"]} for line in lines[first:]]
+            lines = {line["pos"]: line for line in map(json.loads, f)}  # a prefill chunk prints its last position
+        ours = [{t: lp for t, lp in lines[p]["top"]} for p in range(first, first + len(case["steps"]))]
         rows = check(case["steps"], ours, args.tie)
         ok, agree, ties, gap, kls = summarize(case["prompt"][:40], rows)
         failures += not ok
@@ -182,6 +215,7 @@ c.add_argument("--max-mean-kl", type=float, default=0.00328)
 c.add_argument("--window", type=int)
 c.add_argument("--placement")
 c.add_argument("--gaps", action="store_true")
+c.add_argument("--vision", help="the vision encoder (mmproj) for a reference with images")
 s = sub.add_parser("spread")
 s.add_argument("--a", required=True)
 s.add_argument("--b", required=True)

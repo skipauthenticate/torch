@@ -28,10 +28,24 @@
 #include "model/window_policy.h"
 #include "runtime/prefix_cache.h"
 
+namespace torch::model {
+class Vision;  // model/vision.h
+}
+
 namespace torch::runtime {
+
+// An image in a request's prompt: its pixels, and where its tokens are.
+struct Image {
+    const uint8_t* rgb = nullptr;  // height rows of width pixels, 3 bytes (R, G, B) each; read during generate()
+    int width = 0, height = 0;     // multiples of 32 pixels (model/vision.h)
+    size_t start = 0;  // the prompt index of its first token; (width / 32) x (height / 32) image tokens from there
+};
 
 struct Request {
     std::vector<int32_t> prompt;
+    // The prompt's images, in prompt order, inside its prefilled part (`stable`); their positions in `prompt` hold
+    // the image token (Config::image_token). Needs a generator with a vision encoder (set_vision).
+    std::vector<Image> images;
     int max_tokens = 16;
     std::vector<int32_t> stop_ids;  // generation stops after any of these (the stop id is kept)
     // Speculation: up to `spec` drafts per verify window (0: one token at a time; needs the draft layer) and how many a
@@ -117,6 +131,8 @@ public:
     Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns,
               const PrefixOptions& options = {});
     void forget();
+    // The vision encoder for requests with images (null: none); it runs on the model's stream.
+    void set_vision(model::Vision* vision) noexcept { vision_ = vision; }
 
     // Runs one request. Throws Error when the model fails; a cancel returns with Result::cancelled.
     Result generate(const Request& request, const Observer& observer = {});
@@ -127,6 +143,7 @@ public:
 private:
     model::Model& m_;
     model::Draft* draft_;
+    model::Vision* vision_ = nullptr;
     int variants_, prefill_columns_;
     std::vector<int32_t> sequence_;
     std::unique_ptr<PrefixCache> prefix_;

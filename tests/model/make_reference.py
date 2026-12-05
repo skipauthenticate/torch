@@ -6,11 +6,19 @@ greedy continuation and the top-5 log-probabilities at every step.
   make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json [--steps 32]
 
 The server must run the same model file Torch is compared on, with one slot and greedy decoding (temperature 0);
-docs/development.md lists the options each committed reference was made with. Standard library only.
+docs/development.md lists the options each committed reference was made with. An entry with "images" (PPM files,
+gzip-compressed or not, next to the prompts file) has one <|vision_start|><|image_pad|><|vision_end|> per image in
+its prompt: the server (started with the vision encoder, --mmproj) gets the pictures as multimodal data, and the
+entry's tokens hold one image token per image, as parity.py feeds them. Standard library only.
 """
 import argparse
+import base64
+import gzip
 import json
+import os
 import urllib.request
+
+IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 
 
 def post(server, path, body):
@@ -29,8 +37,28 @@ def main():
     a = ap.parse_args()
     out = []
     for entry in json.load(open(a.prompts)):
-        tokens = post(a.server, "/tokenize", {"content": entry["prompt"], "add_special": False})["tokens"]
-        r = post(a.server, "/completion", {"prompt": tokens, "n_predict": a.steps, "temperature": 0.0, "top_k": 1,
+        tokenize = lambda text: post(a.server, "/tokenize", {"content": text, "add_special": False,  # noqa: E731
+                                                             "parse_special": True})["tokens"]
+        images = entry.get("images", [])
+        if images:
+            parts = entry["prompt"].split(IMAGE)
+            if len(parts) != len(images) + 1:
+                raise SystemExit(f"{entry['prompt'][:40]!r} needs one {IMAGE} per image")
+            tokens = tokenize(parts[0])
+            for part in parts[1:]:
+                tokens += tokenize(IMAGE) + tokenize(part)
+            data = []
+            for path in images:
+                path = os.path.join(os.path.dirname(os.path.abspath(a.prompts)), path)
+                with (gzip.open if path.endswith(".gz") else open)(path, "rb") as f:
+                    data.append(base64.b64encode(f.read()).decode())
+            # the server's media marker is random unless its environment pins one; /props reports it
+            with urllib.request.urlopen(a.server + "/props", timeout=60) as resp:
+                marker = json.loads(resp.read()).get("media_marker", "<__media__>")
+            prompt = {"prompt_string": entry["prompt"].replace(IMAGE, marker), "multimodal_data": data}
+        else:
+            tokens = prompt = tokenize(entry["prompt"])
+        r = post(a.server, "/completion", {"prompt": prompt, "n_predict": a.steps, "temperature": 0.0, "top_k": 1,
                                            "n_probs": 5, "cache_prompt": False, "ignore_eos": True,
                                            "post_sampling_probs": False})
         steps = [{"id": p["id"], "top": [[t["id"], t["logprob"]] for t in p["top_logprobs"]]}
@@ -40,8 +68,10 @@ def main():
         for s in steps:  # greedy: the chosen token is the most likely one
             if s["id"] != s["top"][0][0]:
                 raise SystemExit("the server did not decode greedily; start it with --temp 0")
-        out.append({"prompt": entry["prompt"], "tokens": tokens, "steps": steps, "text": r["content"]})
-        print(f"{len(tokens):4d} prompt tokens: {r['content'][:70]!r}")
+        out.append({"prompt": entry["prompt"], "tokens": tokens, "steps": steps, "text": r["content"]} |
+                   ({"images": images} if images else {}))
+        print(f"{len(tokens):4d} prompt tokens ({r.get('timings', {}).get('prompt_n')} with the images): "
+              f"{r['content'][:70]!r}")
     with open(a.out, "w") as f:
         json.dump(out, f, indent=1)
 

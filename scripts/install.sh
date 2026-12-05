@@ -60,6 +60,7 @@ if [ -z "$QUANT" ]; then
     QUANT_FROM=$([ -n "$REMEMBERED" ] && echo "$SHARE/quant" || echo "the default")
 fi
 FOLDER=$QUANT BUILD_DRAFT=1  # the shards' folder in the repository; a Qwen3.8 file's draft layer is built here
+VISION=""                    # the vision encoder, at the repository's root: images in prompts (Qwen4)
 case "$QUANT" in
     IQ3_S)
         GGUF_REPO=ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF GGUF_LICENSE=Apache-2.0
@@ -73,10 +74,14 @@ case "$QUANT" in
         SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,248045,846,198,248046,198,248045 ;;
     Qwen4-UD-Q6_K_XL)  # the draft layer is the multi-token-prediction block in shard 1
         GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF GGUF_LICENSE=Apache-2.0 FOLDER=UD-Q6_K_XL BUILD_DRAFT=0
+        VISION=mmproj-BF16.gguf
         GGUF_REVISION=85a51187d937d87d799be9a10fa30732ee31432c
         SHARDS=(Qwen4-35B-A3B-UD-Q6_K_XL-0000{1,2}-of-00002.gguf)
         SMOKE_PROMPT=248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,3710,369,279,6511,314,9338,30,21134,303,799,11316,13,248046,198,248045,74455,198,248068,248069
-        SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,2,220,16,15,7891,88 ;;
+        SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,2,220,16,15,7891,88
+        # the image smoke test: tests/model/images/chart.ppm.gz with "Which day sold the most apples, and how many?"
+        SMOKE_IMAGE_PROMPT=248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,248053,248056,248054,22365,1834,5898,279,1379,39332,11,321,1204,1599,30,248046,198,248045,74455,198,248068,248069
+        SMOKE_IMAGE_IDS=27775,383,279,3498,9207,3766,25,271,12,561,18016,3498,364,2972,10772,332 ;;
     *)
         echo "install.sh: --quant takes IQ3_S, UD-IQ3_XXS or Qwen4-UD-Q6_K_XL, not $QUANT (from $QUANT_FROM)." >&2
         exit 2 ;;
@@ -197,11 +202,13 @@ fi
 # The server launcher for this model file: written by the server step, and again whenever the models step runs.
 write_launcher() {
     mkdir_p "$PREFIX/bin"
+    local vision=""
+    [ -z "$VISION" ] || vision=" --vision \"$MODELS/$VISION\""
     cat >"$PREFIX/bin/torch-server" <<EOF
 #!/bin/sh
 # torch_server with the files scripts/install.sh installed (docs/server.md); more options after these are passed on.
 PYTHONPATH="$SHARE/server" exec "$SHARE/venv/bin/python" -m torch_server --library "$PREFIX/lib/libtorch_engine.so" \\
-  --torch-bin "$PREFIX/bin/torch" --model "$MODELS/$SHARD1" --draft "$DRAFT" "\$@"
+  --torch-bin "$PREFIX/bin/torch" --model "$MODELS/$SHARD1" --draft "$DRAFT"$vision "\$@"
 EOF
     chmod 755 "$PREFIX/bin/torch-server"
     echo "wrote $PREFIX/bin/torch-server ($SHARD1)"
@@ -266,14 +273,21 @@ curl_auth() {  # the token reaches curl through a file descriptor, never the com
         curl "$@"
     fi
 }
-shard_url() { echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/$FOLDER/$1"; }
+# a shard is in the quant's folder, the vision encoder at the repository's root
+shard_url() {
+    local at="$FOLDER/$1"
+    [ "$1" != "$VISION" ] || at=$1
+    echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/$at"
+}
 part_bytes() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
 if step models; then
     mkdir_p "$MODELS"
-    # Every missing shard's size first, so one disk check covers them all: the bytes their .part files still lack.
+    FILES=("${SHARDS[@]}")
+    [ -z "$VISION" ] || FILES+=("$VISION")
+    # Every missing file's size first, so one disk check covers them all: the bytes their .part files still lack.
     sizes=() missing=0
-    for i in "${!SHARDS[@]}"; do
-        f=${SHARDS[$i]}
+    for i in "${!FILES[@]}"; do
+        f=${FILES[$i]}
         path="$MODELS/$f"
         [ -e "$path" ] && continue
         url=$(shard_url "$f")
@@ -284,9 +298,9 @@ if step models; then
         sizes[i]=$size
         missing=$((missing + size - have))
     done
-    [ "$missing" = 0 ] || need_space "$MODELS" "$missing" "downloading the missing shards of $QUANT"
-    for i in "${!SHARDS[@]}"; do
-        f=${SHARDS[$i]}
+    [ "$missing" = 0 ] || need_space "$MODELS" "$missing" "downloading the missing files of $QUANT"
+    for i in "${!FILES[@]}"; do
+        f=${FILES[$i]}
         path="$MODELS/$f"
         if [ -e "$path" ]; then
             verified "$path" "$f" || die "$path is not the expected file: move it away and run again to download it."
@@ -352,6 +366,16 @@ if step smoke; then
     got=$(sed -n 's/^generated tokens: //p' "$SHARE/smoke.log")
     [ "$got" = "$SMOKE_IDS" ] || die "the smoke test generated $got, expected $SMOKE_IDS ($SHARE/smoke.log)."
     echo "smoke test: the expected tokens from $SHARD1 ($QUANT)"
+    if [ -n "$VISION" ]; then  # an image through the vision encoder
+        gzip -dc "$SRC/tests/model/images/chart.ppm.gz" >"$SHARE/smoke-image.ppm"
+        wrapped "$PREFIX/bin/torch" run "$MODELS/$SHARD1" --tokens "$SMOKE_IMAGE_PROMPT" -n 16 --quiet --prefill 4096 \
+            --vision "$MODELS/$VISION" --image "$SHARE/smoke-image.ppm" >>"$SHARE/smoke.log" 2>&1 ||
+            die "the image smoke test failed: see $SHARE/smoke.log"
+        got=$(sed -n 's/^generated tokens: //p' "$SHARE/smoke.log" | tail -n 1)
+        [ "$got" = "$SMOKE_IMAGE_IDS" ] ||
+            die "the image smoke test generated $got, expected $SMOKE_IMAGE_IDS ($SHARE/smoke.log)."
+        echo "smoke test: the expected tokens for an image through $VISION"
+    fi
 fi
 
 cat <<EOF

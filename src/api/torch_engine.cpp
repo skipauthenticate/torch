@@ -15,6 +15,7 @@
 #include "core/error.h"
 #include "model/draft.h"
 #include "model/model.h"
+#include "model/vision.h"
 #include "runtime/generator.h"
 
 using namespace torch;
@@ -23,6 +24,7 @@ struct torch_engine {
     model::Options options;
     std::unique_ptr<model::Model> model;
     std::unique_ptr<model::Draft> draft;
+    std::unique_ptr<model::Vision> vision;
     std::unique_ptr<runtime::Generator> generator;
     int swaps = 0;
     std::mutex busy;                  // one request at a time
@@ -34,7 +36,9 @@ struct torch_engine {
 namespace {
 
 constexpr int kSpecDrafts = 5;
+constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
 constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
+constexpr size_t kAbi3Params = offsetof(torch_engine_params, images);
 constexpr size_t kOldStats = offsetof(torch_engine_stats, restored_tier);
 bool stats_size(uint32_t size) {
     return size == sizeof(torch_engine_stats) || size == kOldStats;
@@ -68,7 +72,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     // ABI 1 callers end the struct before fast_prefill
     const bool abi1 = o && o->struct_size == offsetof(torch_engine_options, fast_prefill);
     const bool abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2) || !o->model) {
+    const bool abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
+    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3) || !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
         return TORCH_ENGINE_INVALID;
@@ -109,10 +114,20 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
             }
             opt.reserve.push_back(model::Draft::reservation(opt.model, o->draft, variants, opt.context));
         }
+        const char* vision = !abi1 && !abi2 && !abi3 ? o->vision : nullptr;
+        const int vision_tokens = vision && o->vision_max_tokens > 0 ? o->vision_max_tokens : kVisionTokens;
+        if (vision) {
+            opt.images = true;
+            opt.reserve.push_back(model::Vision::reservation(vision, vision_tokens));
+        }
         e->model = std::make_unique<model::Model>(opt);
         if (o->draft)
             e->draft = std::make_unique<model::Draft>(*e->model, o->draft, variants, vocab, opt.context);
+        if (vision)
+            e->vision =
+                std::make_unique<model::Vision>(vision, e->model->config().n_embd, vision_tokens, e->model->stream());
         e->generator = std::make_unique<runtime::Generator>(*e->model, e->draft.get(), 1, opt.prefill_columns, prefix);
+        e->generator->set_vision(e->vision.get());
         *engine = e.release();
         return TORCH_ENGINE_OK;
     } catch (const std::exception& x) {
@@ -130,7 +145,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     if (!lock.owns_lock())
         return TORCH_ENGINE_BUSY;
     e->error.clear();
-    const bool extended = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi4 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool extended = abi4 || (p && p->struct_size == kAbi3Params);
     if (!ids || n_ids < 1 || stable < 0 || stable > n_ids || !p || (!extended && p->struct_size != kOldParams) ||
         p->max_tokens < 1 || (stats && !stats_size(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
         (p->speculative && !e->draft)) {
@@ -153,10 +169,40 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             }
         }
     }
+    const int n_images = abi4 ? p->n_images : 0;
+    if (n_images != 0 && (n_images < 0 || !p->images || !e->vision)) {
+        e->error = e->vision ? "Give the images with their count." : "This engine was opened without a vision encoder.";
+        return TORCH_ENGINE_INVALID;
+    }
+    // Each image: a size the encoder takes, and its tokens inside the stable prompt, after the previous image's,
+    // each the image token.
+    for (int i = 0, end = 0; i < n_images; ++i) {
+        const torch_engine_image& im = p->images[i];
+        int n = 0;
+        try {
+            n = im.rgb ? e->vision->tokens(im.width, im.height) : 0;
+        } catch (const std::exception& x) {
+            e->error = x.what();
+            return TORCH_ENGINE_INVALID;
+        }
+        const int32_t image_token = e->model->config().image_token;
+        if (!im.rgb || im.start < end || int64_t{im.start} + n > (stable ? stable : n_ids) ||
+            std::any_of(ids + im.start, ids + im.start + n, [&](int32_t id) { return id != image_token; })) {
+            e->error = "Image " + std::to_string(i) + " needs its pixels and its " + std::to_string(n) +
+                       " tokens (each " + std::to_string(image_token) +
+                       ") inside the stable prompt, after the previous image's.";
+            return TORCH_ENGINE_INVALID;
+        }
+        end = im.start + n;
+    }
     e->cancel = false;  // a cancel before this request does not stop it
     try {
         runtime::Request r;
         r.prompt.assign(ids, ids + n_ids);
+        for (int i = 0; i < n_images; ++i) {
+            const torch_engine_image& im = p->images[i];
+            r.images.push_back({im.rgb, im.width, im.height, static_cast<size_t>(im.start)});
+        }
         r.max_tokens = p->max_tokens;
         if (p->n_stop_ids > 0)
             r.stop_ids.assign(p->stop_ids, p->stop_ids + p->n_stop_ids);

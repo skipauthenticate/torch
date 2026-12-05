@@ -29,11 +29,15 @@ __host__ __device__ constexpr int64_t heads_scratch_offset(int heads, int chunks
 }
 
 // Block h, thread i < n_rot / 2.
-__global__ void rope_kernel(float* x, int64_t head_stride, int n_rot, const int32_t* pos, float base) {
+// kMrope: positions from the sequence's M-RoPE struct; without it the kernel is the plain rotation's, unchanged.
+template <bool kMrope>
+__global__ void rope_kernel(float* x, int64_t head_stride, int n_rot, const int32_t* pos, float base,
+                            const Mrope* mrope) {
     const int i = threadIdx.x;
     float* xh = x + blockIdx.x * head_stride;
     const float theta_scale = powf(base, -2.0f / static_cast<float>(n_rot));
-    const float theta = static_cast<float>(*pos) * powf(theta_scale, static_cast<float>(i));
+    const int p = kMrope ? mrope_position(mrope, *pos, i) : *pos;
+    const float theta = static_cast<float>(p) * powf(theta_scale, static_cast<float>(i));
     const float c = cosf(theta), s = sinf(theta);
     const int half_rot = n_rot / 2;
     const float x0 = xh[i], x1 = xh[i + half_rot];
@@ -54,10 +58,11 @@ __global__ void store_kv_kernel(const float* k, const float* v, uint16_t* k_cach
 // One block per head, thread i owns element i of a 256-element head: q heads (blocks 0..heads-1), then k heads. The
 // steps and expressions are those of norm_kernel (RMS norm with weight, same block_sum), rope_kernel and
 // store_kv_kernel, so the results are bitwise those of the five launches.
+template <bool kMrope>
 __global__ void __launch_bounds__(kThreads)
     qk_norm_rope_store_kernel(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                               const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
-                              const int32_t* pos, float base, float eps, const int32_t* cache_row) {
+                              const int32_t* pos, float base, float eps, const int32_t* cache_row, const Mrope* mrope) {
     __shared__ float head[kHeadDim];
     const int b = blockIdx.x, i = threadIdx.x, column = blockIdx.y;
     const bool is_q = b < heads;
@@ -76,7 +81,8 @@ __global__ void __launch_bounds__(kThreads)
     const int row = *pos + column;
     if (i < half_rot) {
         const float theta_scale = powf(base, -2.0f / static_cast<float>(n_rot));
-        const float theta = static_cast<float>(row) * powf(theta_scale, static_cast<float>(i));
+        const int p = kMrope ? mrope_position(mrope, row, i) : row;
+        const float theta = static_cast<float>(p) * powf(theta_scale, static_cast<float>(i));
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = head[i], x1 = head[i + half_rot];
         head[i] = x0 * c - x1 * s;
@@ -551,9 +557,12 @@ void with_group(int heads, int kv_heads, const char* name, F&& f) {
 
 }  // namespace
 
-void rope_neox(float* x, int64_t head_stride, int heads, int n_rot, const int32_t* pos, float base,
-               cudaStream_t stream) {
-    rope_kernel<<<heads, n_rot / 2, 0, stream>>>(x, head_stride, n_rot, pos, base);
+void rope_neox(float* x, int64_t head_stride, int heads, int n_rot, const int32_t* pos, float base, cudaStream_t stream,
+               const Mrope* mrope) {
+    if (mrope)
+        rope_kernel<true><<<heads, n_rot / 2, 0, stream>>>(x, head_stride, n_rot, pos, base, mrope);
+    else
+        rope_kernel<false><<<heads, n_rot / 2, 0, stream>>>(x, head_stride, n_rot, pos, base, mrope);
 }
 
 void store_kv(const float* k, const float* v, uint16_t* k_cache, uint16_t* v_cache, int n, const int32_t* pos,
@@ -564,9 +573,11 @@ void store_kv(const float* k, const float* v, uint16_t* k_cache, uint16_t* v_cac
 void qk_norm_rope_store(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                         const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
                         const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
-                        const int32_t* cache_row) {
-    qk_norm_rope_store_kernel<<<dim3(heads + kv_heads, columns), kThreads, 0, stream>>>(
-        q, q_stride, q_weight, k, k_weight, v, k_cache, v_cache, heads, kv_heads, n_rot, pos, base, eps, cache_row);
+                        const int32_t* cache_row, const Mrope* mrope) {
+    const auto kernel = mrope ? qk_norm_rope_store_kernel<true> : qk_norm_rope_store_kernel<false>;
+    kernel<<<dim3(heads + kv_heads, columns), kThreads, 0, stream>>>(q, q_stride, q_weight, k, k_weight, v, k_cache,
+                                                                     v_cache, heads, kv_heads, n_rot, pos, base, eps,
+                                                                     cache_row, mrope);
 }
 
 int64_t attention_scratch_floats(int heads, int max_ctx, int columns) {

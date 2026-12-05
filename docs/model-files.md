@@ -114,6 +114,21 @@ the engine handles differently from the Qwen3.8 files:
   token embeddings), BF16 4.59 GiB (attention, DeltaNet, shared experts, mixer up projections, indexer, PLE layer and
   the draft layer's experts), F32 and F16 0.09 GiB. All 10,240 routed experts (32.0 GiB) stay resident.
 
+### The vision encoder
+
+Images go through the model's vision encoder, a file of its own in the same repository and revision (the repository's
+root, next to the quant folders):
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
+
+`clip.projector_type` `qwen3vl_merger`: 27 blocks of width 1,152 (16 heads of 72, MLP width 4,304, GELU tanh,
+LayerNorm), 16-pixel patches whose two temporal kernels are F32, a 48 x 48 table of learned positions (F32) and the
+2 x 2 merger to the language model's 2,048 (GELU erf). Its matrices are BF16 (861 MiB), the norms and biases F32; no
+deepstack layers. The same file serves both quants. The F16 and F32 files beside it hold the same weights rounded or
+widened; the engine reads the BF16 one ([architecture.md](architecture.md), "Images").
+
 ## The tokenizer
 
 `torch inspect --header-only --export-tokenizer DIR shard1` writes `DIR/tokenizer.json` (Hugging Face `tokenizers`

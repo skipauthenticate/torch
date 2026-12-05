@@ -269,7 +269,7 @@ struct Draft::Impl {
         matvec(L.wk, b.mixed, b.k, true);
         matvec(L.wv, b.mixed, b.v, true);
         kernels::qk_norm_rope_store(b.q, 2 * D, L.q_norm, b.k, L.k_norm, b.v, k_cache, v_cache, H, HKV, cfg.n_rot, pos,
-                                    cfg.rope_base, cfg.eps, 1, stream, pos + kMaxColumns);
+                                    cfg.rope_base, cfg.eps, 1, stream, pos + kMaxColumns, trunk.mrope());
         // Rows 0 .. min(position, rows - 1) of the ring: every earlier position below kDraftWindow, the last
         // kDraftWindow positions from there on.
         kernels::attention_decode(b.q, b.q + D, 2 * D, k_cache, v_cache, b.attn, b.attn_scratch, pos + 2 * kMaxColumns,
@@ -339,7 +339,7 @@ struct Draft::Impl {
         for (int c = 0; c < n; ++c) {
             float* k = b.k + static_cast<size_t>(c) * KV;
             kernels::rms_norm(k, D, L.k_norm, 0, nullptr, 0, k, D, D, HKV, cfg.eps, stream);
-            kernels::rope_neox(k, D, HKV, cfg.n_rot, b.pos + c, cfg.rope_base, stream);
+            kernels::rope_neox(k, D, HKV, cfg.n_rot, b.pos + c, cfg.rope_base, stream, trunk.mrope());
             kernels::store_kv(k, b.v + static_cast<size_t>(c) * KV, b.k_cache[static_cast<size_t>(variant)],
                               b.v_cache[static_cast<size_t>(variant)], KV, b.pos + kMaxColumns + c, stream);
         }
@@ -373,9 +373,12 @@ struct Draft::Impl {
             cudaMemcpyAsync(b.pos, hb.pos, sizeof(int32_t) * 3 * kMaxColumns, cudaMemcpyHostToDevice, stream));
     }
 
-    // Slot c's input: the embedding of `token` and position `position`, written on the host (the GPU is idle).
+    // Slot c's input: the embedding of `token` and position `position`, written on the host (the GPU is idle). A
+    // negative token is an image's (Model::prefill): the image token's embedding.
     void set_slot(int c, int32_t token, int position) {
         const Matrix& te = tw.token_embd;
+        if (token < 0)
+            token = cfg.image_token;
         dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), cfg.n_embd,
                     hb.embd + static_cast<size_t>(c) * static_cast<size_t>(cfg.n_embd));
         const int rows = ring_rows(context);
@@ -432,8 +435,8 @@ struct Draft::Impl {
             n > kMaxColumns)
             throw Error("Ask for an existing draft variant, 1 to " + std::to_string(kMaxColumns) +
                         " positions and a depth between 0 and " + std::to_string(kMaxDepth) + ".");
-        for (const int32_t token : next)
-            if (token < 0 || token >= cfg.n_vocab)
+        for (const int32_t token : next)  // a negative id is an image token (Model::prefill)
+            if (token >= cfg.n_vocab || (token < 0 && (cfg.image_token < 0 || !trunk.mrope())))
                 throw Error("Token id " + std::to_string(token) + " is outside the vocabulary.");
         if (t < 0 || t + n > trunk.position())
             throw Error("Draft from positions the trunk has computed in its last window.");

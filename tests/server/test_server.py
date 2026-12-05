@@ -5,8 +5,10 @@
 
 DIR comes from `torch inspect --header-only --export-tokenizer DIR` on the first 11 MiB of shard 1 (CI job server).
 """
+import base64
 import ctypes
 import http.client
+import io
 import json
 import os
 import socket
@@ -61,11 +63,33 @@ def last_params():
     return p
 
 
+def last_images():
+    """The stub's last request's images: (width, height, start, pixel hash) each."""
+    out = (ctypes.c_int32 * 256)()
+    n = STUB.torch_stub_last_images(out, 256)
+    return [tuple(out[4 * i:4 * i + 4]) for i in range(n)]
+
+
+def png(width, height, color=(200, 30, 30)):
+    """A data URL of a one-color PNG."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def look(url, text="What is in the picture?"):
+    return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": text}]}
+
+
 class Running:
-    def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000, prefix_memory_bytes=0):
+    def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
+                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
-                               prefix_memory_bytes=prefix_memory_bytes)
+                               prefix_memory_bytes=prefix_memory_bytes, vision=vision,
+                               vision_max_tokens=vision_max_tokens)
         self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -111,6 +135,87 @@ class Options(unittest.TestCase):
         STUB.torch_engine_close(handle)
         o.struct_size = E.Options.fast_prefill.offset - 4
         self.assertNotEqual(STUB.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error)), E.OK)
+
+
+class Images(unittest.TestCase):
+    def setUp(self):
+        from torch_server.images import smart_resize
+
+        self.smart_resize = smart_resize
+        answer("A red square.")
+
+    def test_refused_without_a_vision_encoder(self):
+        server = Running()
+        self.addCleanup(server.close)
+        status, r = server.chat({"messages": [look(png(64, 64))]})
+        self.assertEqual(status, 400)
+        self.assertIn("without a vision encoder", r["error"]["message"])
+
+    def test_an_image_becomes_its_tokens(self):
+        server = Running(vision="mmproj", vision_max_tokens=256)
+        self.addCleanup(server.close)
+        message = {"role": "user", "content": [{"type": "text", "text": "Look: "},
+                                               {"type": "image_url", "image_url": {"url": png(300, 200)}},
+                                               {"type": "text", "text": "What is it?"}]}
+        status, r = server.chat({"messages": [message], "reasoning_effort": "none"})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r["choices"][0]["message"]["content"], "A red square.")
+        [(w, h, start, _)] = last_images()
+        self.assertEqual((h, w), self.smart_resize(200, 300, 256 * 1024))  # scaled up to the 65,536-pixel floor
+        n = (w // 32) * (h // 32)
+        ids = last_ids()
+        self.assertEqual(ids[start:start + n], [CHAT.image_token] * n)
+        self.assertNotIn(CHAT.image_token, ids[:start] + ids[start + n:])
+        self.assertGreaterEqual(STUB.torch_stub_last_stable(), start + n)
+        self.assertEqual(r["usage"]["prompt_tokens"], len(ids))
+
+    def test_large_images_are_scaled_to_the_limit(self):
+        server = Running(vision="mmproj", vision_max_tokens=64)
+        self.addCleanup(server.close)
+        status, r = server.chat({"messages": [look(png(2000, 1000))]})
+        self.assertEqual(status, 200, r)
+        [(w, h, _, _)] = last_images()
+        self.assertLessEqual((w // 32) * (h // 32), 64)
+        self.assertEqual((h, w), (160, 352))  # the 2:1 ratio kept, within 64 tokens
+
+    def test_bad_images(self):
+        server = Running(vision="mmproj", vision_max_tokens=256)
+        self.addCleanup(server.close)
+        cases = [
+            ([look("https://example.com/cat.png")], "does not fetch"),
+            ([look("data:image/png;base64,@@@")], "not valid base64"),
+            ([look("data:image/png;base64," + base64.b64encode(b"not a picture").decode())], "PNG, JPEG"),
+            ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png(64, 64)}},
+                                           {"type": "text", "text": "Is <|image_pad|> here?"}]}], "placeholders"),
+            ([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": [
+                {"type": "image_url", "image_url": {"url": png(64, 64)}}]}], "user messages"),
+            ([look(png(64, 64))] * 65, "at most 64 images"),
+            ([look(png(9000, 8000))], "megapixels"),
+        ]
+        for messages, message in cases:
+            status, r = server.chat({"messages": messages})
+            self.assertEqual(status, 400, message)
+            self.assertIn(message, r["error"]["message"])
+
+    def test_sessions_tell_images_apart(self):
+        server = Running(vision="mmproj", vision_max_tokens=256)
+        self.addCleanup(server.close)
+        red, blue = png(320, 256), png(320, 256, (30, 30, 200))
+
+        def send(messages):
+            status, r = server.chat({"messages": messages, "reasoning_effort": "none"})
+            self.assertEqual(status, 200, r)
+            return r["torch"]
+
+        first = [look(red)]
+        stable = send(first)["stable_tokens"]
+        [(_, _, start, red_hash)] = last_images()
+        more = [{"role": "assistant", "content": "A red square."}, {"role": "user", "content": "Is it bright?"}]
+        self.assertEqual(send(first + more)["cached_tokens"], stable)  # the same picture: its turn is reused
+        self.assertEqual(send([look(blue)] + more)["cached_tokens"], 0)  # another one: nothing past it is
+        [(_, _, blue_start, blue_hash)] = last_images()
+        self.assertEqual(blue_start, start)
+        self.assertNotEqual(blue_hash, red_hash)
 
 
 class Templates(unittest.TestCase):

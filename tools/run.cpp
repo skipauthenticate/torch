@@ -24,6 +24,8 @@
 #include "core/placement.h"
 #include "model/draft.h"
 #include "model/model.h"
+#include "model/vision.h"
+#include "ppm.h"
 #include "runtime/generator.h"
 
 namespace torch {
@@ -74,6 +76,8 @@ constexpr const char* kUsage =
     "  --prefill N     feed the prompt in prefill chunks of up to N tokens (1-4096), each kept whole; every\n"
     "                  position's state must equal --window 8's bit for bit; a chunk prints (and writes to --logits\n"
     "                  and --json) its last position only\n"
+    "  --window-last N with --prefill, feed the prompt's last N tokens as windows (each position printed) and the\n"
+    "                  rest as prefill chunks (model parity on prompts with images)\n"
     "  --accept K      keep only K tokens of each prompt window and run the next window from there (tests rollback)\n"
     "  --accept-from P apply --accept only to windows starting at position P or later (default 0)\n"
     "  --quiet         no per-step lines, and no logits copied to the host (for timing)\n"
@@ -98,6 +102,11 @@ constexpr const char* kUsage =
     "                  stops drafting early; default adaptive-stop) or adaptive-tight (also stops once a draft would\n"
     "                  not be verified)\n"
     "  --carry-policy  with --then, the adaptive policy keeps what it learned from the request before (one process)\n"
+    "  --vision FILE   load the vision encoder (the model's mmproj file) for --image\n"
+    "  --image FILE    an image (binary PPM, sides multiples of 32 pixels: tools/prepare_image.py); repeatable. Each\n"
+    "                  image token in a prompt (the template's <|image_pad|>) stands for the next image and becomes\n"
+    "                  its (width / 32) x (height / 32) image tokens. Needs --vision and --prefill\n"
+    "  --vision-max-tokens N  room for images of up to N tokens (default: the largest --image)\n"
     "  --draft-variants LIST  comma-separated HNORM:HEAD, HNORM stream or pooled, HEAD full or a number of\n"
     "                  --draft-vocab ids (default stream:full); each keeps its own draft K/V cache\n"
     "  --check-draft-kv  with one draft variant, replay the final request and compare its active draft K/V rows\n"
@@ -274,6 +283,10 @@ int run(int argc, char** argv) {
     std::filesystem::path draft_path, report_path;
     std::vector<model::DraftVariant> variants{{}};
     std::vector<int32_t> vocab;
+    std::filesystem::path vision_path;
+    std::vector<Rgb> images;
+    int vision_max_tokens = 0;
+    int window_last = 0;  // --window-last: the prompt's last tokens go as windows
     try {
         for (int i = 0; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -419,6 +432,14 @@ int run(int argc, char** argv) {
                     vocab.push_back(static_cast<int32_t>(id));
             } else if (arg == "--acceptance-report") {
                 report_path = value();
+            } else if (arg == "--vision") {
+                vision_path = value();
+            } else if (arg == "--image") {
+                images.push_back(read_ppm(value()));
+            } else if (arg == "--window-last") {
+                window_last = parse_count(value(), "--window-last", 1);
+            } else if (arg == "--vision-max-tokens") {
+                vision_max_tokens = parse_count(value(), "--vision-max-tokens", 1);
             } else if (arg == "--help" || arg == "-h") {
                 std::fputs(kUsage, stdout);
                 return 0;
@@ -463,6 +484,16 @@ int run(int argc, char** argv) {
         if (drafting)
             options.reserve.push_back(
                 model::Draft::reservation(options.model, draft_path, draft_variants, options.context));
+        if (!images.empty() && (vision_path.empty() || options.prefill_columns < 1))
+            throw Error("--image needs --vision and --prefill.");
+        for (const Rgb& im : images)
+            vision_max_tokens = std::max(vision_max_tokens, (im.width / model::Vision::kPixelsPerToken) *
+                                                                (im.height / model::Vision::kPixelsPerToken));
+        if (!vision_path.empty()) {
+            options.images = true;
+            vision_max_tokens = std::max(vision_max_tokens, 1);
+            options.reserve.push_back(model::Vision::reservation(vision_path, vision_max_tokens));
+        }
 
         const auto load_start = Clock::now();
         model::Model m(options);
@@ -470,18 +501,44 @@ int run(int argc, char** argv) {
         std::unique_ptr<model::Draft> draft;
         if (drafting)
             draft = std::make_unique<model::Draft>(m, draft_path, draft_variants, vocab, options.context);
+        std::unique_ptr<model::Vision> vision;
+        if (!vision_path.empty())
+            vision = std::make_unique<model::Vision>(vision_path, m.config().n_embd, vision_max_tokens, m.stream());
         const double load_s = std::chrono::duration<double>(Clock::now() - load_start).count();
         std::printf("%s", m.budget().table().c_str());
         std::printf("loaded in %.1f s; MemAvailable now %.2f GiB\n\n", load_s,
                     static_cast<double>(mem_available()) / static_cast<double>(kGiB));
 
         runtime::Generator gen(m, draft.get(), static_cast<int>(variants.size()), options.prefill_columns, prefix);
+        gen.set_vision(vision.get());
         std::vector<int32_t> sequence;
         RouteCounts routes_at_prompt_end{};
         for (size_t turn = 0; turn < turns.size(); ++turn) {
             prompt = turns[turn];
             runtime::Request request;
+            if (!images.empty()) {  // each image token of the prompt stands for the next image's tokens
+                std::vector<int32_t> expanded;
+                for (const int32_t t : prompt) {
+                    if (t != m.config().image_token) {
+                        expanded.push_back(t);
+                        continue;
+                    }
+                    if (request.images.size() == images.size())
+                        throw Error("The prompt has more image tokens than --image images.");
+                    const Rgb& im = images[request.images.size()];
+                    request.images.push_back({im.pixels.data(), im.width, im.height, expanded.size()});
+                    expanded.insert(expanded.end(), static_cast<size_t>(vision->tokens(im.width, im.height)), t);
+                }
+                if (request.images.size() != images.size())
+                    throw Error("The prompt has fewer image tokens than --image images.");
+                prompt = std::move(expanded);
+            }
             request.prompt = prompt;
+            if (window_last > 0) {
+                if (options.prefill_columns < 1 || static_cast<size_t>(window_last) >= prompt.size())
+                    throw Error("--window-last needs --prefill and fewer tokens than the prompt has.");
+                request.stable = prompt.size() - static_cast<size_t>(window_last);
+            }
             request.max_tokens = generate;
             request.stop_ids = stop_ids;
             request.spec = spec;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(torch VERSION 0.7.0 LANGUAGES CXX)
+project(torch VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,10 +93,12 @@ if(TORCH_CUDA)
     src/kernels/moe/moe.cu
     src/kernels/norm/norm.cu
     src/kernels/ple/ple.cu
+    src/kernels/vision/vision.cu
     src/kernels/sampling/argmax.cu
     src/model/draft.cpp
     src/kernels/sampling/sample.cu
     src/model/model.cpp
+    src/model/vision.cpp
     src/model/weights.cpp
     src/runtime/expert_gate.cu
     src/runtime/expert_store.cpp
@@ -119,7 +121,7 @@ if(TORCH_CUDA)
   # with_type() dispatch pattern of src/formats/types.h.
   target_compile_options(torch_engine PUBLIC $<$<COMPILE_LANGUAGE:CUDA>:-diag-suppress=445>)
 
-  target_sources(torch PRIVATE tools/run.cpp)
+  target_sources(torch PRIVATE tools/run.cpp tools/vision.cpp)
   target_link_libraries(torch PRIVATE torch_engine)
   target_compile_definitions(torch PRIVATE TORCH_ENGINE)
 

@@ -13,14 +13,16 @@
 
 #include <cstdint>
 
+#include "kernels/attention/mrope.h"
 #include "kernels/indexer/indexer.h"
 namespace torch::kernels {
 
 // NeoX-style rotary embedding. Head h is x + h * head_stride; pairs (i, i + n_rot / 2) for
 // i < n_rot / 2 rotate by theta = (float)*pos * powf(powf(base, -2.0f / n_rot), (float)i). Dimensions >= n_rot are
-// untouched.
-void rope_neox(float* x, int64_t head_stride, int heads, int n_rot, const int32_t* pos, float base,
-               cudaStream_t stream);
+// untouched. With mrope (device memory), pair i takes the position mrope_position(mrope, *pos, i) instead (M-RoPE:
+// kernels/attention/mrope.h); for a sequence without images that is *pos, bit for bit.
+void rope_neox(float* x, int64_t head_stride, int heads, int n_rot, const int32_t* pos, float base, cudaStream_t stream,
+               const Mrope* mrope = nullptr);
 
 // Writes row *pos of both caches from k and v (n = kv_heads * 256 floats each), rounded to F16 (round to nearest
 // even).
@@ -33,11 +35,11 @@ void store_kv(const float* k, const float* v, uint16_t* k_cache, uint16_t* v_cac
 // store_kv of rows *pos + t from the normed, rotated k and from v (columns * kv_heads * 256 floats). Heads have 256
 // dimensions. q and k are updated in place. Column t is bitwise equal to rms_norm, rope_neox and store_kv run in
 // sequence on that column (tests/parity/attention_test.cpp). With cache_row, the K/V rows written are *cache_row + t
-// instead (a ring of rows); the rotary embedding still uses *pos + t.
+// instead (a ring of rows); the rotary embedding still uses *pos + t. With mrope, as rope_neox's.
 void qk_norm_rope_store(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                         const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
                         const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
-                        const int32_t* cache_row = nullptr);
+                        const int32_t* cache_row = nullptr, const Mrope* mrope = nullptr);
 
 // Floats of scratch attention_decode needs for a cache of max_ctx rows and a window of `columns` tokens.
 int64_t attention_scratch_floats(int heads, int max_ctx, int columns);
