@@ -17,7 +17,8 @@ template from the model file at start (`torch inspect --export-tokenizer`, or `-
 before), loads the model and listens on `http://127.0.0.1:8080/v1`. For each supported model file it uses that file's
 shipped calibration unless told otherwise (`calibration/ed59f920/` for the IQ3_S file, `calibration/f5d175de-UD-IQ3_XXS/`
 for the UD-IQ3_XXS file, chosen by the name of `--model`): the placement for speculative decoding (or for one token at
-a time without a draft file) and the draft head's 81,920-row vocabulary; `--placement none` turns the placement off.
+a time without a draft file) and the draft head's vocabulary (81,920 rows; 40,960 for the Qwen4 file); `--placement
+none` turns the placement off.
 The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident after each window) defaults to 128 and `--prefill` to 4,096. A window whose
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
 turns that off (and `--lend-kv` does). `python -m torch_server --help` lists every option.

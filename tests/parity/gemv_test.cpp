@@ -489,7 +489,7 @@ void check_collapse(Type type, int n, int hc, int cols) {
             same &= kernels::gemv_bf16_collapse(dm.get(), n, hc, cols, dx.get(), dxn.get(), got.get(), got_q8.get(),
                                                 nullptr, T);
         else
-            kernels::mixer_up_q8(dm.get(), n, dx.get(), dxn.get(), got.get(), got_q8.get(), T, nullptr);
+            kernels::mixer_up_q8(dm.get(), n, cols, dx.get(), dxn.get(), got.get(), got_q8.get(), T, nullptr);
         const std::vector<float> g = got.download();
         const std::vector<kernels::BlockQ8> gq = got_q8.download();
         same = same && std::memcmp(g.data(), w.data(), static_cast<size_t>(T) * n * sizeof(float)) == 0 &&
@@ -718,7 +718,7 @@ int main() {
         }
         for (Type t : {Type::IQ4_NL, Type::Q2_0})
             check_experts(t, 2560, 640, false);  // down: 2,560 rows of 640
-        for (Type t : {Type::Q4_K, Type::Q5_K, Type::Q6_K, Type::IQ4_XS, Type::IQ2_S})
+        for (Type t : {Type::Q8_0, Type::Q4_K, Type::Q5_K, Type::Q6_K, Type::IQ4_XS, Type::IQ2_S})
             CHECK(kernels::gemv_q8_groups(t) == (t != Type::IQ2_S));
         // the shapes of a layer's matrices that read one input, in mixed formats
         check_group({{Type::IQ4_XS, 61}, {Type::Q6_K, 7}, {Type::Q5_K, 9}}, false);  // attention q, k, v
@@ -726,6 +726,9 @@ int main() {
         check_group({{Type::Q4_K, 37}, {Type::IQ4_XS, 37}}, true);                   // the shared expert's gate and up
         check_group({{Type::Q6_K, 37}, {Type::Q5_K, 37}}, true);
         check_group({{Type::Q6_K, 37}, {Type::Q6_K, 37}}, true);
+        // Qwen4-35B-A3B: DeltaNet qkv, z, beta and alpha (four parts), and the shared expert, all Q8_0
+        check_group({{Type::Q8_0, 41}, {Type::Q8_0, 23}, {Type::Q8_0, 5}, {Type::Q8_0, 3}}, false);
+        check_group({{Type::Q8_0, 37}, {Type::Q8_0, 37}}, true);
         // verify-window columns
         for (Type t : {Type::Q8_0, Type::Q2_0, Type::IQ4_NL, Type::IQ4_XS, Type::Q4_K, Type::Q5_K, Type::Q6_K,
                        Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
@@ -740,10 +743,13 @@ int main() {
             check_columns(Type::Q8_0, rows, cols);
         check_group_columns({{Type::IQ4_XS, 61}, {Type::Q6_K, 7}, {Type::Q5_K, 9}}, false);
         check_group_columns({{Type::Q4_K, 37}, {Type::IQ4_XS, 37}}, true);
+        check_group_columns({{Type::Q8_0, 41}, {Type::Q8_0, 23}, {Type::Q8_0, 5}, {Type::Q8_0, 3}}, false);
+        check_group_columns({{Type::Q8_0, 37}, {Type::Q8_0, 37}}, true);
         check_bf16_columns(37, 0, 320, 0.0f);
         check_bf16_columns(320, 4, 10240, 0.25f);
         check_collapse(Type::BF16, 2560, 4, 320);
         check_collapse(Type::Q8_0, 2560, 4, 320);
+        check_collapse(Type::Q8_0, 2048, 4, 256);  // Qwen4-35B-A3B's mixers
         check_mixer_down_q8();
         check_bf16_columns(37, 5, 2560, 0.0f);
         for (Type t : {Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S, Type::IQ4_XS})

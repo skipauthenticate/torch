@@ -53,6 +53,7 @@ int HedgedReads::add_pool(uint8_t* base, uint64_t buffer_bytes, int count) {
         pool.back()->base = base + static_cast<uint64_t>(i) * buffer_bytes;
     }
     pools_.push_back(std::move(pool));
+    next_.push_back(0);
     return static_cast<int>(pools_.size()) - 1;
 }
 
@@ -110,13 +111,20 @@ std::shared_ptr<HedgedReads::Task> HedgedReads::submit(const Request& r, bool wa
 }
 
 // A free buffer of the pool, marked in use; waits for a late read to finish if all are taken (or, without `wait`,
-// returns nullptr).
+// returns nullptr). The search starts after the last buffer taken, so a batch takes the buffers in turn instead of
+// trying every taken one again (a prefill chunk's 4,096 PLE reads a batch: 8.4 million tries, 1.2 s for a prose
+// prompt).
 HedgedReads::Buffer* HedgedReads::take(int pool, bool wait) {
+    const std::vector<std::unique_ptr<Buffer>>& buffers = pools_[static_cast<size_t>(pool)];
+    size_t& next = next_[static_cast<size_t>(pool)];
     for (;;) {
-        for (const std::unique_ptr<Buffer>& b : pools_[static_cast<size_t>(pool)]) {
+        for (size_t k = 0; k < buffers.size(); ++k) {
+            const size_t i = (next + k) % buffers.size();
             int expected = kFree;
-            if (b->state.compare_exchange_strong(expected, kInUse))
-                return b.get();
+            if (buffers[i]->state.compare_exchange_strong(expected, kInUse)) {
+                next = (i + 1) % buffers.size();
+                return buffers[i].get();
+            }
         }
         if (!wait)
             return nullptr;
@@ -141,12 +149,17 @@ void HedgedReads::read_all(std::span<const Request> requests, std::span<const ui
     std::vector<Pending> pending(requests.size());
     for (size_t i = 0; i < requests.size(); ++i)
         pending[i].first = submit(requests[i]);
-    size_t open = requests.size();
+    size_t open = requests.size(), lo = 0;  // the requests before lo are resolved
     while (open > 0) {
-        for (size_t i = 0; i < requests.size(); ++i) {
+        while (!pending[lo].first)
+            ++lo;
+        for (size_t i = lo; i < requests.size(); ++i) {
             Pending& p = pending[i];
             if (!p.first)
                 continue;  // resolved
+            // The workers take reads in order: past one no worker has begun, none has begun either (but a hedge).
+            if (!p.hedge && p.first->started.load(std::memory_order_relaxed) == 0)
+                break;
             std::shared_ptr<Task> winner, loser;
             if (p.first->status.load(std::memory_order_acquire) != 0) {
                 winner = p.first, loser = p.hedge;

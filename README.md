@@ -26,7 +26,7 @@ Tokens per second on a Jetson AGX Orin 64 GB with the full 262K context:
 
 | Model | Generation | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **109.4** | **587** | **604** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **115.9** | **733** | **747** |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 70.2 | 304 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 69.5 | 350 | 365 |
 

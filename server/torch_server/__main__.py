@@ -39,7 +39,8 @@ def main(argv=None):
                                                   "it from --model at start with --torch-bin)")
     p.add_argument("--torch-bin", default="torch", help="the torch command, for the export at start")
     p.add_argument("--draft", help="the draft-layer file: speculative decoding (per request: torch.speculative)")
-    p.add_argument("--draft-vocab", help="the draft head's token list (default: the shipped one, with 81,920 rows)")
+    p.add_argument("--draft-vocab", help="the draft head's token list (default: the shipped one; the head takes its "
+                                         "rows, at most 81,920)")
     p.add_argument("--draft-head-rows", type=int, default=0)
     p.add_argument("--placement", help="a route-count file for the resident experts (default: the shipped one for "
                                        "the pinned model; 'none' for none)")
@@ -77,8 +78,11 @@ def main(argv=None):
         placement = calibration / ("calib-g-spec.txt" if a.draft else "calib-g.txt")
         if a.placement is None and placement.is_file():  # a file whose experts all stay resident ships none
             a.placement = str(placement)
-        if a.draft and a.draft_vocab is None:
-            a.draft_vocab, a.draft_head_rows = str(calibration / "draft-vocab.txt"), a.draft_head_rows or 81920
+        if a.draft and a.draft_vocab is None:  # the head takes the shipped list's rows, at most 81,920
+            vocab = calibration / "draft-vocab.txt"
+            with open(vocab) as f:
+                rows = sum(1 for _ in f)
+            a.draft_vocab, a.draft_head_rows = str(vocab), a.draft_head_rows or min(81920, rows)
     if a.placement == "none":
         a.placement = None
     loopback = a.host == "localhost" or ipaddress.ip_address(a.host).is_loopback

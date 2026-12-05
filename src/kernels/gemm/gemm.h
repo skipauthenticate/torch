@@ -11,9 +11,10 @@
 // takes lane set w % 8 (sub-block w % 8 of every 256-value block: canonical lanes w % 8 + 8j) and column half w / 8,
 // streaming its own activations through a private cp.async ring (no block-wide barrier in the K loop), and ends with
 // the canonical tree. Measured (Orin, 1,300 MHz, 4,096 columns, Q6_K): 2560x6144 8.70 TOPS, 10240x2560 6.94 TOPS,
-// against 1.6 for gemv_q8 in windows of 8 columns (lab k5q, 2026-11-10). K <= 640 in IQ4_NL or Q2_0 (the experts'
-// down projections, the shared expert's), whole 128-row items: every canonical lane holds at most one unit, so each
-// warp runs its outputs' whole tree in registers, with no tree through shared memory (gemm_short_kernel).
+// against 1.6 for gemv_q8 in windows of 8 columns (lab k5q, 2026-11-10). K <= 640 in IQ4_NL or Q2_0, or K <= 512 in
+// Q4_K, Q5_K, Q6_K or Q8_0 (the experts' down projections, the shared expert's, Qwen4's mixer up rows), whole 128-row
+// items: every canonical lane holds at most one unit, so each warp runs its outputs' whole tree in registers, with no
+// tree through shared memory (gemm_short_kernel).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -61,8 +62,9 @@ inline bool gemm_q8_can_run(Type type, int cols, int columns) {
     return gemm_q8_supports(type) && (gemm_q8_fits(cols) || (type == Type::Q8_0 && columns >= 64));
 }
 
-// y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. rows % 16 == 0, cols a
-// whole number of the format's blocks that gemm_q8_can_run accepts, and x.units == cols / 32.
+// y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. Any number of rows (the
+// kernel's tiles are 16 rows; a short last one costs a whole tile), cols a whole number of the format's blocks that
+// gemm_q8_can_run accepts, and x.units == cols / 32.
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream);
 
 // ---- Routed experts over a chunk --------------------------------------------------------------------------------

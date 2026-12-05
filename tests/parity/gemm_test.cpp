@@ -363,6 +363,16 @@ int main() {
                 check_shape(Type::Q8_0, rows, cols, columns, 221u + static_cast<uint32_t>(rows / 32 + columns));
         for (const int columns : {9, 600})  // whole 128-row items: gemm_short_kernel's column ranges
             check_shape(Type::IQ4_NL, 256, 640, columns, 211u + static_cast<uint32_t>(columns));
+        // rows that do not fill the last 16-row tile: Qwen4's 4 Q8_0 inject rows (8,192 wide), and others
+        for (const int columns : {64, 300})
+            check_shape(Type::Q8_0, 4, 8192, columns, 701u + static_cast<uint32_t>(columns));
+        for (const Type t : {Type::Q8_0, Type::Q6_K})
+            check_shape(t, 37, 2560, 131, 711u);
+        // K <= 512 in whole 128-row items (gemm_short_kernel): Qwen4's shared expert down and mixer up, and K-quants
+        check_shape(Type::Q8_0, 2048, 512, 131, 721u);
+        check_shape(Type::Q8_0, 8192, 256, 70, 722u);
+        for (const Type t : {Type::Q6_K, Type::Q5_K, Type::Q4_K})
+            check_shape(t, 256, 512, 600, 723u);
         CHECK(!kernels::gemm_q8_supports(Type::IQ3_S));
         kernels::upload_gemm_tables();
         for (const Type t : {Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S, Type::IQ4_XS})

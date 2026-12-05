@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(kThreads, kQ8ShortBlocksPerSm) gemv_q8_short_k
 
 // What one gemv_q8_group_kernel launch multiplies: the parts' row groups one after the other, items[p] being the
 // first of part p (so a warp's rows never span two parts and its format is uniform).
-constexpr int kGroupParts = 3;
+constexpr int kGroupParts = 4;
 struct Q8GroupArgs {
     Q8Part part[kGroupParts];
     int64_t row_bytes[kGroupParts];
@@ -258,6 +258,8 @@ __device__ __forceinline__ float q8_row(const uint8_t* row, const Act* xs, int u
 template <int kLanes>
 __device__ float group_row(Type type, const uint8_t* row, const Act* plain, const Act* nibbles, int units, int j) {
     switch (type) {
+        case Type::Q8_0:
+            return q8_row<Type::Q8_0, kLanes>(row, plain, units, j);
         case Type::Q4_K:
             return q8_row<Type::Q4_K, kLanes>(row, plain, units, j);
         case Type::Q5_K:
@@ -677,6 +679,9 @@ __device__ void group_rows_columns(Type type, const uint8_t* const (&rows)[kRows
                                    int j, int columns, float (&out)[kRowsEach][kCols]) {
     const unsigned mask = (1u << columns) - 1;
     switch (type) {
+        case Type::Q8_0:
+            return q8_rows_columns<Type::Q8_0, kLanes, kCols, true, kRowsEach>(rows, plain, units, j, mask, nullptr,
+                                                                               out);
         case Type::Q4_K:
             return q8_rows_columns<Type::Q4_K, kLanes, kCols, true, kRowsEach>(rows, plain, units, j, mask, nullptr,
                                                                                out);
@@ -969,11 +974,14 @@ __device__ void finish_collapse(const float* gate, const float* xn, float* mixed
     }
 }
 
-template <int kCols>
+// kUnits 32-value units a row: 10 (rank 320, Qwen3.8-Flash-Next) or 8 (rank 256, Qwen4-35B-A3B). Lane j of a row's
+// 8 takes units j and j + 8, canonical lanes j and j + 8, so the row sum is the canonical one either way.
+template <int kCols, int kUnits>
 __global__ void __launch_bounds__(kThreads)
     mixer_up_q8_kernel(const uint8_t* w, int n, const float* low, const float* xn, float* mixed, BlockQ8* q8,
                        int columns) {
-    constexpr int kUnits = 10, kLanes = 8;
+    constexpr int kLanes = 8;
+    static_assert(kUnits > 0 && kUnits <= 2 * kLanes, "a lane takes at most two units");
     __shared__ BlockQ8 x[kCols * kUnits];
     __shared__ float gate[kCols][4 * kWarp];
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, j = lane % kLanes;
@@ -1376,11 +1384,13 @@ void gemv_q8(Type type, const uint8_t* w, int rows, int cols, const BlockQ8* x, 
 }
 
 bool gemv_q8_groups(Type type) {
-    return type == Type::Q4_K || type == Type::Q5_K || type == Type::Q6_K || type == Type::IQ4_XS;
+    return type == Type::Q8_0 || type == Type::Q4_K || type == Type::Q5_K || type == Type::Q6_K || type == Type::IQ4_XS;
 }
 
 void gemv_q8_group(const Q8Part* parts, int count, int cols, const BlockQ8* x, bool swiglu, cudaStream_t stream,
                    int columns) {
+    if (count < 1 || count > kGroupParts || (swiglu && count != 2))
+        throw Error("gemv_q8_group takes 1 to 4 matrices (2 with swiglu); this is a bug in the engine.");
     Q8GroupArgs a{};
     a.units = cols / 32;
     a.x = x;
@@ -1510,10 +1520,15 @@ void mixer_down_q8(const uint8_t* w, const uint8_t* inject, int rows, int inject
         run.template operator()<4>();
 }
 
-void mixer_up_q8(const uint8_t* w, int n, const float* low, const float* xn, float* mixed, BlockQ8* q8, int columns,
-                 cudaStream_t stream) {
+void mixer_up_q8(const uint8_t* w, int n, int cols, const float* low, const float* xn, float* mixed, BlockQ8* q8,
+                 int columns, cudaStream_t stream) {
+    if (cols != 320 && cols != 256)
+        throw Error("mixer_up_q8 takes rows of 256 or 320 values; this is a bug in the engine.");
     auto run = [&]<int C>() {
-        mixer_up_q8_kernel<C><<<n / kWarp, kThreads, 0, stream>>>(w, n, low, xn, mixed, q8, columns);
+        if (cols == 320)
+            mixer_up_q8_kernel<C, 10><<<n / kWarp, kThreads, 0, stream>>>(w, n, low, xn, mixed, q8, columns);
+        else
+            mixer_up_q8_kernel<C, 8><<<n / kWarp, kThreads, 0, stream>>>(w, n, low, xn, mixed, q8, columns);
     };
     if (columns == 1)
         run.template operator()<1>();

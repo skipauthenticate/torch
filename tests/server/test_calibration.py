@@ -18,6 +18,9 @@ class Calibration(unittest.TestCase):
             path = calibration_for(f"/models/{shard1}")
             self.assertEqual(path, ROOT / "calibration" / folder)
             self.assertTrue((path / "draft-vocab.txt").is_file(), f"{folder}/draft-vocab.txt")
+            ids = (path / "draft-vocab.txt").read_text().split()  # the server's head takes every line
+            self.assertLessEqual(len(ids), 81920, folder)
+            self.assertEqual(len(set(ids)), len(ids), folder)
             # both placements or none (a file whose experts all stay resident has nothing to place)
             placements = [(path / name).is_file() for name in ("calib-g.txt", "calib-g-spec.txt")]
             self.assertIn(placements, ([True, True], [False, False]), folder)

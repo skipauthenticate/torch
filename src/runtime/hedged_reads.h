@@ -74,6 +74,7 @@ private:
     const DirectFile& file_;
     const std::chrono::microseconds hedge_after_;
     std::vector<std::vector<std::unique_ptr<Buffer>>> pools_;
+    std::vector<size_t> next_;   // per pool: the buffer take() tries first, the one after the last it took
     std::vector<Buffer*> held_;  // the winners' buffers since the last release()
     std::mutex mutex_;
     std::condition_variable wake_;

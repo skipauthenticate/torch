@@ -1032,8 +1032,7 @@ struct Model::Impl {
             kernels::Q8Columns xc{};
             for (int i = 0; i < nq; ++i) {
                 const Matrix& m = *q8[i].m;
-                // gemm_q8 takes whole 16-row tiles; shorter matrices (Qwen4's Q8_0 inject rows) run as windows.
-                if (wide && m.rows % 16 == 0 && kernels::gemm_q8_can_run(m.type, m.cols, columns)) {
+                if (wide && kernels::gemm_q8_can_run(m.type, m.cols, columns)) {
                     if (xc.q == nullptr) {
                         xc = kernels::q8_columns_at(ops->q8_columns, m.cols / 32, columns);
                         kernels::q8_to_columns(xq, xc, stream);
@@ -1125,6 +1124,9 @@ struct Model::Impl {
                             inject->data == down.data + down.row_bytes() * static_cast<uint64_t>(down.rows);
         const bool paired = merged || (inject && (down.type == Type::BF16 || q8_down) && inject->type == Type::BF16 &&
                                        inject->cols == down.cols);
+        // Quantized down and inject rows otherwise (a chunk's): one products() quantizes and re-lays xn for both.
+        const bool together = !paired && inject && down.type != Type::BF16 && !q8_down && inject->type != Type::BF16 &&
+                              inject->cols == down.cols;
         if (down.type == Type::BF16 && prefilling && kernels::gemm_bf16_wins(down.cols)) {  // a chunk: all columns
             stage(kBf16, [&] {
                 bf16_chunk(down.data, down.rows, down.cols, c.xn, c.lo, columns, scale, paired ? inject->data : nullptr,
@@ -1146,14 +1148,17 @@ struct Model::Impl {
                                    paired ? inject->rows : 0, down.cols, xq, c.xn, c.lo, c.inject, scale, columns,
                                    stream);
         } else {
-            matvec(down, c.xn, c.lo, false, columns);
+            if (together)
+                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, false, columns);
+            else
+                matvec(down, c.xn, c.lo, false, columns);
             kernels::silu_scale(c.lo, cfg.hc_rank, scale, stream, columns);
         }
-        if (inject && !paired)
+        if (inject && !paired && !together)
             matvec(*inject, c.xn, c.inject, false, columns);
         // A window's up projection and collapse share one launch, bitwise the two (gemv_bf16_collapse).
-        if (!prefilling && up.type == Type::Q8_0 && up.cols == 320 && cfg.hc == 4 && E % 32 == 0)
-            kernels::mixer_up_q8(up.data, E, c.lo, c.xn, c.mixed, c.q8, columns, stream);
+        if (!prefilling && up.type == Type::Q8_0 && (up.cols == 320 || up.cols == 256) && cfg.hc == 4 && E % 32 == 0)
+            kernels::mixer_up_q8(up.data, E, up.cols, c.lo, c.xn, c.mixed, c.q8, columns, stream);
         else if (prefilling || up.type != Type::BF16 ||
                  !kernels::gemv_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8, stream,
                                               columns)) {
