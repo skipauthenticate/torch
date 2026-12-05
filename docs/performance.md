@@ -271,8 +271,9 @@ output head once, 8 routed experts per layer; the indexer, the token embedding a
 | UD-Q4_K_XL, not run | 23.0 GiB | 2.41 GB | 0.67 GB | 3.08 GB |
 
 All 10,240 experts of either file stay resident, so nothing is read from the SSD but the n-gram rows. Measured on the
-Orin on 2026-12-04 with `bench/run_workloads.py` (the 1,455-1,529-token benchmark prompts, 256 greedy tokens, medians of
-three; speculative: the file's own draft layer, `--spec 5 --spec-policy adaptive-stop`, a 40,960-row draft head):
+Orin on 2026-12-04 with Torch 0.6.0 and `bench/run_workloads.py` (the 1,455-1,529-token benchmark prompts, 256 greedy
+tokens, medians of three; speculative: the file's own draft layer, `--spec 5 --spec-policy adaptive-stop`, a 40,960-row
+draft head):
 
 | File | Code review | Prose | Repetition | One token at a time |
 | --- | ---: | ---: | ---: | ---: |
@@ -281,13 +282,14 @@ three; speculative: the file's own draft layer, `--spec 5 --spec-policy adaptive
 | Qwen4 UD-Q6_K_XL | 50.7 | 51.8 | 92.4 | 37.3 |
 
 A 4,096-token prompt in prefill chunks of 4,096 (`torch run --prefill 4096 --context 8192`, three runs each, all
-within 0.1 s):
+within 0.1 s; Torch 0.7.0 with 0.6.0 in parentheses, and UD-Q8_K_XL with 0.6.0 only: its file was not on the board
+for 0.7.0):
 
 | File | Default | `--fast-prefill` |
 | --- | ---: | ---: |
-| Qwen3.8-Flash-Next IQ3_S | 13.4 s | 10.5 s |
-| Qwen4 UD-Q8_K_XL | 13.8 s | 7.5 s |
-| Qwen4 UD-Q6_K_XL | 6.8 s | 6.7 s |
+| Qwen3.8-Flash-Next IQ3_S | 13.3 s (13.4 s) | 10.4 s (10.5 s) |
+| Qwen4 UD-Q8_K_XL | (13.8 s) | (7.5 s) |
+| Qwen4 UD-Q6_K_XL | 5.3 s (6.8 s) | 5.1 s (6.7 s) |
 
 UD-Q8_K_XL's dense matrices are BF16, which the default prefill multiplies with F32 activations on the CUDA cores;
 `--fast-prefill` takes them to the tensor cores. UD-Q6_K_XL's are Q8_0, which the default already multiplies on the
@@ -295,11 +297,20 @@ int8 tensor cores, so the flag changes little there.
 
 The release figures for UD-Q6_K_XL use the nine 4,096-token server prompts of the release benchmark rendered with
 Qwen4's template (4,107 tokens each: it adds a system line for thinking off), in one `torch run` process with a
-262,144-token context and F16 KV: decode 51.5 tok/s on code review, 51.3 on prose and 109.4 on repetition (medians;
-48.3 to 109.5 over the nine requests), 36.4 tok/s one token at a time. Every request generated the same ids with
-speculation on and off. The prompt, read with the draft layer as the server reads it (in a separate session the same
-day, one generated token): 7.0 s on code review and 8.0 s on prose and repetition by default, 6.8 and 7.8 s with
-`--fast-prefill` (medians of three; 587 and 604 tokens/s at best). Without the draft layer it takes 0.2-0.3 s less.
+262,144-token context and F16 KV. Torch 0.7.0: decode 53.9 tok/s on code review, 53.8 on prose and 115.9 on
+repetition (medians; 51.4 to 116.0 over the nine requests), 38.3 tok/s one token at a time. Every request generated
+the same ids with speculation on and off, and the same ids as 0.6.0. The prompt, read with the draft layer as the
+server reads it (in a separate session the same day, one generated token): 5.6 s on code review and 5.8 s on prose
+and repetition by default, 5.5 and 5.6 s with `--fast-prefill` (medians of three; 733 and 747 tokens/s at best).
+Without the draft layer it takes 0.2-0.3 s less.
+
+Torch 0.6.0 on the same prompts: decode 51.5, 51.3 and 109.4 tok/s (48.3 to 109.5 over the nine requests), 36.4 tok/s
+one token at a time; the prompt in 7.0 s on code review and 8.0 s on prose and repetition, 6.8 and 7.8 s with
+`--fast-prefill` (587 and 604 tokens/s at best). Of the 1.4 to 2.2 s that 0.7.0 saves on a prompt, 1.0 s is each
+mixer's 4 inject rows running in one launch per chunk instead of one per 8 columns. On prose and repetition another
+0.9 s is the n-gram rows: the read pool's buffer search made their reads take 1.2 s instead of 0.3 s, and the second
+layer waited for them. The rest is the short-row kernel taking the experts' Q6_K down projections, and the mixers'
+down and inject rows sharing one quantized input.
 
 ## Measured so far
 
