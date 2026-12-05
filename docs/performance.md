@@ -312,6 +312,52 @@ mixer's 4 inject rows running in one launch per chunk instead of one per 8 colum
 layer waited for them. The rest is the short-row kernel taking the experts' Q6_K down projections, and the mixers'
 down and inject rows sharing one quantized input.
 
+### Images
+
+The vision encoder alone (`torch vision MMPROJ IMAGE.ppm --repeat N`, Torch 0.8.0 on the Orin on 2026-12-05; a photo
+resized by `tools/prepare_image.py`):
+
+| Image | Tokens | Patches | Encoding |
+| --- | ---: | ---: | ---: |
+| 576 x 416 | 234 | 936 | 137 ms |
+| 640 x 480 | 300 | 1,200 | 176 ms |
+| 1,152 x 864 | 972 | 3,888 | 660 ms |
+| 1,664 x 1,248 | 2,028 | 8,112 | 1,856 ms |
+| 2,336 x 1,760 | 4,015 | 16,060 | 5,469 ms |
+
+At 972 tokens the 27 blocks take 191 ms in attention, 124 ms in the qkv products, 166 ms in the MLP's up and 116 ms in
+its down products, and 46 ms in the output product and norms; the products run at 6 to 9 TFLOPS on the tensor cores.
+Attention grows with the square of the patches: at 4,015 tokens it is 3.5 s of the 5.5. `--vision-max-tokens`
+(default 1,024) keeps an image at or below the third row.
+
+A chat request with a 640 x 488 JPEG (300 image tokens, 339 in all, thinking off) through `torch_server` with the
+draft layer and a 262,144-token context: 0.98 s to the first token, decoding, resizing and encoding the image
+included, then 52.5 tok/s. A next turn that sends the image again restores the 326 tokens of the first turn's prompt
+and takes 0.25 s to its first token. `torch run` on the 576 x 416 photo (266 tokens) prefills in 0.7 s, the encoding
+included.
+
+Text runs as before, with or without the encoder loaded: on a 4,107-token prompt (262,144-token context, 24 generated
+tokens) the logits equal Torch 0.7.0's byte for byte, and the nine release prompts generate the same ids, speculative
+and one token at a time, at the same speed. Without `--vision` the rotary kernels are the same code as 0.7.0's (a
+template parameter picks the M-RoPE ones). The release race on 2026-12-05, against two runs of 0.7.0 (the release's
+of 2026-12-04, and one the same night):
+
+| UD-Q6_K_XL, tok/s | 0.7.0 | 0.7.0, same night | 0.8.0 |
+| --- | ---: | ---: | ---: |
+| Code review | 53.9 | 53.4 | 53.9 |
+| Prose | 53.8 | 53.7 | 53.7 |
+| Repetition | 115.9 | 115.7 | 115.6 |
+| One token at a time, mean of nine | 38.32 | 38.37 | 38.31 |
+
+The prompts' times are equal to the tenth of a second (5.3 to 5.8 s). The two 0.7.0 runs differ by as much as either
+differs from 0.8.0; run one after the other, one prompt one token at a time, 0.7.0 gave 38.07, 38.10 and
+38.04 tok/s on review-1 and 0.8.0 38.10, 38.11 and 38.08.
+
+Qwen3.8-Flash-Next IQ3_S is unchanged too: the kernel harness's decode kernels take 36.54 and 36.61 ms per token with
+0.7.0 and 36.55 and 36.62 with 0.8.0 (each of the 38 kernels within 0.7.0's own spread between two runs), and
+one token at a time after the review-1 prompt, with 12,000 experts resident in both, 0.7.0 decodes 18.30, 18.19 and
+18.54 tok/s and 0.8.0 18.44, 18.47 and 18.47, with the prompt in 14.0 to 14.1 s.
+
 ## Measured so far
 
 On the development Orin (JetPack 7, MAXN, GPU at 1.3 GHz), 2026-11-03 and 2026-11-04 [M2]:

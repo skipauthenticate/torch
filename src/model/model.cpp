@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <string>
@@ -372,7 +373,11 @@ struct Model::Impl {
     uint8_t* chunk_host = nullptr;
     // Options::lend_chunk: experts lent the chunk's device buffer until the next prefill, ranked by prompt_routes
     bool lend_chunk_on = false;
-    bool fast_prefill = false;            // Options::fast_prefill: kernels::gemm_bf16_tc for a chunk's BF16 products
+    bool fast_prefill = false;  // Options::fast_prefill: kernels::gemm_bf16_tc for a chunk's BF16 products
+    // Options::images: the sequence's M-RoPE positions (set_images), which every rotary kernel reads; null without
+    // images, and the kernels then compute positions as before
+    kernels::Mrope* mrope = nullptr;
+    kernels::Mrope mrope_host{};
     std::vector<uint64_t> prompt_routes;  // the prefill chunks' route counts since the last lend
     int chunk_tenants = 0;
     bool lent_early = false;                            // lend_chunk(true) has lent the part after the residuals
@@ -611,6 +616,15 @@ struct Model::Impl {
         // Every page now, so the top-up's MemAvailable reading does not depend on when the driver backs them.
         TORCH_CUDA_CHECK(cudaMemset(d, 0, dry.used()));
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());  // before anything on the model's non-blocking stream writes them
+        if (o.images) {
+            if (cfg.image_token < 0)
+                throw Error("This model file has no image token (ple.image_token_id): it cannot take images.");
+            TORCH_CUDA_CHECK(cudaMalloc(&d, sizeof(kernels::Mrope)));
+            mrope = static_cast<kernels::Mrope*>(d);
+            mrope_host.sections[0] = cfg.rope_sections[0], mrope_host.sections[1] = cfg.rope_sections[1];
+            mrope_host.sections[2] = cfg.rope_sections[2];
+            TORCH_CUDA_CHECK(cudaMemcpy(mrope, &mrope_host, sizeof(kernels::Mrope), cudaMemcpyHostToDevice));
+        }
         for (int t = 0; t < kMaxColumns; ++t) {
             DeviceLayout layout(device, t);
             cols[static_cast<size_t>(t)].lay_out(layout, cfg, context);
@@ -952,6 +966,8 @@ struct Model::Impl {
             cudaFree(snapshot);
         if (layer_counts)
             cudaFreeHost(layer_counts);
+        if (mrope)
+            cudaFree(mrope);
         if (stream)
             cudaStreamDestroy(stream);
     }
@@ -1254,11 +1270,12 @@ struct Model::Impl {
         stage(kAttention, [&] {
             if (batched) {
                 kernels::qk_norm_rope_store(c.q, 2 * D, L.q_norm, c.k, L.k_norm, c.v, c.k_cache[l], c.v_cache[l], H,
-                                            HKV, cfg.n_rot, c.pos, cfg.rope_base, cfg.eps, columns, stream);
+                                            HKV, cfg.n_rot, c.pos, cfg.rope_base, cfg.eps, columns, stream, nullptr,
+                                            mrope);
                 kernels::index_prepare_chunk(c.idx_q_raw, c.idx_k_raw, L.idx_q_norm, c.idx_q, c.idx_raw, c.pos,
-                                             cfg.n_rot, cfg.rope_base, cfg.eps, columns, stream);
+                                             cfg.n_rot, cfg.rope_base, cfg.eps, columns, stream, mrope);
                 kernels::index_pool_chunk(c.idx_ring[l], c.idx_raw, L.idx_k_norm, c.idx_pool[l], c.pos, cfg.n_rot,
-                                          cfg.rope_base, cfg.eps, columns, stream);
+                                          cfg.rope_base, cfg.eps, columns, stream, mrope);
             }
             groups(
                 columns,
@@ -1268,15 +1285,15 @@ struct Model::Impl {
                     if (!batched)
                         kernels::qk_norm_rope_store(q, 2 * D, L.q_norm, c.k + g * KVS, L.k_norm, c.v + g * KVS,
                                                     c.k_cache[l], c.v_cache[l], H, HKV, cfg.n_rot, pos, cfg.rope_base,
-                                                    cfg.eps, n, stream);
+                                                    cfg.eps, n, stream, nullptr, mrope);
                     if (sparse) {  // the indexer picks each column's cells
                         float* idx_q = c.idx_q + g * IQ;
                         if (!batched) {
                             kernels::index_prepare(c.idx_q_raw + g * IQ, c.idx_k_raw + int64_t{g} * kernels::kIndexDim,
                                                    L.idx_q_norm, idx_q, c.idx_ring[l], pos, cfg.n_rot, cfg.rope_base,
-                                                   cfg.eps, n, stream);
+                                                   cfg.eps, n, stream, mrope);
                             kernels::index_pool(c.idx_ring[l], L.idx_k_norm, c.idx_pool[l], pos, cfg.n_rot,
-                                                cfg.rope_base, cfg.eps, n, stream);
+                                                cfg.rope_base, cfg.eps, n, stream, mrope);
                         }
                         kernels::index_score(idx_q, c.idx_pool[l], c.idx_scores, pos, context / kernels::kIndexPool, n,
                                              stream);
@@ -1800,7 +1817,8 @@ struct Model::Impl {
     // run on groups of that many columns in order, so every column is bitwise what feeding the tokens in windows of
     // kMaxColumns gives. The chunk is kept whole: each DeltaNet layer commits its convolution history right after it,
     // the PLE ring at the end. Prompt processing scores the last column. A copied passage needs scores at every column.
-    void prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions) {
+    void prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions,
+                 std::span<const float* const> rows = {}) {
         const auto start = Clock::now();
         if (dstage_times && std::any_of(dstage_windows.begin(), dstage_windows.end(), [](int w) { return w > 0; }))
             report_windows();  // the windows of the previous request
@@ -1810,9 +1828,13 @@ struct Model::Impl {
         if (n < 1 || n > chunk_cap)
             throw Error("A prefill chunk holds 1 to " + std::to_string(chunk_cap) + " tokens, not " +
                         std::to_string(n) + ".");
-        for (const int32_t token : tokens)
-            if (token < 0 || token >= cfg.n_vocab)
-                throw Error("Token id " + std::to_string(token) + " is outside the vocabulary of " +
+        if (!rows.empty() && (rows.size() != tokens.size() || !mrope))
+            throw Error(mrope ? "A prefill chunk has one image row pointer per token."
+                              : "This model was not started for images (Options::images).");
+        const auto image = [&](size_t t) { return !rows.empty() && rows[t] != nullptr; };
+        for (size_t t = 0; t < tokens.size(); ++t)
+            if (!image(t) && (tokens[t] < 0 || tokens[t] >= cfg.n_vocab))
+                throw Error("Token id " + std::to_string(tokens[t]) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
         if (history.size() + tokens.size() > static_cast<size_t>(context))
             throw Error("The context of " + std::to_string(context) + " tokens is full; start a new sequence.");
@@ -1829,10 +1851,16 @@ struct Model::Impl {
         window_start = history.size();
         const Matrix& te = weights->token_embd;
         for (int t = 0; t < n; ++t) {
-            const int32_t token = tokens[static_cast<size_t>(t)];
-            history.push_back(token);
-            dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E,
-                        chunk_embd + static_cast<size_t>(t) * static_cast<size_t>(E));
+            const size_t ts = static_cast<size_t>(t);
+            float* row = chunk_embd + ts * static_cast<size_t>(E);
+            if (image(ts)) {  // the vision encoder's row takes the token embedding's place; the n-gram reads the token
+                history.push_back(cfg.image_token);
+                std::memcpy(row, rows[ts], sizeof(float) * static_cast<size_t>(E));
+            } else {
+                const int32_t token = tokens[ts];
+                history.push_back(token);
+                dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E, row);
+            }
             chunk_pos[t] = static_cast<int32_t>(window_start) + t;
         }
         // The PLE rows (each distinct row once) are read while the GPU runs the layers before the PLE layer;
@@ -1896,6 +1924,33 @@ struct Model::Impl {
         } else
             take_snapshot();
         times.total += ms(Clock::now() - start);
+    }
+
+    void set_images(std::span<const ImageSpan> images) {
+        if (!mrope) {
+            if (!images.empty())
+                throw Error("This model was not started for images (Options::images).");
+            return;
+        }
+        if (images.size() > static_cast<size_t>(kernels::kMropeImages))
+            throw Error("A sequence holds at most " + std::to_string(kernels::kMropeImages) + " images.");
+        kernels::Mrope m{};
+        std::copy(mrope_host.sections, mrope_host.sections + 3, m.sections);
+        int64_t delta = 0, end = 0;
+        for (const ImageSpan& im : images) {
+            const int64_t n = int64_t{im.rows} * im.cols;
+            if (im.rows < 1 || im.cols < 1 || im.start < end || im.start + n > context)
+                throw Error("Images are in sequence order, apart and inside the context, with at least one token.");
+            m.images[m.count++] = {im.start, im.rows, im.cols, static_cast<int32_t>(delta)};
+            delta += std::max(im.rows, im.cols) - n;
+            end = im.start + n;
+        }
+        m.end = static_cast<int32_t>(end), m.delta_end = static_cast<int32_t>(delta);
+        if (std::memcmp(&m, &mrope_host, sizeof m) == 0)
+            return;
+        mrope_host = m;
+        // from pageable memory: staged before the call returns, ordered before the next window on the stream
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(mrope, &mrope_host, sizeof m, cudaMemcpyHostToDevice, stream));
     }
 
     int copy_window_limit() const noexcept {
@@ -2203,14 +2258,15 @@ bool Model::verify(std::span<const int32_t> tokens) noexcept {
     }
 }
 
-bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions) noexcept {
+bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions,
+                    std::span<const float* const> rows) noexcept {
     if ((impl_->cancelled = impl_->cancel_requested.exchange(false))) {
         impl_->error = "The request was cancelled between windows.";
         return false;
     }
     try {
         impl_->error.clear();
-        impl_->prefill(tokens, predictions);
+        impl_->prefill(tokens, predictions, rows);
         return true;
     } catch (const std::exception& e) {
         impl_->error = e.what();
@@ -2325,8 +2381,19 @@ void Model::restore_checkpoint(std::span<const int32_t> ids) {
     if (ids.empty() || ids.size() > static_cast<size_t>(checkpoint_limit()))
         throw Error("The checkpoint position exceeds the active cache rows.");
     impl_->history.assign(ids.begin(), ids.end());
+    for (int32_t& id : impl_->history)  // an image's positions (the caller's negative ids) hold the image token
+        if (id < 0)
+            id = impl_->cfg.image_token;
     impl_->snapshot_at = static_cast<int>(ids.size());
     impl_->rewind();
+}
+
+void Model::set_images(std::span<const ImageSpan> images) {
+    impl_->set_images(images);
+}
+
+const kernels::Mrope* Model::mrope() const noexcept {
+    return impl_->mrope;
 }
 
 void Model::cancel() noexcept {

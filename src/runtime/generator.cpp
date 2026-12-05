@@ -1,12 +1,16 @@
 #include "runtime/generator.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <climits>
 #include <future>
 #include <random>
 #include <utility>
 
 #include "core/error.h"
+#include "core/sha256.h"
+#include "model/vision.h"
 #include "model/window_policy.h"
 
 namespace torch::runtime {
@@ -16,6 +20,24 @@ using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// The ids that stand for an image's tokens in the sequence the generator matches and saves: negative, so never a
+// vocabulary id, and drawn from SHA-256 of the image's size and pixels and the token's place, so two prompts agree
+// at an image's positions only when the images are the same (a prefix is then shared up to the first that differs).
+void image_ids(const Image& im, int n, std::span<int32_t> out) {
+    Sha256 h;
+    const uint32_t size[2] = {static_cast<uint32_t>(im.width), static_cast<uint32_t>(im.height)};
+    h.add({reinterpret_cast<const uint8_t*>(size), sizeof size});
+    h.add({im.rgb, static_cast<size_t>(im.width) * static_cast<size_t>(im.height) * 3});
+    const std::array<uint8_t, 32> digest = h.digest();
+    for (int j = 0; j < n; ++j) {
+        const uint32_t at = static_cast<uint32_t>(j);
+        const std::array<uint8_t, 32> d =
+            Sha256().add(digest).add({reinterpret_cast<const uint8_t*>(&at), sizeof at}).digest();
+        const uint32_t bits = uint32_t{d[0]} | uint32_t{d[1]} << 8 | uint32_t{d[2]} << 16 | uint32_t{d[3]} << 24;
+        out[static_cast<size_t>(j)] = static_cast<int32_t>(bits | 0x80000000u);
+    }
 }
 
 }  // namespace
@@ -38,11 +60,37 @@ void Generator::forget() {
 }
 
 Result Generator::generate(const Request& r, const Observer& o) {
-    const std::vector<int32_t>& prompt = r.prompt;
     std::vector<int32_t>& sequence = sequence_;
     Result out;
     const auto request_start = Clock::now();
-    const size_t prefilled = r.stable > 0 ? std::min(r.stable, prompt.size()) : prompt.size();
+    const size_t prefilled = r.stable > 0 ? std::min(r.stable, r.prompt.size()) : r.prompt.size();
+    // The prompt as it is matched and saved: each image's tokens hold its own ids (image_ids), which the model reads
+    // as the image token, with the encoder's rows (made when a chunk first needs them) as their input.
+    std::vector<int32_t> keyed;
+    std::vector<model::ImageSpan> spans;
+    std::vector<std::vector<float>> encoded(r.images.size());
+    if (!r.images.empty()) {
+        if (!vision_ || prefill_columns_ < 1)
+            throw Error("Images need the vision encoder and prompt prefill.");
+        keyed = r.prompt;
+        size_t end = 0;
+        for (const Image& im : r.images) {
+            const int n = vision_->tokens(im.width, im.height);
+            const int cols = im.width / model::Vision::kPixelsPerToken;
+            if (!im.rgb || im.start < end || im.start + static_cast<size_t>(n) > prefilled ||
+                im.start + static_cast<size_t>(n) > static_cast<size_t>(INT32_MAX))
+                throw Error("Images must be in prompt order, apart, and inside the prompt's prefilled part.");
+            const auto tokens = std::span(r.prompt).subspan(im.start, static_cast<size_t>(n));
+            if (std::any_of(tokens.begin(), tokens.end(), [&](int32_t t) { return t != m_.config().image_token; }))
+                throw Error("Each of an image's " + std::to_string(n) + " positions must hold the image token (" +
+                            std::to_string(m_.config().image_token) + ").");
+            image_ids(im, n, std::span(keyed).subspan(im.start, static_cast<size_t>(n)));
+            spans.push_back({static_cast<int32_t>(im.start), n / cols, cols});
+            end = im.start + static_cast<size_t>(n);
+        }
+    }
+    const std::vector<int32_t>& prompt = r.images.empty() ? r.prompt : keyed;
+    m_.set_images(spans);  // before anything runs: a restored prefix's draft pass rotates at these positions
     std::vector<std::pair<size_t, PrefixKind>> boundaries;
     if (prefix_) {
         if (prompt.empty())
@@ -150,7 +198,21 @@ Result Generator::generate(const Request& r, const Observer& o) {
                                 : std::min<size_t>(width, static_cast<size_t>(r.keep));
         const auto start = Clock::now();
         const std::span<const int32_t> tokens = std::span<const int32_t>(sequence).subspan(i, width);
-        if (!(chunked ? m_.prefill(tokens) : m_.verify(tokens))) {
+        std::vector<const float*> rows;  // a chunk's image rows: the encoder's, encoded at the image's first chunk
+        for (size_t k = 0; k < r.images.size() && chunked; ++k) {
+            const Image& im = r.images[k];
+            const size_t n = static_cast<size_t>(spans[k].rows) * static_cast<size_t>(spans[k].cols);
+            if (im.start >= i + width || im.start + n <= i)
+                continue;
+            if (encoded[k].empty()) {
+                encoded[k].resize(n * static_cast<size_t>(vision_->embd()));
+                vision_->encode(im.rgb, im.width, im.height, encoded[k]);
+            }
+            rows.resize(width, nullptr);
+            for (size_t t = std::max(i, im.start); t < std::min(i + width, im.start + n); ++t)
+                rows[t - i] = encoded[k].data() + (t - im.start) * static_cast<size_t>(vision_->embd());
+        }
+        if (!(chunked ? m_.prefill(tokens, {}, rows) : m_.verify(tokens))) {
             if (!m_.cancelled())
                 throw Error(m_.error());
             out.cancelled = true;
@@ -281,11 +343,18 @@ Result Generator::generate(const Request& r, const Observer& o) {
         std::vector<int32_t> win, a(static_cast<size_t>(limit) + 1);
         std::vector<int32_t> copy;  // the next window's copied tokens: a copy, since `sequence` grows meanwhile
         size_t next_wide = 0;
+        // a copied continuation stops before an image's tokens, whose ids no window takes
+        const auto text = [](std::span<const int32_t> s) {
+            return s.first(
+                static_cast<size_t>(std::find_if(s.begin(), s.end(), [](int32_t t) { return t < 0; }) - s.begin()));
+        };
         const auto next_copy = [&]() -> std::span<const int32_t> {
             const int depth = static_cast<int>(std::min<size_t>(limit, total - sequence.size() - 1));
-            const auto short_copy = model::matching_continuation(sequence, std::min(depth, model::kMaxColumns - 1));
+            const auto short_copy =
+                text(model::matching_continuation(sequence, std::min(depth, model::kMaxColumns - 1)));
             if (!short_copy.empty() && depth >= 127 && sequence.size() >= next_wide) {
-                const auto passage = model::matching_continuation(sequence, depth, sequence.size() - prompt.size());
+                const auto passage =
+                    text(model::matching_continuation(sequence, depth, sequence.size() - prompt.size()));
                 const auto stop = [&](int32_t id) {
                     return id == static_cast<int32_t>(m_.config().eos_token) ||
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();

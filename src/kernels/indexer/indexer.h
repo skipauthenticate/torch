@@ -31,6 +31,8 @@
 
 #include <cstdint>
 
+#include "kernels/attention/mrope.h"
+
 namespace torch::kernels {
 
 inline constexpr int kIndexHeads = 4;
@@ -52,14 +54,16 @@ int64_t index_score_floats(int max_ctx, int columns);
 
 // Per column: the projection's 4 query heads q_raw[t * 512 ..] are normed (weight q_norm) and rotated at position
 // *pos + t into q_out[t * 512 ..], and the raw key k_raw[t * 128 ..] is rounded to F16 into ring row (*pos + t) % 16.
-// n_rot = 64 dimensions rotate (NeoX pairs i, i + n_rot / 2), base is the rotary base, eps the norm's.
+// n_rot = 64 dimensions rotate (NeoX pairs i, i + n_rot / 2), base is the rotary base, eps the norm's. With mrope,
+// every rotation here (the queries' and the pooled keys') takes its M-RoPE positions (kernels/attention/mrope.h).
 void index_prepare(const float* q_raw, const float* k_raw, const float* q_norm, float* q_out, uint16_t* ring,
-                   const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream);
+                   const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream,
+                   const Mrope* mrope = nullptr);
 
 // Pools the blocks the window completes (those whose last position lies in *pos .. *pos + columns - 1) from the ring
 // into pooled[b * 128 ..] (F16), with weight k_norm.
 void index_pool(const uint16_t* ring, const float* k_norm, uint16_t* pooled, const int32_t* pos, int n_rot, float base,
-                float eps, int columns, cudaStream_t stream);
+                float eps, int columns, cudaStream_t stream, const Mrope* mrope = nullptr);
 
 // scores[t * max_blocks + b] for every column t with more than 512 visible blocks and each of its visible blocks
 // b < (*pos + t + 1) / 4 (other entries are not written). max_blocks = max_ctx / 4. Any number of columns: above 8 they
@@ -74,9 +78,10 @@ void index_score(const float* q, const uint16_t* pooled, float* scores, const in
 // keys in the ring. Each pooled key is index_pool's bit for bit, so a chunk equals feeding the same tokens in windows.
 // Scoring, selection and attention then run on batches of the chunk's columns (pos + first column of the batch).
 void index_prepare_chunk(const float* q_raw, const float* k_raw, const float* q_norm, float* q_out, uint16_t* raw,
-                         const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream);
+                         const int32_t* pos, int n_rot, float base, float eps, int columns, cudaStream_t stream,
+                         const Mrope* mrope = nullptr);
 void index_pool_chunk(uint16_t* ring, const uint16_t* raw, const float* k_norm, uint16_t* pooled, const int32_t* pos,
-                      int n_rot, float base, float eps, int columns, cudaStream_t stream);
+                      int n_rot, float base, float eps, int columns, cudaStream_t stream, const Mrope* mrope = nullptr);
 
 // Writes every column's cell list: all visible blocks when there are at most 512, else the top 512 by score.
 void index_select(const float* scores, const IndexCells& cells, const int32_t* pos, int max_blocks, int columns,

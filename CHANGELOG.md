@@ -5,6 +5,32 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
+### Added
+
+- Images for Qwen4-35B-A3B. The server takes `image_url` parts with base64 data URLs in user messages
+  (`torch_server --vision mmproj-BF16.gguf`, the model's vision encoder from its repository; `--vision-max-tokens`,
+  default 1,024), `torch run` takes `--vision` and `--image` (binary PPM; `tools/prepare_image.py` writes one), and the
+  C API takes images in `torch_engine_params` (ABI 4). The installer downloads and verifies the encoder for Qwen4 and
+  passes it to `torch-server`. ([architecture decision 15](docs/architecture.md), [server](docs/server.md#images))
+  - The encoder runs on the GPU: 0.18 s for a 300-token image and 0.66 s for 972 tokens on the Orin. Its products run
+    on the tensor cores with BF16 inputs, its attention with F16 inputs; its rows are closer to a float32 computation
+    than the second implementation's.
+  - Image tokens take the model's M-RoPE positions in attention, the indexer and the draft layer. A prompt without
+    images gives the same logits as before, bit for bit, at the same speed: without `--vision` the rotary kernels are
+    0.7.0's code, and the release race decodes 53.9, 53.7 and 115.6 tok/s (0.7.0: 53.9, 53.8 and 115.9; 53.4, 53.7 and
+    115.7 in a second run) with the same ids ([performance](docs/performance.md#images)).
+  - A saved prompt prefix holds images by a SHA-256 of their pixels: a later turn with the same image reuses the
+    state after it, and an image is encoded only when a prompt chunk needs it.
+  - Model parity on prompts with images (`tests/model/reference-qwen4-ud-q6_k_xl-images.json`): mean KL 0.029
+    against the second implementation, whose own spread on them is 0.024, gate 0.05; greedy tokens agree at 94 of 96
+    positions and the other two are near-ties.
+- `torch vision` encodes an image alone, for timing and for the encoder's numpy reference
+  (`tests/model/vision_reference.py`).
+- `torch run --window-last N` feeds a prompt's last N tokens as windows after prefill chunks.
+- The server needs Pillow (in `server/requirements.txt`, imported only when an image comes).
+
 ## [0.7.0] - 2026-12-04
 
 ### Changed

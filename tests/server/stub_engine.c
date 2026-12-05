@@ -4,7 +4,9 @@
  * options.model names a text file of comma-separated token ids, read again at every request: the answer, cut at
  * max_tokens and after a stop id (greedy or sampled alike). Windows of TORCH_STUB_WINDOW tokens
  * when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window (default
- * 0). The torch_stub_* functions let a test see the last request. */
+ * 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each image's
+ * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. The
+ * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +27,7 @@ struct saved_prefix {
 
 struct torch_engine {
     char answer_path[4096];
-    int has_draft, cache, disk_only;
+    int has_draft, cache, disk_only, vision_tokens; /* vision_tokens: the largest image, 0 without a vision file */
     struct saved_prefix prefixes[MAX_PREFIXES];
     unsigned age;
     int32_t context, prefill, window, delay_ms;
@@ -44,7 +46,21 @@ static struct {
     uint8_t kinds[MAX_IDS];
     torch_engine_params params; /* its stop_ids point at the copy above: the caller's array is gone after the call */
     int cancelled_by_progress, stopped_by_tokens, requests;
+    int32_t images[64][4], n_images; /* width, height, start, a hash of the pixels */
 } last_request;
+
+enum { IMAGE_TOKEN = 248056 };
+
+/* FNV-1a over an image's size and pixels */
+static uint32_t image_hash(const torch_engine_image* im) {
+    uint32_t h = 2166136261u;
+    const uint8_t* bytes[3] = {(const uint8_t*)&im->width, (const uint8_t*)&im->height, im->rgb};
+    const size_t sizes[3] = {sizeof im->width, sizeof im->height, (size_t)im->width * (size_t)im->height * 3};
+    for (int k = 0; k < 3; ++k)
+        for (size_t i = 0; i < sizes[k]; ++i)
+            h = (h ^ bytes[k][i]) * 16777619u;
+    return h;
+}
 
 static void pause_ms(int32_t ms) {
     if (ms > 0) {
@@ -68,7 +84,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
                                       size_t error_size) {
     const int abi1 = o && o->struct_size == offsetof(torch_engine_options, fast_prefill); /* ends before it */
     const int abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2) || !o->model ||
+    const int abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
+    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3) || !o->model ||
         o->context < 1 || o->prefill_columns < 1) {
         if (error && error_size)
             snprintf(error, error_size, "stub: bad options");
@@ -82,6 +99,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         e->disk_only = o->prefix_memory_bytes == 0 && o->prefix_disk_bytes;
     }
     e->context = o->context, e->prefill = o->prefill_columns;
+    if (!abi1 && !abi2 && !abi3 && o->vision)
+        e->vision_tokens = o->vision_max_tokens > 0 ? o->vision_max_tokens : 1024;
     last_fast_prefill = abi1 ? 0 : o->fast_prefill != 0;
     e->window = env_int("TORCH_STUB_WINDOW", 4), e->delay_ms = env_int("TORCH_STUB_DELAY_MS", 0);
     e->sequence = malloc(sizeof(int32_t) * MAX_IDS);
@@ -142,7 +161,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         return TORCH_ENGINE_BUSY;
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
-        (p->struct_size != sizeof(torch_engine_params) &&
+        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, images) &&
          p->struct_size != offsetof(torch_engine_params, checkpoints)) ||
         p->max_tokens < 1 || (stats && !valid_stats(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
         (p->speculative && !e->has_draft) || n_ids + p->max_tokens > e->context) {
@@ -150,7 +169,38 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         atomic_store(&e->busy, 0);
         return TORCH_ENGINE_INVALID;
     }
-    const int marks = p->struct_size == sizeof(*p) ? p->n_checkpoints : 0;
+    const int marks = p->struct_size >= offsetof(torch_engine_params, images) ? p->n_checkpoints : 0;
+    const int n_images = p->struct_size == sizeof(*p) ? p->n_images : 0;
+    /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
+    static int32_t keyed[MAX_IDS];
+    memcpy(keyed, ids, sizeof(int32_t) * (size_t)n_ids);
+    int bad_image = n_images < 0 || n_images > 64 || (n_images && (!p->images || !e->vision_tokens));
+    for (int i = 0, end = 0; i < n_images && !bad_image; ++i) {
+        const torch_engine_image* im = &p->images[i];
+        const int32_t n = im->width > 0 && im->height > 0 && im->width % 32 == 0 && im->height % 32 == 0
+                              ? (im->width / 32) * (im->height / 32)
+                              : 0;
+        bad_image = !im->rgb || n < 1 || n > e->vision_tokens || im->start < end ||
+                    im->start + n > (stable ? stable : n_ids);
+        for (int32_t j = 0; j < n && !bad_image; ++j)
+            bad_image = ids[im->start + j] != IMAGE_TOKEN;
+        if (bad_image)
+            break;
+        const uint32_t h = image_hash(im);
+        for (int32_t j = 0; j < n; ++j)
+            keyed[im->start + j] = (int32_t)(0x80000000u | ((h + (uint32_t)j) & 0x7fffffffu));
+        last_request.images[i][0] = im->width, last_request.images[i][1] = im->height;
+        last_request.images[i][2] = im->start, last_request.images[i][3] = (int32_t)h;
+        end = im->start + n;
+    }
+    if (bad_image) {
+        snprintf(e->error, sizeof e->error, "stub: invalid images");
+        atomic_store(&e->busy, 0);
+        return TORCH_ENGINE_INVALID;
+    }
+    last_request.n_images = n_images;
+    const int32_t* sent = ids; /* as the caller sent them; the rest matches `keyed` */
+    ids = keyed;
     if (marks < 0 || marks > n_ids || (marks && (!p->checkpoints || !p->checkpoint_kinds))) {
         atomic_store(&e->busy, 0);
         return TORCH_ENGINE_INVALID;
@@ -165,10 +215,11 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     atomic_store(&running, 1);
     if (stable == 0)
         stable = n_ids;
-    memcpy(last_request.ids, ids, sizeof(int32_t) * (size_t)n_ids);
+    memcpy(last_request.ids, sent, sizeof(int32_t) * (size_t)n_ids);
     last_request.n = n_ids, last_request.stable = stable, last_request.generated = 0;
     memset(&last_request.params, 0, sizeof last_request.params);
     memcpy(&last_request.params, p, p->struct_size);
+    last_request.params.images = NULL;
     if (marks) {
         memcpy(last_request.checkpoints, p->checkpoints, (size_t)marks * sizeof(int32_t));
         memcpy(last_request.kinds, p->checkpoint_kinds, (size_t)marks);
@@ -346,4 +397,10 @@ TORCH_ENGINE_API int torch_stub_last_fast_prefill(void) { /* of the last torch_e
 }
 TORCH_ENGINE_API int torch_stub_requests(void) {
     return last_request.requests;
+}
+/* The last request's images: (width, height, start, pixel hash) each into out; returns how many. */
+TORCH_ENGINE_API int32_t torch_stub_last_images(int32_t* out, int32_t cap) {
+    for (int32_t i = 0; i < last_request.n_images && 4 * i + 3 < cap; ++i)
+        memcpy(out + 4 * i, last_request.images[i], sizeof last_request.images[i]);
+    return last_request.n_images;
 }

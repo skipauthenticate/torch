@@ -21,7 +21,8 @@
 
 namespace torch::kernels {
 struct SamplingParams;  // kernels/sampling/sample.h
-}
+struct Mrope;           // kernels/attention/mrope.h
+}  // namespace torch::kernels
 
 struct CUstream_st;  // cudaStream_t is CUstream_st*
 
@@ -76,6 +77,14 @@ struct Options {
     // Experts each of the two read-ahead pools holds (chunks of 256 tokens and more read every layer's non-resident
     // experts ahead, in passes of this many); 0: each layer waits for its reads.
     int prefill_staging = 64;
+    // Prompts may hold images (set_images, prefill's rows): the rotary kernels then read each token's M-RoPE
+    // position from device memory (kernels/attention/mrope.h). Off, they compute the position as before.
+    bool images = false;
+};
+
+// An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
+struct ImageSpan {
+    int32_t start, rows, cols;
 };
 
 struct ExpertStats {
@@ -138,7 +147,18 @@ public:
     // logits(0) are the last token's. Errors as decode().
     // A nonempty predictions span checks each position. A mismatch rewinds before the chunk.
     // A complete match keeps the chunk. Both outcomes preserve the preceding prompt checkpoint.
-    bool prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions = {}) noexcept;
+    // With Options::images, a nonempty rows span (one pointer per token) marks image tokens: column t with rows[t] set
+    // takes the n_embd floats there (the vision encoder's, host memory) instead of the token embedding, and the
+    // n-gram embedding reads Config::image_token at its position, whatever tokens[t] holds.
+    bool prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions = {},
+                 std::span<const float* const> rows = {}) noexcept;
+    // Options::images: the images of the sequence from now on, in sequence order (an empty span: none). Their tokens
+    // take M-RoPE positions in every later window, chunk and draft pass, and the text after them is shifted by their
+    // delta (kernels/attention/mrope.h). A request sets it before feeding; tokens already fed keep their positions.
+    // Throws Error for images out of order, overlapping or past the context, or without Options::images.
+    void set_images(std::span<const ImageSpan> images);
+    // The M-RoPE positions on the device for the draft layer's rotary kernels, or null without Options::images.
+    const kernels::Mrope* mrope() const noexcept;
     int copy_window_limit() const noexcept;  // largest proposal that fits the existing prompt workspace
     // Copies the 4-stream residual of columns first .. first + n - 1 (n <= kMaxColumns) of the last prefill chunk to
     // residual(0 .. n - 1), for the draft layer's passes over the chunk. Throws Error when out of range.
@@ -192,6 +212,7 @@ public:
     std::span<uint8_t> checkpoint_state() const noexcept;
     std::span<uint8_t> checkpoint_residual() const noexcept;
     void checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>& out) const;
+    // A negative id stands for an image token (the n-gram embedding reads Config::image_token there).
     void restore_checkpoint(std::span<const int32_t> ids);
     // From any thread: the next verify() or decode() returns false without running a window, error() says the request
     // was cancelled and cancelled() is true. The sequence is unchanged, so a later request can extend it.

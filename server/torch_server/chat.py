@@ -103,6 +103,7 @@ class Chat:
             self.bytes.extend([b""] * (t["id"] + 1 - len(self.bytes)))
             self.bytes[t["id"]] = b"" if t["special"] else t["content"].encode()
         self.added = [t["content"] for t in data["added_tokens"]]
+        self.image_token = self.tokenizer.token_to_id("<|image_pad|>")  # an image's placeholder in a rendered prompt
 
     @functools.cached_property
     def plain(self):
@@ -152,7 +153,7 @@ class Chat:
         a fetched page cannot open a turn or forge a call; other results encode as the template renders them."""
         mark, quoted, sent = "\ue000" + secrets.token_hex(8) + "\ue000", [], []
         for m in messages:
-            text = m["content"] if isinstance(m["content"], str) else "".join(p["text"] for p in m["content"])
+            text = m["content"] if isinstance(m["content"], str) else "".join(p.get("text", "") for p in m["content"])
             if m["role"] == "tool" and any(t in text for t in self.added):
                 quoted.append(self.plain.encode(text.strip(), add_special_tokens=False).ids)  # the template trims it
                 m = m | {"content": mark}
@@ -165,6 +166,23 @@ class Chat:
         ids = encode(self.render(sent, enable_thinking, reasoning_effort, True, tools))
         bare = encode(self.render(sent, enable_thinking, reasoning_effort, False, tools))
         return ids, common_prefix(ids, bare)
+
+    def expand_images(self, ids, stable, sizes):
+        """(ids, stable, starts): each image placeholder of a rendered prompt (one <|image_pad|> per image, in order)
+        repeated to its image's token count, sizes[k] for the k-th; starts[k] is where its tokens begin."""
+        at = [i for i, t in enumerate(ids) if t == self.image_token] if sizes else []
+        if len(at) != len(sizes):
+            raise ChatError(f"The prompt holds {len(at)} image placeholders for {len(sizes)} images: a message's text "
+                            "may not contain <|image_pad|>.")
+        out, starts, shift = [], [], 0
+        for k, (i, n) in enumerate(zip(at, sizes)):
+            out += ids[at[k - 1] + 1 if k else 0:i]
+            starts.append(len(out))
+            out += [self.image_token] * n
+            if i < stable:
+                shift += n - 1
+        out += ids[at[-1] + 1 if at else 0:]
+        return out, stable + shift, starts
 
     def system_boundary(self, ids, stable):
         """The token after the rendered system and tool block, if the full delimiter is stable."""

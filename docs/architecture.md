@@ -25,8 +25,8 @@ Numbers marked **[file]** were read from the GGUF headers at revision `ed59f920`
    that computes cache misses with a different kernel changes its answer when free memory changes.)
 5. **Clean, documented, tested code** that a new contributor can read in an afternoon.
 
-Non-goals: other GPUs, other models, multi-GPU, batching many users for throughput, training, vision (the model has
-image and video tokens, `ple.image_token_id` 248056 [file]; the engine serves text only), Windows.
+Non-goals: other GPUs, other models, multi-GPU, batching many users for throughput, training, video and audio input
+(the models have video tokens; the engine takes text and, for Qwen4-35B-A3B, images: decision 15), Windows.
 
 ## The device
 
@@ -453,6 +453,47 @@ change that does not report it. Decode prints a per-stage, per-window-width time
 (`TORCH_PROFILE=1`), and `torch bench` writes a result file with every number [benchmarking.md](benchmarking.md)
 asks for.
 
+### 15. Images
+
+Qwen4-35B-A3B reads images through its vision encoder ([model-files.md](model-files.md), "The vision encoder"):
+`torch_server --vision`, `torch run --vision --image`, and `torch_engine_options.vision` in the C API (ABI 4). Without
+it nothing changes: the rotary kernels compute positions exactly as before, and with it a prompt without images gives
+the same logits, bit for bit (measured on a 4,107-token prompt at a 262,144-token context, 24 generated tokens).
+
+- **Pixels to tokens.** An image is resized so its sides are multiples of 32 pixels (the model's `smart_resize`: at
+  least 65,536 pixels, at most `--vision-max-tokens`, 1,024 by default, keeping the aspect ratio; PIL's bicubic, as
+  Hugging Face's processor) and cut into 16 x 16 patches. A 27-block transformer encodes them (learned positions
+  resampled bilinearly to the patch grid, a 2-D rotary embedding by patch row and column, full attention over the
+  image), and each 2 x 2 window of patches merges into one token of the language model's width: an image of
+  `width x height` pixels takes `(width / 32) x (height / 32)` tokens, in row-major order (`src/model/vision.cpp`,
+  `src/kernels/vision/`). The template writes `<|vision_start|><|image_pad|><|vision_end|>` per image; the server
+  repeats `<|image_pad|>` (248056) to the image's token count, and those positions take the encoder's rows instead of
+  the token embedding. The n-gram embedding reads 248056 there, as the model's `ple_input_ids` do.
+- **Positions.** The model's rotary embedding is M-RoPE with interleaved sections (`rope.dimension_sections`
+  11, 11, 10): pair `i` of the 32 turns by the time axis, or by height when `i % 3 == 1`, by width when `i % 3 == 2`
+  (`kernels/attention/mrope.h`). A text token is at the same place on every axis, which is the plain rotation; image
+  token `j` sits at `(s, s + j / cols, s + j % cols)` from its image's start `s`, and the text after an image moves
+  back by `rows x cols - max(rows, cols)`. Every rotation reads the sequence's images from one device struct the
+  model sets per request (`Model::set_images`): the attention's queries and keys, the indexer's queries and pooled
+  keys (each block at its first token's position) and the draft layer's, in windows, chunks and graphs alike.
+- **Saved prefixes.** All image tokens are 248056, so ids alone cannot tell two images apart. The generator gives each
+  image's positions ids of their own for matching and saving prompts: negative numbers from SHA-256 of the image's
+  size and pixels and the token's place (`runtime/generator.cpp`). A later turn with the same image reuses the state
+  after it, and another image ends the shared prefix where it starts. The model maps those ids back to 248056, and a
+  prompt's image is encoded only when a chunk first needs it, so a restored image is not encoded again.
+- **Where images may be.** Inside the prefilled part of a prompt (the stable prompt), which goes in chunks; at most 64
+  per sequence. The draft layer reads an image position's token embedding (the encoder's row would serve it better;
+  the draft only proposes tokens, so this changes acceptance, never output).
+- **Numerics.** The encoder keeps its activations in F32 (the residual stream, norms, softmax, biases and
+  activations), rounds a product's input to BF16 for the tensor cores (`kernels::gemm_bf16_tc`, the matrices are BF16)
+  and the attention's queries, keys and values to F16, and computes the patch embedding in F32. Against a float32
+  computation of the same file (`tests/model/vision_reference.py`) the token rows differ by 0.4 to 0.8% of their RMS at
+  the median, less than the second implementation's 1.0 to 1.4%. Some tokens are ill-conditioned: on one test photo
+  random perturbations of 0.1% of the products' inputs move a token's row by up to 3.6 times its RMS (up to 4.6 at
+  0.3%), so two correct implementations can differ there (development.md, "Model parity with images").
+- **Memory.** The encoder's weights (861 MiB) and the activations for the largest image (about 200 MB at 1,024 tokens)
+  are a line of the budget (decision 1), allocated once at start.
+
 ## Numerics and determinism
 
 - Weights exactly as stored (an F32 matrix holding BF16 values is narrowed to BF16 at load, which changes no value).
@@ -491,6 +532,10 @@ asks for.
   N windows equals a fresh pass over the accepted history, bit for bit (`--check-draft-kv`). The sampler passes a
   distribution test (`sample_test`).
 - **Long context**: needle retrieval at 32K, 128K and 256K.
+- **Images**: each vision kernel against a scalar CPU reference, M-RoPE against the model's position rule
+  (`vision_test`); the encoder against a float32 numpy computation of the file (`vision_reference.py`); and model
+  parity on prompts with images against the second implementation, gated at twice its own spread on them
+  (development.md, "Model parity with images").
 
 ## Source layout
 
@@ -499,7 +544,7 @@ src/
   core/        errors, logging, the memory budget, small utilities
   gguf/        GGUF reader: the header is mapped; tensor bytes are read with pread / O_DIRECT into engine memory
   formats/     quantization formats: block layouts, the IQ codebooks (see NOTICE), CPU reference dequantization
-  kernels/     CUDA kernels, one folder per operation (gemv, experts, attention, deltanet, hc, norm, sampling)
+  kernels/     CUDA kernels, one folder per operation (gemv, experts, attention, deltanet, hc, norm, sampling, vision)
   model/       model configuration, weight loading, the layer graph
   runtime/     decode loop, speculation, graph segments, expert residency and I/O, PLE reader, sessions
   api/         C API used by the server and the tools (include/torch_engine.h, libtorch_engine.so)

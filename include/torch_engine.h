@@ -1,10 +1,11 @@
-/* The engine's C API (milestone M7): token ids in, token ids out, for torch_server and other callers.
+/* The engine's C API (milestone M7): token ids in, token ids out, for torch_server and other callers; with a vision
+ * encoder (ABI 4), a prompt's images too: their pixels, and their tokens' place among the ids.
  *
  * One handle holds one loaded model and runs one request at a time. It feeds chunks up to the stable prompt length
  * and windows after it. With checkpoint storage, it can restore the longest matching prefix from an earlier request.
  * Without extra storage it can rewind the previous stable prompt. stats.cached_tokens counts the tokens it restored.
  * Sampling with a seed gives the same tokens with or without speculation. Calls return a status. torch_engine_error()
- * describes the last failure. Each struct starts with its size. The library accepts the sizes from ABI 1, 2 and 3.
+ * describes the last failure. Each struct starts with its size. The library accepts the sizes from ABI 1, 2, 3 and 4.
  *
  * Thread safety: torch_engine_cancel() may be called from any thread; every other call on a handle must come from one
  * thread at a time. Callbacks run on the thread that called torch_engine_generate(). */
@@ -24,7 +25,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 3
+#define TORCH_ENGINE_ABI_VERSION 4
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -63,7 +64,18 @@ typedef struct torch_engine_options {
     uint64_t prefix_memory_bytes; /* ABI 3: extra device memory for saved prefixes. Zero keeps the single turn slot. */
     const char* prefix_disk_dir;  /* optional private directory owned by the server user, mode 0700 */
     uint64_t prefix_disk_bytes;   /* maximum disk bytes. Give both directory and size to enable disk copies. */
+    const char* vision; /* ABI 4: the vision encoder file (the model's mmproj), or NULL: prompts without images */
+    int32_t vision_max_tokens; /* ABI 4: the largest image it takes, in tokens (0: 1,024); its activations' memory */
 } torch_engine_options;
+/* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
+ * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the
+ * model's 2-D positions. A later request with the same image at the same place reuses the state saved after it. */
+typedef struct torch_engine_image {
+    const uint8_t* rgb; /* height rows of width pixels, 3 bytes (R, G, B) each, read during torch_engine_generate */
+    int32_t width;      /* pixels, a multiple of 32 */
+    int32_t height;     /* pixels, a multiple of 32 */
+    int32_t start;      /* the index in ids of its first token */
+} torch_engine_image;
 
 typedef struct torch_engine_params {
     uint32_t struct_size; /* sizeof(torch_engine_params) */
@@ -82,7 +94,9 @@ typedef struct torch_engine_params {
     int32_t n_stop_ids;
     const int32_t* checkpoints; /* ABI 3: additional prompt positions in (0, stable], in any order */
     int32_t n_checkpoints;
-    const uint8_t* checkpoint_kinds; /* 1 for a shared system/tools block, 2 for a turn */
+    const uint8_t* checkpoint_kinds;  /* 1 for a shared system/tools block, 2 for a turn */
+    const torch_engine_image* images; /* ABI 4: the prompt's images in prompt order, inside its stable part */
+    int32_t n_images;
 } torch_engine_params;
 
 typedef struct torch_engine_stats {

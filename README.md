@@ -15,8 +15,9 @@
 </p>
 
 **Free, open source, and built for one board.** Torch runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, mixture-of-experts
-LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with their full 262,144-token context. It serves the model over an
-OpenAI-compatible chat API, so your apps, agents and coding tools get a private, offline LLM at the edge. Every CUDA
+LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with their full 262,144-token context, and Qwen4-35B-A3B reads images
+too. It serves the model over an OpenAI-compatible chat API, so your apps, agents and coding tools get a private,
+offline LLM at the edge. Every CUDA
 kernel and default is tuned for this one device, and the output is exactly what the GGUF model file computes:
 speculative decoding changes the speed, never the tokens.
 
@@ -48,7 +49,8 @@ builds the model's draft layer on your machine. It shows the model licenses and 
 anything is downloaded. A run from scratch takes about 20 minutes plus the download, and you can run it again at any
 time: it resumes where it stopped. Read the script first; don't pipe it from the network into a shell.
 
-For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (52.2 GB, no draft layer to build). For
+For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (53.1 GB with its vision encoder, no draft layer
+to build). For
 Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run `scripts/install.sh --quant UD-IQ3_XXS`
 ([model files](docs/model-files.md)).
 
@@ -78,6 +80,11 @@ supported. The server answers one request at a time and listens only on your mac
 With `--prefix-memory-gib 2` it also keeps saved prompts, so conversations that share a system prompt start faster
 and a conversation resumes its last turn after a client's title request. [Server guide](docs/server.md)
 
+With Qwen4-35B-A3B the server also reads images: send them in a user message as `image_url` parts with a base64 data
+URL (PNG, JPEG, WebP, GIF or BMP), as the OpenAI chat API does. Each image is resized to at most 1,024 tokens of
+32 x 32 pixels (`--vision-max-tokens`); a photo of 640 x 488 pixels gets its first answer token in about a second.
+[Images](docs/server.md#images)
+
 `--fast-prefill` cuts the wait for the first token of a 4,096-token prompt by about a fifth (13.5 -> 10.5 s on code
 review with the IQ3_S file) by rounding the prompt's activations to BF16 on the tensor cores; answers can then differ
 from the default exact path. Off by default. [Server guide](docs/server.md)
@@ -102,6 +109,8 @@ unified memory, small L2 cache and 16 streaming multiprocessors.
   each pass usually yields more than one token. Checking is exact.
 - **Long context.** The model's sparse attention reaches 262,144 tokens, and prompts are read in chunks of 4,096
   tokens on the Orin's tensor cores.
+- **Images.** Qwen4-35B-A3B's vision encoder turns each image into tokens on the GPU, and the model reads them with
+  the 2-D positions it was trained with. A later turn that sends the same image again reuses the work done on it.
 - **Exact by design.** Weights as stored, 8-bit activations in the dot products, F16 KV cache, F32 accumulators. Output
   does not depend on which experts are resident, and it matches the reference implementation within the parity gate. The
   opt-in `--fast-prefill` gives up the bitwise match with the default path for a shorter wait for the first token.

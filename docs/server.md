@@ -2,7 +2,8 @@
 
 `torch_server` serves the model over the OpenAI chat API, on top of the engine's C API (`include/torch_engine.h`,
 `libtorch_engine.so`). It is Python 3.12 with the standard library plus `tokenizers`, `jinja2` and `markupsafe`
-(architecture decision 13), installed with hashes from `server/requirements.txt`:
+(architecture decision 13), and Pillow for images (imported only when one comes), installed with hashes from
+`server/requirements.txt`:
 
 ```sh
 python3.12 -m venv ~/.local/torch-server
@@ -23,12 +24,14 @@ The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident 
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
 turns that off (and `--lend-kv` does). `python -m torch_server --help` lists every option.
 
-**Qwen4-35B-A3B.** Its draft layer is in shard 1, so `--draft` names the model's shard 1 too:
+**Qwen4-35B-A3B.** Its draft layer is in shard 1, so `--draft` names the model's shard 1 too, and `--vision` its
+vision encoder for [images](#images):
 
 ```sh
 PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
   --library build/libtorch_engine.so --torch-bin build/torch \
-  --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --draft Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+  --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --draft Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+  --vision mmproj-BF16.gguf
 ```
 
 Its calibration (`calibration/85a51187-Qwen4-UD-Q6_K_XL/`) is a draft vocabulary only: every expert stays resident, so
@@ -63,7 +66,7 @@ There is no `/v1/completions`.
 
 | Field | |
 | --- | --- |
-| `messages` | Roles `system`, `developer` (merged into the system message by the template), `user`, `assistant` and `tool`; content a string, a list of text parts, or null for an assistant. An assistant's `reasoning_content` and `tool_calls` go back into the template. |
+| `messages` | Roles `system`, `developer` (merged into the system message by the template), `user`, `assistant` and `tool`; content a string, a list of text parts (and, in a user message, `image_url` parts: [Images](#images)), or null for an assistant. An assistant's `reasoning_content` and `tool_calls` go back into the template. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Function tools; `tool_choice` `auto` (the default) or `none`. See [Tool calls](#tool-calls) |
 | `max_tokens`, `max_completion_tokens` | Default: what the context has left, or `--max-tokens-default` when that is given and smaller |
 | `temperature` | 0 to 2, default 1.0; 0 is greedy |
@@ -88,8 +91,32 @@ a request turns it off, as in the model's template. Penalties count only the tok
 Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
 `logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, `tool_choice`
 `required` or a named function, `n` above 1, `response_format` other than text, `logprobs`, `top_logprobs`, a
-non-empty `logit_bias`, image or audio parts, and a prompt plus `max_tokens` longer than the context
-(`context_length_exceeded`), all before any GPU work.
+non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
+context (`context_length_exceeded`), all before any GPU work.
+
+## Images
+
+With `--vision` (Qwen4-35B-A3B's `mmproj-BF16.gguf`, [model-files.md](model-files.md)), a user message may hold
+images, as the OpenAI chat API sends them:
+
+```json
+{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."}},
+  {"type": "text", "text": "What does the sign say?"}]}
+```
+
+- The URL must be a base64 data URL of a PNG, JPEG, WebP, GIF (its first frame) or BMP picture; the server fetches
+  nothing from the network. `detail` is ignored.
+- Each picture is turned upright (its EXIF orientation) and resized as the model's processor resizes it: sides that
+  are multiples of 32 pixels, at least 65,536 pixels and at most `--vision-max-tokens` tokens of 32 x 32 pixels
+  (default 1,024, about a megapixel), the aspect ratio kept. It then takes `(width / 32) x (height / 32)` prompt
+  tokens, which `usage.prompt_tokens` counts (architecture decision 15).
+- Images go in user messages, at most 64 in a conversation; a message's text may not contain `<|image_pad|>`.
+- A later turn that sends the same image again reuses the prompt state after it, as for text (see
+  [Sessions](#sessions)); a different image ends the shared prefix where it starts.
+- Measured on the Orin (2026-12-05): a 640 x 488 JPEG takes 300 tokens and the prompt of a one-question chat takes
+  0.98 s from the request to the first token (decoding, resizing and encoding the image, then prefilling 339 tokens).
+  The encoder alone takes 0.18 s for 300 tokens and 0.66 s for 972 ([performance.md](performance.md)).
 
 ## Answers
 
@@ -223,6 +250,9 @@ supports an immediate follow-up.
   `</tool_response>`, ...) is encoded as plain text, so it cannot end its turn, open a system message or forge a call.
   Results without such text are encoded exactly as the template renders them.
 - Tool definitions, arguments and results are prompt text: they are never logged, and the server executes nothing.
+- Images are decoded in the request's HTTP thread with Pillow, from data URLs only (the server opens no connection
+  for an image). Pictures over 64 megapixels are refused before they are decoded, so a small file cannot make the
+  server allocate a huge one.
 
 ## Measured
 

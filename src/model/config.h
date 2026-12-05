@@ -5,6 +5,7 @@
 // way a kernel depends on. The values are listed in docs/architecture.md ("The model").
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -25,7 +26,11 @@ struct Config {
     int n_head = 0, n_head_kv = 0, head_dim = 0;
     int n_rot = 0;  // RoPE dimensions: NeoX pairs (i, i + n_rot / 2)
     float rope_base = 0;
-    int indexer_top_k = 0;  // below this many tokens, sparse attention selects every cell
+    // M-RoPE: the pairs of the time, height and width axes, interleaved (kernels/attention/mrope.h); a text token is
+    // at the same position on every axis.
+    std::array<int, 3> rope_sections{};
+    int32_t image_token = -1;  // the token an image's positions hold in the prompt (ple.image_token_id); -1: none
+    int indexer_top_k = 0;     // below this many tokens, sparse attention selects every cell
 
     // Gated DeltaNet, the other layers.
     int ssm_k_heads = 0, ssm_v_heads = 0, ssm_head_dim = 0, ssm_conv = 0;

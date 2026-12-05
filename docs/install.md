@@ -32,10 +32,10 @@ Without `--quant`, the installer uses the model file it installed last (it write
    --require-hashes`), the `torch_server` package in `PREFIX/share/torch/server`, the shipped calibration in
    `PREFIX/share/torch/calibration` (the placement and draft vocabulary the server uses by default,
    [calibration/](../calibration/), one folder per model file) and the launcher `PREFIX/bin/torch-server`, which
-   passes the installed library, model and draft file. The models step writes the launcher again, so it always names
-   the model file installed last.
+   passes the installed library, model and draft file, and for Qwen4-UD-Q6_K_XL its vision encoder (`--vision`). The
+   models step writes the launcher again, so it always names the model file installed last.
 5. **models**: the shards of the model `--quant` names (IQ3_S, the default: 2 shards; UD-IQ3_XXS: 4; Qwen4-UD-Q6_K_XL:
-   2) in `--models
+   2, and its vision encoder `mmproj-BF16.gguf`, 0.9 GB, from the repository's root) in `--models
    DIR` (default `PREFIX/share/torch/models`). A shard already there is verified in place; a missing one is
    downloaded from the repository and revision [model-files.md](model-files.md) gives for it with `curl --fail
    --location --continue-at -` into `NAME.part`, which a later run resumes. Before the first download, one check
@@ -54,7 +54,8 @@ Without `--quant`, the installer uses the model file it installed last (it write
    checks its sha256 and deletes the intermediate. The file is never uploaded. A different final sha256 (another
    machine's floating point) is a warning, not a failure: the draft layer changes speed, never output.
 7. **smoke**: 16 greedy tokens of a fixed prompt must equal the ids recorded in the script for that model. It prints
-   the model file it ran, and `PREFIX/share/torch/smoke.log` starts with it.
+   the model file it ran, and `PREFIX/share/torch/smoke.log` starts with it. For Qwen4-UD-Q6_K_XL a second prompt
+   asks about a test image (`tests/model/images/chart.ppm.gz`) through the vision encoder, against its own ids.
 
 `--steps build,server,models,draft,smoke` runs some of these; `--wrap CMD` runs the build and the smoke test through
 CMD (a shared machine's GPU lock).
@@ -62,8 +63,8 @@ CMD (a shared machine's GPU lock).
 ## Disk space
 
 About 92 GB at the peak for a Qwen3.8-Flash-Next file: 83.6 GB of shards, 6.7 GB while the draft layer is built
-(5.2 GB of it freed after), and about 2 GB of build files. Qwen4-UD-Q6_K_XL needs 52.2 GB of shards and no draft
-build. The script checks free space for all the missing shards before the first download, and
+(5.2 GB of it freed after), and about 2 GB of build files. Qwen4-UD-Q6_K_XL needs 52.2 GB of shards and 0.9 GB
+for its vision encoder, and no draft build. The script checks free space for all the missing shards before the first download, and
 before the draft build.
 
 ## Prerequisites

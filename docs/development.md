@@ -74,7 +74,8 @@ The unit tests also cover the memory budget (`budget`), direct reads and the rea
 file it writes in the build directory, because tmpfs does not support `O_DIRECT`) and the PLE n-gram hash
 (`ple_rows`). The parity tests (Orin only) compare each GPU kernel with a scalar CPU reference on random data:
 `gemv` (every quantized format, BF16, and experts in mapped and device memory), `norm`, `hc`, `deltanet`,
-`attention`, `moe` and `ple`.
+`attention`, `moe`, `ple` and `vision` (the vision encoder's kernels, and the rotary kernels' M-RoPE positions against
+the model's position rule).
 
 ### Running the model
 
@@ -259,6 +260,50 @@ close to all-GPU as memory allows and adds two spreads that stay on the GPU. **T
 against the old references were known**: short prompts 0.00196 (IQ3_S) and 0.00272 (UD-IQ3_XXS), long prompts 0.00192
 and 0.00345, both above the thresholds the old rule gives long prompts (0.00172 and 0.00196).
 
+### Model parity with images
+
+`tests/model/reference-qwen4-ud-q6_k_xl-images.json` holds three prompts with images, from
+`tests/model/prompts-images.json`: one picture, another, and both in one message. The pictures are
+`tests/model/images/*.ppm.gz`, drawn by `tests/model/make_images.py` with sides that are multiples of 32, so neither
+implementation resizes them. The reference is the second implementation's server with its vision encoder
+(`--mmproj mmproj-BF16.gguf`, the options of the Qwen4 references above), through `make_reference.py`, which sends an
+entry's pictures as multimodal data:
+
+```sh
+python3 tests/model/parity.py compare --torch build/torch --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+  --vision mmproj-BF16.gguf --ref tests/model/reference-qwen4-ud-q6_k_xl-images.json --max-mean-kl 0.05
+```
+
+`parity.py` prefills each prompt with its images and feeds the reference's continuation one token at a time
+(`torch run --window-last`). The reference is less stable on images than on text: moving only its vision encoder to
+the CPU, or turning flash attention off, changes its greedy answer to the first prompt at the first token. Measured on
+the Orin on 2026-12-05 (KL as parity.py computes it, against the committed reference):
+
+| Run | Sign | Chart | Both | All |
+| --- | ---: | ---: | ---: | ---: |
+| Reference, vision encoder on the CPU | 0.029 | 0.010 | 0.089 | 0.024 over 40 positions |
+| Reference, flash attention off | 0.007 | 0.005 | 0.106 | 0.023 over 40 positions |
+| Torch | 0.021 | 0.020 | 0.046 | 0.029 over 96 positions |
+| Torch with the reference's image rows (`TORCH_VISION_ROWS`) | 0.014 | 0.009 | 0.053 | 0.025 |
+
+The gate is twice the larger spread: 0.05. Torch's greedy tokens agree with the reference's at 94 of the 96
+positions; the other two are near-ties. The spread rows stop at the first token where the two runs part, so they
+count fewer positions.
+
+Two more checks separate the encoder from the language model:
+
+- `TORCH_VISION_ROWS=FILE[,FILE...]` makes the encoder take each image's rows from a file (tokens x 2,048 F32), for
+  example another implementation's, so the language model is compared on the same inputs (last row of the table).
+- `tests/model/vision_reference.py` computes the encoder in numpy from the file's weights and compares
+  `torch vision --out`'s rows with it; `--emulate` rounds what Torch rounds (BF16 products, F16 attention), and
+  `TORCH_VISION_DUMP=DIR` writes the residual stream after each block for a block-by-block comparison. On the three
+  pictures Torch's rows are 0.4 to 0.8% of their RMS from float32 at the median, the second implementation's 1.0 to
+  1.4%. Each block of Torch's matches the numpy block on Torch's own input to 0.3% on every patch. A few tokens are
+  ill-conditioned: on a test photo (any picture; `tools/prepare_image.py` writes the PPM) one token's row lands 0.2 or
+  4.5 times its RMS from float32 depending on 0.1% perturbations of the products' inputs, in Torch, in the numpy
+  emulation and in the reference alike. It takes about 4 s on a Mac (numpy with Accelerate) and 7 minutes on the
+  Orin's CPU.
+
 ### Residency independence
 
 The output must not depend on which experts are resident. Run the same tokens with different residency and compare
@@ -399,11 +444,11 @@ See [architecture.md](architecture.md#source-layout) for the source layout. What
 | `src/formats/dequant.h` | Every block layout, and the CPU reference dequantization (`dequant8`, `dequant_row`) |
 | `src/formats/codebooks.h` | The IQ formats' codebooks, with their MIT license notice (see `NOTICE`) |
 | `src/gguf/` | The GGUF reader |
-| `src/kernels/` | CUDA kernels, one folder per operation: `gemv`, `norm`, `hc`, `deltanet`, `attention`, `moe`, `ple` |
-| `src/model/` | The model's configuration (`config`), its weights in engine memory (`weights`), the forward pass (`model`) |
+| `src/kernels/` | CUDA kernels, one folder per operation: `gemv`, `norm`, `hc`, `deltanet`, `attention`, `moe`, `ple`, `vision` (the vision encoder's) |
+| `src/model/` | The model's configuration (`config`), its weights in engine memory (`weights`), the forward pass (`model`), the vision encoder (`vision`) |
 | `src/runtime/` | Direct reads and the read pool, the expert store (residency and the miss path), the PLE row reader, the generation loop (`generator.h`) |
 | `src/api/`, `include/torch_engine.h` | The C API: `libtorch_engine.so` exports only the `torch_engine_*` functions; `tests/api/torch_engine_test.c` runs it on the model (sessions, seeds, cancel from another thread) |
-| `tools/` | The `torch` command: `torch inspect`, `torch run`, `torch --version`; `tools/check_wording.py`; `tools/make_draft.py` (the draft-layer file) |
+| `tools/` | The `torch` command: `torch inspect`, `torch run`, `torch vision` (an image through the vision encoder alone), `torch --version`; `tools/check_wording.py`; `tools/make_draft.py` (the draft-layer file); `tools/prepare_image.py` (a picture as the PPM `torch run --image` reads, resized as the server resizes it) |
 | `bench/` | Microbenchmarks: GPU memory bandwidth by memory type, SSD reads by queue depth; `draft_acceptance.py` (the draft layer's acceptance per depth on the workloads, M4) |
 | `tests/` | Unit tests, kernel parity tests, model parity, the fuzz target, the fixtures and the script that writes them |
 
