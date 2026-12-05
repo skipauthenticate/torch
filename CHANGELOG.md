@@ -5,6 +5,18 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-05
+
+### Changed
+
+- Sampled requests check copied passages too, as greedy ones did: when the last eight tokens match earlier text, a
+  window verifies the next seven tokens of that passage against the request's own draws, so the tokens are the same
+  with the same seed. Agent clients sample, and their edits copy the files they read: through DeepSeek Harness on
+  Qwen4-35B-A3B UD-Q6_K_XL (three coding tasks, thinking at its highest effort), decoding went from 52.3 to 55.6 tok/s,
+  and an answer that copies a file decodes at 106-115 tok/s sampled instead of 59-61
+  ([performance](docs/performance.md#agent-clients)).
+- Copied passages are found anywhere in the prompt and the answer, not only in the last 16,384 tokens.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added

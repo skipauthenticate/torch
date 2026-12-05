@@ -358,6 +358,43 @@ Qwen3.8-Flash-Next IQ3_S is unchanged too: the kernel harness's decode kernels t
 one token at a time after the review-1 prompt, with 12,000 experts resident in both, 0.7.0 decodes 18.30, 18.19 and
 18.54 tok/s and 0.8.0 18.44, 18.47 and 18.47, with the prompt in 14.0 to 14.1 s.
 
+### Agent clients
+
+Agent clients sample (the model's recommended temperature 1.0, top_k 20, top_p 0.95), send 30 or more tools and think
+at a high effort. Through `torch_server` on 2026-12-05, a 20,131-token prompt with DeepSeek Harness's 31 tools and 900
+generated tokens (the server's own decode rate; seed 7, so every build generates the same tokens):
+
+| UD-Q6_K_XL, tok/s (tokens per window) | Write a module | Explain a document |
+| --- | ---: | ---: |
+| Sampled, the request agents send | 49.8 (1.71) | 49.9 (1.73) |
+| Greedy | 54.6 (1.84) | 57.8 (1.98) |
+| One token at a time | 38.0 | 38.1 |
+
+A window of the last token and its drafts costs about 26 ms with no drafts and 34 ms with them: the dense matrices
+are read once a window, every column adds its 8 routed experts (about 3.6 ms) and every draft a draft-layer step.
+A sampled draft is accepted when it equals the request's own draw, which happens less often than a greedy draft
+equals the argmax: 1.71 tokens a window against 1.84.
+
+Until 0.8.1 a sampled request never checked copied passages. From 0.8.1 it does: an answer that copies a file (a
+400-token answer repeating a Python file with a function renamed, thinking off) decodes at 106 and 115 tok/s sampled
+(6.2 and 7.0 tokens a window, two seeds), where 0.8.0 decoded 61 and 59 tok/s (2.6 and 2.5), and at 113 tok/s greedy
+(0.8.0: 111). On text that copies nothing the speed is the same: 49.7 and 50.2 tok/s on the two prompts above, and on
+a 400-token answer writing code 57.4 and 56.2 tok/s (0.8.0: 57.3 and 58.2). The same seed gives the same tokens with
+speculation on and off for every one of these requests.
+
+DeepSeek Harness (`dsh --profile headless`, thinking at its highest effort, the default sampling) on three coding
+tasks in a copy of the server's Python package (rename a helper across a file, write a rate limiter with its tests,
+add type hints to a module): 44,325 generated tokens at 52.3 tok/s with 0.8.0, and 48,072 at 55.6 tok/s with sampled
+copies (54.1, 57.1 and 54.7 tok/s per task against 52.1, 52.7 and 51.9). The steps that write or edit files gain the
+most, to 63-76 tok/s. The rate is each request's generated tokens over the time from its first streamed token to its
+last, from the client's session log.
+
+Tried and dropped: drafts drawn from the draft layer's own distribution with the request's random numbers (an exact
+proposal, and the target's own draw whenever the two distributions are equal: 2,000 of 2,000 seeds in a test, against
+780 for the argmax). On real text it accepted fewer drafts than the argmax (1.63 tokens a window against 1.72 on the
+module), as the draft layer is less confident than the model it drafts for, and halving its temperature only matched
+the argmax.
+
 ## Measured so far
 
 On the development Orin (JetPack 7, MAXN, GPU at 1.3 GHz), 2026-11-03 and 2026-11-04 [M2]:
