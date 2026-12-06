@@ -636,6 +636,10 @@ __device__ __forceinline__ void q8_rows_columns(const uint8_t* const (&rows)[kRo
 // rows.
 template <int kCols>
 inline constexpr int kColumnRows = kCols <= 2 ? 1 : 2;
+// Rows a lane group of gemv_q8_experts_window_kernel takes: Q6_K from 4 columns on two, whose gate and up share each
+// activation read (the formats measured with one keep one).
+template <Type T, int kCols>
+inline constexpr int kExpertRows = T == Type::Q6_K && kCols > 2 ? 2 : 1;
 
 template <Type T, int kLanes, int kCols, bool kLoop = false>
 __global__ void __launch_bounds__(kThreads) gemv_q8_columns_kernel(ColumnsArgs a) {
@@ -765,6 +769,7 @@ struct ExpertsWindowArgs {
 template <Type T, int kCols>
 __global__ void __launch_bounds__(kThreads) gemv_q8_experts_window_kernel(ExpertsWindowArgs a) {
     constexpr int kLanes = 16, kGroups = kWarp / kLanes;
+    constexpr int kEach = kExpertRows<T, kCols>;  // rows a lane group takes: their gate and up share an activation read
     extern __shared__ uint4 shared[];
     stage_grid<T>(shared);
     Act* act = reinterpret_cast<Act*>(shared + kColumnGridBytes<T> / sizeof(uint4));
@@ -772,14 +777,18 @@ __global__ void __launch_bounds__(kThreads) gemv_q8_experts_window_kernel(Expert
     __syncthreads();
     const auto* grid = reinterpret_cast<const uint32_t*>(shared);
     const int lane = threadIdx.x % kWarp, j = lane % kLanes;
-    const int groups = (a.rows + kGroups - 1) / kGroups;
+    const int groups = (a.rows + kGroups * kEach - 1) / (kGroups * kEach);
     const int items = min(*a.count, a.slots) * groups;
     for (int item = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp; item < items;
          item += gridDim.x * (kThreads / kWarp)) {
         const int u = item / groups;
-        const int row = item % groups * kGroups + lane / kLanes;
-        const int64_t offset = min(row, a.rows - 1) * a.row_bytes;
-        const uint8_t* const rows[2] = {a.gate[u] + offset, a.up[u] + offset};
+        const int first = (item % groups * kGroups + lane / kLanes) * kEach;
+        const uint8_t* rows[2 * kEach];  // gate and up of each row
+#pragma unroll
+        for (int e = 0; e < kEach; ++e) {
+            const int64_t offset = min(first + e, a.rows - 1) * a.row_bytes;
+            rows[2 * e] = a.gate[u] + offset, rows[2 * e + 1] = a.up[u] + offset;
+        }
         for (unsigned left = a.columns[u]; left != 0;) {
             int at[kCols];
             unsigned pass = 0;
@@ -789,13 +798,15 @@ __global__ void __launch_bounds__(kThreads) gemv_q8_experts_window_kernel(Expert
                 pass |= left != 0 ? 1u << c : 0u;
                 left &= left - 1;
             }
-            float sums[2][kCols];
-            q8_rows_columns<T, kLanes, kCols, false, 2>(rows, act, a.units, j, pass, grid, sums, at);
+            float sums[2 * kEach][kCols];
+            q8_rows_columns<T, kLanes, kCols, false, 2 * kEach>(rows, act, a.units, j, pass, grid, sums, at);
 #pragma unroll
-            for (int c = 0; c < kCols; ++c)
-                if ((pass >> c & 1) != 0 && j == 0 && row < a.rows)
-                    a.h[(int64_t{at[c]} * a.k + a.rank[u * kMaxColumns + at[c]]) * a.rows + row] =
-                        silu(sums[0][c]) * sums[1][c];
+            for (int e = 0; e < kEach; ++e)
+#pragma unroll
+                for (int c = 0; c < kCols; ++c)
+                    if ((pass >> c & 1) != 0 && j == 0 && first + e < a.rows)
+                        a.h[(int64_t{at[c]} * a.k + a.rank[u * kMaxColumns + at[c]]) * a.rows + first + e] =
+                            silu(sums[2 * e][c]) * sums[2 * e + 1][c];
         }
     }
 }
@@ -847,18 +858,18 @@ struct DownWindowArgs {
     float* y;          // [window * k][rows]
 };
 
-constexpr int kDownColumns = 2;  // columns a pass of gemv_q8_down_window_kernel
-constexpr int kDownRuns = 2;     // runs of 8 rows a warp takes of one expert
+constexpr int kDownRuns = 2;  // runs of 8 rows a warp takes of one expert
 
 // The routed down projections of a window's unique experts (short rows): a warp takes kDownRuns runs of 8 rows of
-// expert u and multiplies each run, read once a pass, with the inputs of the columns that routed u, kDownColumns at a
-// time, staged in the warp's own shared memory. Each (column, rank) slot is computed as gemv_q8_short_kernel computes
-// it (short_rows_columns), so y equals the per-slot launch byte for byte. Measured at T = 3 and 8 (IQ4_NL, us a
-// launch), against 4 columns and 4 runs through shared lane sums: 151 / 361 against 161 / 372; Q2_0 113 / 264
-// against 141 / 323.
-template <Type T>
+// expert u and multiplies each run, read once a pass, with the inputs of the columns that routed u, kCols at a time
+// (Q6_K: the window's columns as with_columns rounds them, at most 4, so an expert every column routed is read in
+// one pass; other formats 2), staged in the warp's own shared memory. Each (column, rank) slot is computed as
+// gemv_q8_short_kernel computes it (short_rows_columns), so y equals the per-slot launch byte for byte. Measured at T =
+// 3 and 8 (IQ4_NL, us a launch), against 4 columns and 4 runs through shared lane sums: 151 / 361 against 161 / 372;
+// Q2_0 113 / 264 against 141 / 323. Q6_K (Qwen4's 2048 x 512 experts, us a launch at T = 2, 3, 4 and 8): 2 columns a
+// pass 85, 125, 154 and 282; 4 columns 91, 114, 143 and 246.
+template <Type T, int kCols>
 __global__ void __launch_bounds__(kThreads) gemv_q8_down_window_kernel(DownWindowArgs a) {
-    constexpr int kCols = kDownColumns;
     extern __shared__ uint4 shared[];
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
     stage_grid<T>(shared);
@@ -1514,6 +1525,8 @@ void mixer_down_q8(const uint8_t* w, const uint8_t* inject, int rows, int inject
     };
     if (columns == 1)
         run.template operator()<1>();
+    else if (inject == nullptr && inject_rows > 0 && columns <= 4)  // Qwen4's merged Q8_0 rows: the columns in one
+        with_columns(columns, run);                                 // pass (8 at once measured slower than 4 twice)
     else if (columns == 2 || (inject_rows > 0 && columns <= 4))
         run.template operator()<2>();
     else
@@ -1570,10 +1583,11 @@ void gemv_q8_experts_window(Type type, const uint8_t* const* gate, const uint8_t
     }
     const ExpertsWindowArgs a{gate, up, columns, rank, count, slots, k, rows, cols / 32, q8_row_bytes(type, cols),
                               x,    h,  window};
-    const int64_t items = int64_t{slots} * ((rows + 1) / 2);
     launch_q8_type(type, [&]<Type T>() {
         const size_t shared = kColumnGridBytes<T> + sizeof(Act) * static_cast<size_t>(window) * a.units;
         with_columns(std::min(window, kWindowPass), [&]<int C>() {
+            const int64_t span = 2 * kExpertRows<T, C>;  // rows a warp takes of one expert
+            const int64_t items = int64_t{slots} * ((rows + span - 1) / span);
             const auto kernel = gemv_q8_experts_window_kernel<T, C>;
             allow_shared(kernel, shared);
             // as many blocks as are resident at once: a block past them would start its share of the items late
@@ -1601,19 +1615,21 @@ void gemv_q8_experts_down_window(Type type, const uint8_t* const* down, const ui
     const DownWindowArgs a{down, columns, rank, count, slots, k, rows, units, q8_row_bytes(type, cols), x, y};
     const int64_t items = int64_t{slots} * ((rows + kQ8ShortRows * kDownRuns - 1) / (kQ8ShortRows * kDownRuns));
     launch_q8_type(type, [&]<Type T>() {
-        const size_t shared =
-            kColumnGridBytes<T> + sizeof(Act) * kThreads / kWarp * kDownColumns * static_cast<size_t>(units);
-        const auto kernel = gemv_q8_down_window_kernel<T>;
-        allow_shared(kernel, shared);
-        static size_t cached_shared = 0;
-        static int per_sm = 0;
-        if (cached_shared != shared) {
-            TORCH_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads, shared));
-            cached_shared = shared;
-        }
-        const int blocks = static_cast<int>(
-            std::min<int64_t>(blocks_for(items, kThreads / kWarp), resident_blocks(std::max(per_sm, 1))));
-        kernel<<<blocks, kThreads, shared, stream>>>(a);
+        // Q6_K a pass of the window's columns (at most 4); the formats measured below at 2 keep 2
+        with_columns(T == Type::Q6_K ? std::min(window, kWindowPass) : 2, [&]<int C>() {
+            const size_t shared = kColumnGridBytes<T> + sizeof(Act) * kThreads / kWarp * C * static_cast<size_t>(units);
+            const auto kernel = gemv_q8_down_window_kernel<T, C>;
+            allow_shared(kernel, shared);
+            static size_t cached_shared = 0;
+            static int per_sm = 0;
+            if (cached_shared != shared) {
+                TORCH_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads, shared));
+                cached_shared = shared;
+            }
+            const int blocks = static_cast<int>(
+                std::min<int64_t>(blocks_for(items, kThreads / kWarp), resident_blocks(std::max(per_sm, 1))));
+            kernel<<<blocks, kThreads, shared, stream>>>(a);
+        });
     });
 }
 
