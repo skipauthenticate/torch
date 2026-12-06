@@ -41,6 +41,7 @@ __device__ __forceinline__ unsigned long long fixed_mass(float p) {
 }
 
 constexpr int kStripe = 256;  // contiguous indices per stripe; a vocabulary of 248,320 has 970 stripes
+constexpr int kFew = 64;      // top_k up to this draws among the top-k tokens alone (draw_few)
 constexpr int kStripes = kThreads;
 constexpr int kLanes = kWarp;
 
@@ -59,6 +60,9 @@ struct Shared {
     unsigned long long remaining, total_mass, total_weight;
     unsigned int ties, remaining_count;
     int owner, found;
+    int few;                           // draw_few: the top-k tokens gathered
+    float few_p[kFew], order_p[kFew];  // as gathered, then in (p descending, index ascending) order
+    int few_v[kFew], order_v[kFew];
 };
 
 // A selection boundary in the order (p descending, index ascending): tokens with p above `bits` are in, and so are
@@ -276,6 +280,82 @@ __device__ Boundary select_boundary(Shared& sh, const float* probs, int vocab, u
     return {tied, last, true};
 }
 
+// Steps 4-6 when top-k keeps at most kFew tokens, bitwise what the general path computes over the whole vocabulary:
+// the top-k set and the top-p prefix are prefixes of one order (p descending, index ascending), so the kept tokens are
+// the shorter one, and min_p then drops some; the draw walks them in increasing index order in fixed-point mass. One
+// pass gathers the top-k tokens; top-p, min-p and the draw then take a few dozen values instead of four selections and
+// scans of the whole vocabulary. mass_target 0: no top-p.
+__device__ int draw_few(Shared& sh, const float* probs, int vocab, const Boundary& by_count,
+                        unsigned long long mass_target, float min_p_threshold, double u) {
+    const int tid = threadIdx.x;
+    if (tid == 0)
+        sh.few = 0;
+    __syncthreads();
+    for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
+        const float4 four = reinterpret_cast<const float4*>(probs)[v4];
+        const float p[4] = {four.x, four.y, four.z, four.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            if (by_count.keeps(p[e], 4 * v4 + e)) {
+                const int at = atomicAdd(&sh.few, 1);
+                if (at < kFew)
+                    sh.few_p[at] = p[e], sh.few_v[at] = 4 * v4 + e;
+            }
+    }
+    __syncthreads();
+    const int n = min(sh.few, kFew);
+    if (tid < n) {  // its place in (p descending, index ascending)
+        const float p = sh.few_p[tid];
+        const int v = sh.few_v[tid];
+        int rank = 0;
+        for (int i = 0; i < n; ++i)
+            rank += sh.few_p[i] > p || (sh.few_p[i] == p && sh.few_v[i] < v);
+        sh.order_p[rank] = p, sh.order_v[rank] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int keep = n;  // top-p: the shortest prefix whose mass reaches the target
+        if (mass_target > 0) {
+            unsigned long long mass = 0;
+            for (int i = 0; i < n; ++i) {
+                mass += fixed_mass(sh.order_p[i]);
+                if (mass >= mass_target) {
+                    keep = i + 1;
+                    break;
+                }
+            }
+        }
+        int kept = 0;  // min-p, then increasing index (few_* reused)
+        for (int i = 0; i < keep; ++i) {
+            const float p = sh.order_p[i];
+            if (!(p >= min_p_threshold && p > 0.0f))
+                continue;
+            const int v = sh.order_v[i];
+            int at = kept++;
+            for (; at > 0 && sh.few_v[at - 1] > v; --at)
+                sh.few_v[at] = sh.few_v[at - 1], sh.few_p[at] = sh.few_p[at - 1];
+            sh.few_v[at] = v, sh.few_p[at] = p;
+        }
+        unsigned long long total = 0;
+        for (int i = 0; i < kept; ++i)
+            total += fixed_mass(sh.few_p[i]);
+        unsigned long long target = static_cast<unsigned long long>(u * static_cast<double>(total));
+        if (target >= total)
+            target = total - 1;
+        sh.found = -1;
+        unsigned long long running = 0;
+        for (int i = 0; i < kept; ++i) {
+            running += fixed_mass(sh.few_p[i]);
+            if (running > target) {
+                sh.found = sh.few_v[i];
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    return sh.found;
+}
+
 // One block per column.
 __global__ void __launch_bounds__(kThreads)
     sample_column_kernel(const float* logits, int vocab, const int32_t* counts, const int32_t* drafts,
@@ -367,6 +447,8 @@ __global__ void __launch_bounds__(kThreads)
     Boundary by_count = {0, 0, false}, by_mass = {0, 0, false};
     if (params.top_k > 0 && params.top_k < vocab)
         by_count = select_boundary<false>(sh, probs, vocab, static_cast<unsigned long long>(params.top_k));
+    const bool few = by_count.active && params.top_k <= kFew;
+    unsigned long long mass_target = 0;
     if (params.top_p < 1.0f) {
         unsigned long long mine = 0;
         for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
@@ -374,11 +456,20 @@ __global__ void __launch_bounds__(kThreads)
             mine += fixed_mass(p.x) + fixed_mass(p.y) + fixed_mass(p.z) + fixed_mass(p.w);
         }
         const unsigned long long total = block_sum_u64(sh, mine);
-        const unsigned long long target =
+        mass_target =
             max(1ull, static_cast<unsigned long long>(static_cast<double>(params.top_p) * static_cast<double>(total)));
-        by_mass = select_boundary<true>(sh, probs, vocab, target);
+        if (!few)
+            by_mass = select_boundary<true>(sh, probs, vocab, mass_target);
     }
     const float min_p_threshold = params.min_p > 0.0f ? params.min_p * p_max : 0.0f;
+    const double u =
+        static_cast<double>(uniform(params.seed, static_cast<uint32_t>(*position + column), kPurposeSample));
+    if (few) {
+        const int token = draw_few(sh, probs, vocab, by_count, mass_target, min_p_threshold, u);
+        if (tid == 0)
+            sampled[column] = token >= 0 ? token : 0;
+        return;
+    }
 
     // 5-6. the draw: inverse transform over the kept tokens in increasing index order, in fixed-point mass.
     const auto kept_mass = [&](float p, int v) -> unsigned long long {
@@ -386,8 +477,6 @@ __global__ void __launch_bounds__(kThreads)
         return kept ? fixed_mass(p) : 0ull;
     };
     const unsigned long long total = scan_stripes(sh, probs, vocab, kept_mass);
-    const double u =
-        static_cast<double>(uniform(params.seed, static_cast<uint32_t>(*position + column), kPurposeSample));
     unsigned long long target = static_cast<unsigned long long>(u * static_cast<double>(total));
     if (target >= total)
         target = total - 1;

@@ -5,6 +5,24 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-05
+
+### Changed
+
+- Faster sampled decoding, with the same tokens. On Qwen4-35B-A3B UD-Q6_K_XL a sampled request decodes 3-5% faster:
+  51.5 and 51.6 tok/s on a 20,131-token prompt with 31 tools (0.8.1: 49.7 and 50.2, seed 7), and DeepSeek Harness's
+  three coding tasks ran at 59.7 tok/s (0.8.1: 55.6) ([performance](docs/performance.md#agent-clients)).
+  - The sampler applies top-p, min-p and the draw to the top-k tokens alone when top_k is at most 64 (the top-k set and
+    the top-p prefix are prefixes of one order): 0.49 ms for a 2-column window with top_k 20 and top_p 0.95, against
+    1.17. 24,000 draws over eight settings equal 0.8.1's.
+  - In verify windows, Qwen4's Q6_K routed down projections take all of a window's columns in one pass (at most 4),
+    its gate and up projections take two rows a lane group from 4 columns, and its merged mixer down projections take
+    up to 4 columns in one pass: 1.2 ms less for a 3-column window. Each output is bitwise the same (`gemv_test`, now
+    with Qwen4's shapes).
+- `torch_bench_kernels` times Qwen4's merged matrices (the DeltaNet input group of four parts and the mixer down
+  projections with their inject rows), the 1 GB of a token's 3.36 GB it missed, and its group launch of four parts no
+  longer writes past its parts.
+
 ## [0.8.1] - 2026-12-05
 
 ### Changed

@@ -305,7 +305,8 @@ struct Matvec {
     int rows, cols;
     bool fused = false;  // experts and groups: gate and up in one launch, with their SwiGLU
     int count = 0;
-    int rows2 = 0;  // BF16: rows of a second matrix in the same launch (a mixer's inject rows, or a pair)
+    int rows2 = 0;        // BF16: rows of a second matrix in the same launch (a mixer's inject rows, or a pair)
+    bool merged = false;  // mixer_down_q8: rows2 Q8_0 inject rows right after the down rows (Qwen4's hc_*_down_inject)
     std::vector<std::pair<Type, int>> parts;  // gemv_q8_group: each matrix's format and rows
     bool quantizes = true;                    // quantized products: the launch's input is quantized for it (not reused)
     float silu_scale = 0.0f;                  // BF16: the first matrix's rows store silu(silu_scale * sum)
@@ -324,7 +325,7 @@ std::string shape_name(int rows, int cols) {
 }
 
 std::string Matvec::format() const {
-    if (kernel == "mixer_down_q8" && rows2 > 0)
+    if (kernel == "mixer_down_q8" && rows2 > 0 && !merged)
         return format_name(type) + "+BF16";
     std::string f;
     for (const auto& [t, r] : parts)
@@ -403,12 +404,28 @@ std::vector<Matvec> matvec_cases(const gguf::File& file, const model::Config& cf
                                                                   {"attn_q", "attn_k", "attn_v"},
                                                                   {"ffn_gate_inp", "ffn_gate_inp_shexp"},
                                                                   {"ffn_gate_shexp", "ffn_up_shexp"}};
+    // Qwen4 merges two of a group's matrices into one tensor; the model reads them as row ranges (weights.cpp).
+    const int qk = cfg.ssm_k_heads * cfg.ssm_head_dim, v = cfg.ssm_v_heads * cfg.ssm_head_dim;
+    const std::map<std::string, std::tuple<std::string, std::string, int, int>> kMerged = {
+        {"attn_qkv_gate", {"attn_qkv", "attn_gate", 2 * qk + v, v}},
+        {"ssm_beta_alpha", {"ssm_beta", "ssm_alpha", cfg.ssm_v_heads, cfg.ssm_v_heads}}};
     for (int il = 0; il < cfg.n_layer; ++il) {
         for (const std::vector<std::string>& names : kShared) {
             std::vector<const gguf::TensorInfo*> bf16, q8;
+            std::vector<std::pair<std::string, int>> split;  // a merged tensor's parts: name and rows, after q8's
             for (const std::string& n : names)
                 if (const gguf::TensorInfo* t = file.tensor("blk." + std::to_string(il) + "." + n + ".weight"))
                     (model::matrix_type(*t) == Type::BF16 ? bf16 : q8).push_back(t);
+            for (const auto& [merged, parts] : kMerged) {
+                const auto& [a, b, rows_a, rows_b] = parts;
+                const gguf::TensorInfo* t = file.tensor("blk." + std::to_string(il) + "." + merged + ".weight");
+                if (t == nullptr || std::find(names.begin(), names.end(), a) == names.end())
+                    continue;
+                q8.push_back(t);  // twice: one entry per part, rows from `split`
+                q8.push_back(t);
+                split.emplace_back(a, rows_a);
+                split.emplace_back(b, rows_b);
+            }
             const bool swiglu = names[0] == "ffn_gate_shexp";
             const bool grouped = q8.size() > 1 && std::all_of(q8.begin(), q8.end(), [](const gguf::TensorInfo* t) {
                                      return kernels::gemv_q8_groups(static_cast<Type>(t->type));
@@ -416,19 +433,23 @@ std::vector<Matvec> matvec_cases(const gguf::File& file, const model::Config& cf
             // Their input, the block's mixed vector, arrives quantized from hc_collapse.
             Matvec group{"gemv_q8_group", "", Type::F32, 0, 0, swiglu};
             group.quantizes = false;
+            const size_t whole = q8.size() - split.size();  // entries before the merged parts are whole tensors
             for (size_t i = 0; i < q8.size(); ++i) {
                 const gguf::TensorInfo& t = *q8[i];
                 const Type type = static_cast<Type>(t.type);
-                const int rows = static_cast<int>(t.shape[1]), cols = static_cast<int>(t.shape[0]);
+                const bool part = i >= whole;
+                const int rows = part ? split[i - whole].second : static_cast<int>(t.shape[1]),
+                          cols = static_cast<int>(t.shape[0]);
                 if (!kernels::gemv_q8_supports(type))
                     throw Error("Tensor " + t.name + " is " + format_name(type) + ", which no kernel reads.");
                 if (grouped) {
-                    group.name += (group.name.empty() ? "" : "+") + short_name(t.name);
+                    group.name +=
+                        (group.name.empty() ? "" : "+") + (part ? split[i - whole].first : short_name(t.name));
                     group.parts.emplace_back(type, rows);
                     group.cols = cols;
                     group.rows += rows;
                 } else {
-                    Matvec m{"gemv_q8", short_name(t.name), type, rows, cols, false};
+                    Matvec m{"gemv_q8", part ? split[i - whole].first : short_name(t.name), type, rows, cols, false};
                     m.quantizes = false;
                     add_case(m);
                 }
@@ -473,6 +494,16 @@ std::vector<Matvec> matvec_cases(const gguf::File& file, const model::Config& cf
         const int rows = static_cast<int>(t.shape[1]), cols = static_cast<int>(t.shape[0]);
         if (t.name.rfind("blk.", 0) == 0 && shared_input(name))
             continue;  // above
+        // Qwen4's hc_*_down_inject: the mixer's Q8_0 down rows, then its inject rows, in one mixer_down_q8 launch.
+        if (name.rfind("hc_", 0) == 0 && name.size() > 12 && name.compare(name.size() - 12, 12, "_down_inject") == 0 &&
+            type == Type::Q8_0 && rows > cfg.hc_rank) {
+            Matvec m{"mixer_down_q8", name, type, cfg.hc_rank, cols, false};
+            m.rows2 = rows - cfg.hc_rank;
+            m.merged = true;
+            m.silu_scale = 1.0f / static_cast<float>(cfg.hc);
+            add_case(m);
+            continue;
+        }
         if (std::find(std::begin(kMatrices), std::end(kMatrices), name) != std::end(kMatrices)) {
             const size_t inject_at = t.name.rfind("_inject.weight");
             if (inject_at != std::string::npos) {
@@ -541,12 +572,12 @@ Row time_matrix(const Matvec& c, cudaStream_t stream, Rng& rng) {
     const uint64_t row_size = row_bytes(*type_info(static_cast<uint32_t>(c.type)), c.cols);
     const bool q8_down = c.kernel == "mixer_down_q8";
     const uint64_t first_bytes = static_cast<uint64_t>(c.rows) * row_size;
-    const uint64_t second_bytes = static_cast<uint64_t>(c.rows2) * (q8_down ? 2ull * c.cols : row_size);
+    const uint64_t second_bytes = static_cast<uint64_t>(c.rows2) * (q8_down && !c.merged ? 2ull * c.cols : row_size);
     const uint64_t matrix_bytes = first_bytes + second_bytes;
     const uint64_t stride = round_up(matrix_bytes, 256);
     const uint64_t copies = copies_for(matrix_bytes);
     Pinned weights(stride * copies);
-    if (q8_down && second_bytes) {
+    if (q8_down && second_bytes && !c.merged) {
         fill_weights(c.type, weights.host(), first_bytes, rng);
         fill_weights(Type::BF16, weights.host() + first_bytes, second_bytes, rng);
     } else
@@ -579,13 +610,13 @@ Row time_matrix(const Matvec& c, cudaStream_t stream, Rng& rng) {
         Device<float> x = random_floats(static_cast<size_t>(c.cols) * T, -1.0f, 1.0f, rng);
         Device<BlockQ8> xq(static_cast<size_t>(c.cols / 32) * T);
         kernels::quantize_q8(x.get(), int64_t{c.cols} * T, xq.get(), stream);
-        row.bytes = row.weight_bytes +
-                    T * (c.cols / 32.0 * sizeof(BlockQ8) + 4.0 * (c.rows + c.rows2 + (c.rows2 > 0 ? c.cols : 0)));
+        row.bytes = row.weight_bytes + T * (c.cols / 32.0 * sizeof(BlockQ8) +
+                                            4.0 * (c.rows + c.rows2 + (c.rows2 > 0 && !c.merged ? c.cols : 0)));
         row.us = time_graph(stream, launches, [&](int i) {
             const uint8_t* w = weights.device() + stride * (static_cast<uint64_t>(i) % copies);
-            kernels::mixer_down_q8(w, c.rows2 > 0 ? w + first_bytes : nullptr, c.rows, c.rows2, c.cols, xq.get(),
-                                   x.get(), y.get(), y.get() + static_cast<size_t>(c.rows) * T, c.silu_scale, T,
-                                   stream);
+            kernels::mixer_down_q8(w, c.rows2 > 0 && !c.merged ? w + first_bytes : nullptr, c.rows, c.rows2, c.cols,
+                                   xq.get(), x.get(), y.get(), y.get() + static_cast<size_t>(c.rows) * T, c.silu_scale,
+                                   T, stream);
         });
     } else if (c.type == Type::BF16) {
         Device<float> x = random_floats(static_cast<size_t>(c.cols) * T, -1.0f, 1.0f, rng);
@@ -639,7 +670,7 @@ Row time_group(const Matvec& c, cudaStream_t stream, Rng& rng) {
                 T * (static_cast<double>(blocks * sizeof(BlockQ8)) + 4.0 * (c.fused ? c.parts[0].second : c.rows));
     row.count = c.count;
     row.us = time_graph(stream, launches, [&](int i) {
-        kernels::Q8Part parts[3];
+        kernels::Q8Part parts[4];  // a group launch takes up to four matrices (gemv.h)
         size_t at = 0;
         for (size_t p = 0; p < c.parts.size(); ++p) {
             parts[p] = {c.parts[p].first,

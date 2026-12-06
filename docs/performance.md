@@ -386,14 +386,52 @@ DeepSeek Harness (`dsh --profile headless`, thinking at its highest effort, the 
 tasks in a copy of the server's Python package (rename a helper across a file, write a rate limiter with its tests,
 add type hints to a module): 44,325 generated tokens at 52.3 tok/s with 0.8.0, and 48,072 at 55.6 tok/s with sampled
 copies (54.1, 57.1 and 54.7 tok/s per task against 52.1, 52.7 and 51.9). The steps that write a file gain the most:
-67.9 and 75.9 tok/s, against 55.2 and 55.0. The rate is each request's generated tokens over the time from its first streamed token to its
-last, from the client's session log.
+67.9 and 75.9 tok/s, against 55.2 and 55.0. The rate is each request's generated tokens over the time from its first
+streamed token to its last, from the client's session log.
 
 Tried and dropped: drafts drawn from the draft layer's own distribution with the request's random numbers (an exact
 proposal, and the target's own draw whenever the two distributions are equal: 2,000 of 2,000 seeds in a test, against
 780 for the argmax). On real text it accepted fewer drafts than the argmax (1.63 tokens a window against 1.72 on the
 module), as the draft layer is less confident than the model it drafts for, and halving its temperature only matched
 the argmax.
+
+#### Where a sampled window's time goes (0.8.2)
+
+A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0
+drafting. The adaptive policy verifies one draft (69% accepted) and is right to: always two drafts gave 47.3 tok/s and
+three 42.9, against its 49.5, since every further column reads its own 8 routed experts (about 4.5 ms) and a draft step
+(1.8 ms). The kernel harness (`torch_bench_kernels MODEL --columns T`) puts the kernels of a 2-column window at 28.4 ms:
+
+| T = 2 | ms a window | % of the 180 GB/s ceiling |
+| --- | ---: | ---: |
+| Routed gate and up, Q6_K | 6.22 | 76 |
+| DeltaNet q, k, v, z, beta and alpha (one launch) | 5.19 | 87 |
+| Routed down, Q6_K | 3.38 | 70 |
+| Output head | 3.08 | 98 |
+| The rest (37 kinds of launch) | 10.5 | |
+
+Until 0.8.2 the harness read Qwen3.8's tensor names and timed none of Qwen4's merged matrices (`attn_qkv_gate`,
+`ssm_beta_alpha`, `hc_*_down_inject`): 1 GB of the 3.36 GB a token reads.
+
+0.8.2 changes, every output bitwise as before (`gemv_test` with Qwen4's shapes; 24,000 draws of the sampler against
+0.8.1's):
+
+| Change | Before | After |
+| --- | ---: | ---: |
+| The sampler at top_k <= 64 (an agent's top_k 20 and top_p 0.95), a 2-column window | 1,168 us | 492 us |
+| Routed down, Q6_K, all of a window's columns a pass (at most 4), T = 3 / 4 / 8 | 125 / 154 / 282 us | 114 / 143 / 245 us |
+| Routed gate and up, Q6_K, two rows a lane group from 4 columns, T = 3 / 4 | 203 / 255 us | 191 / 235 us |
+| Qwen4's merged mixer down projections in one pass up to 4 columns, T = 3 | 25.6 us | 18.6 us |
+
+A sampled request on the 20,131-token prompt with 31 tools (seed 7, so the same tokens): 51.5 tok/s writing the module
+and 51.6 explaining (0.8.1: 49.7 and 50.2). 400-token answers, two seeds: prose 53.8 and 50.1 (51.3 and 48.2), new code
+58.4 and 57.9 (57.4 and 56.2), a copied file 109 and 119 (106 and 115). DeepSeek Harness on the three coding tasks:
+57,838 tokens at 59.7 tok/s (57.8, 61.0 and 59.0 per task; one run each, which varies by about 5%).
+
+Tried and dropped, all exact: decoding a Q6_K half block (four units) a lane, which loads a third of the words but needs
+shuffles to keep the sums' order, and read the activations four units apart (gate and up 26% slower at T = 3; the down
+rows 1-2% faster); three and four rows a lane group (gate and up 303 and 219 us at T = 3: register spills), and two at
+T = 2 (173 against 155 us).
 
 ## Measured so far
 
