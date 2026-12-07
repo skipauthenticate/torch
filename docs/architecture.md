@@ -243,8 +243,12 @@ ms. The host's work per token is the embedding row, the PLE rows, one graph laun
 - **The window policy** chooses how many drafts a window verifies. It picks the d that maximises expected tokens per
   millisecond, E(d) / cost(d):
   - E(d) = 1 + q_1 + ... + q_d, with q_i the product of the learned acceptance rates of the drafts' probability
-    buckets: 8 buckets over [0, 1], with priors.
-  - The cost of each width follows the measured times as a moving average.
+    buckets (8 over [0, 1]) at their depths: the first draft, the second, the third and later. The first draft's
+    rates start from priors; a deeper draft's rate starts from the rate one depth shallower and follows its own
+    trials from there (0.8.5).
+  - The cost is a line over the width, fitted to the times of recent windows of every width, so a width the policy
+    has not used lately is priced from the ones it has (0.8.5; before, each width followed its own moving average
+    from seed costs, and a width it rarely chose kept a stale seed).
   - With `adaptive-stop`, drafting stops once one or two more drafts could not beat the best window so far.
   - It is deterministic and changes only how many drafts are verified. The benchmarks use `--spec 5 --spec-policy
     adaptive-stop`: at most 5 drafts, 2.0-2.8 verified on average [M4].

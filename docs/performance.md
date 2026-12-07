@@ -459,6 +459,39 @@ fetches (a 9th or 17th warp caps the kernel at 96 registers and the products spi
 copies), row copies spread between the products' lanes (down 2,044 ms against 1,541), fetching ahead for gate and up
 (at most 2.5% at 256 tokens, nothing at 64 and 128) and one 256-thread block an SM (1.5 times slower).
 
+#### Qwen's updated draft layer and the window policy (0.8.5)
+
+Qwen released an updated multi-token-prediction layer on 2026-12-07 ([model files](model-files.md#qwen4-35b-a3b)).
+Its later drafts are accepted far more often, and the window policy of 0.8.4 left most of that unused. On code review
+it almost never verified a third draft, which the updated layer gets accepted 65 to 87% of the time after two accepted
+ones. Two causes:
+
+- Each width's cost followed its own moving average, starting from seeds measured on the Qwen3.8 file (50 ms plus 16
+  a draft, against about 27 plus 6 to 8 here), and a width the policy rarely chose kept its seed.
+- One acceptance rate per probability bucket mixed first drafts with later ones.
+
+Capping the drafts at 3 showed the gap (code review 59.8 tok/s sampled, against 55.4 with the cap of 5) but cost
+repetition 17% (102.2 against 122.4), where all five drafts are accepted; a policy that stops drafting once a draft
+would not be verified (`adaptive-tight`) did worse (46.3). 0.8.5 prices a window from a cost line fitted to every
+recent window and learns acceptance per depth (the first draft, the second, the third and later), a deeper depth
+starting from the shallower one's rate.
+
+The race prompts, 256 tokens each after a warmup, `--spec 5 --spec-policy adaptive-stop` and the shipped draft
+vocabulary: 0.8.4 as installed (shard 1's earlier layer) against 0.8.5 (the updated layer's file), one process each,
+on 2026-12-07. Medians of three, tok/s (tokens per window); sampled is the model's defaults (temperature 1.0, top-k
+20, top-p 0.95) with seed 7. Token ids equal 0.8.4's on all 20 requests:
+
+| UD-Q6_K_XL | Code review | Prose | Repetition |
+| --- | ---: | ---: | ---: |
+| Sampled, 0.8.4 | 53.5 (1.77) | 51.2 (1.98) | 118.5 (5.69) |
+| Sampled, 0.8.5 | 59.8 (2.71) | 53.8 (2.20) | 122.2 (5.93) |
+| Greedy, 0.8.4 | 54.1 (1.78) | 54.1 (1.78) | 120.1 (5.69) |
+| Greedy, 0.8.5 | 62.4 (2.91) | 61.4 (2.41) | 123.5 (5.93) |
+
+The updated layer alone, with 0.8.4's policy, gave 56.9, 51.5 and 122.2 sampled and 60.6, 55.4 and 124.0 greedy. A
+sampled window drafts more now (3.7 ms of drafting on average against 1.9) and verifies more (3.35 drafts against
+2.48, the repetition prompts included).
+
 #### Where a sampled window's time goes (0.8.2)
 
 A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0
@@ -1078,8 +1111,9 @@ near-tie, so it fails there. The answers that change diverge at a near-tie in th
 and 1,024 (`tools/check_orin.sh` checks 1,100, 550 and 275); `gemm_test` checks each product against the exact sum
 within 2^-8 x sum |w x|. Decode is unchanged.
 
-**The window policy.** It picks how many drafts to verify from learned acceptance by draft probability and the measured
-cost of each width. Variants, one process at 15,500 experts with the new defaults, total review time:
+**The window policy** (until 0.8.4; [0.8.5](#qwens-updated-draft-layer-and-the-window-policy-085) learns acceptance
+per depth and a cost line). It picks how many drafts to verify from learned acceptance by draft probability and the
+measured cost of each width. Variants, one process at 15,500 experts with the new defaults, total review time:
 
 | Policy | Review | Prose | Repetition |
 | --- | ---: | ---: | ---: |

@@ -5,6 +5,20 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-07
+
+### Changed
+
+- Qwen4-35B-A3B drafts with Qwen's updated multi-token-prediction layer of December 7, which the installer downloads
+  as a file of its own (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB; the shards stay as they are), and the window policy
+  prices windows and drafts anew, with the same tokens. On UD-Q6_K_XL the race prompts decode, sampled, at 59.8 tok/s
+  on code review (0.8.4: 53.5), 53.8 on prose (51.2) and 122.2 on repetition (118.5); greedy at 62.4 (54.1), 61.4
+  (54.1) and 123.5 (120.1) ([performance](docs/performance.md#qwens-updated-draft-layer-and-the-window-policy-085)).
+  - The window policy learns acceptance per draft depth (the first draft, the second, the third and later; a deeper
+    depth starts from the shallower one's rate) and prices a window from a cost line fitted to every recent window,
+    so a width it rarely chooses no longer keeps a stale seed cost.
+  - Shard 1 still works as `--draft`: it drafts with the earlier layer.
+
 ## [0.8.4] - 2026-12-07
 
 ### Changed

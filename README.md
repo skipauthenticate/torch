@@ -49,8 +49,8 @@ builds the model's draft layer on your machine. It shows the model licenses and 
 anything is downloaded. A run from scratch takes about 20 minutes plus the download, and you can run it again at any
 time: it resumes where it stopped. Read the script first; don't pipe it from the network into a shell.
 
-For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (53.1 GB with its vision encoder, no draft layer
-to build). For
+For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (55.1 GB with its vision encoder and its draft
+layer, nothing to build). For
 Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run `scripts/install.sh --quant UD-IQ3_XXS`
 ([model files](docs/model-files.md)).
 

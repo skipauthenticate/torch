@@ -82,15 +82,15 @@ private:
 
     int max_drafts_;
     bool tight_;
-    std::vector<double> seed_;            // the seed costs, used as they are until the first window
-    bool timed_ = false;                  // a window has been observed: cost(d) is the fitted line
-    std::array<double, 5> prior_{};       // the scaled seed line's sums: weight, d, d^2, t, d * t
-    std::array<double, 5> recent_{};      // the same sums over observed windows, decaying
-    double base_ = 0.0, step_ = 0.0;      // the fitted line
+    std::vector<double> seed_;        // the seed costs, used as they are until the first window
+    bool timed_ = false;              // a window has been observed: cost(d) is the fitted line
+    std::array<double, 5> prior_{};   // the scaled seed line's sums: weight, d, d^2, t, d * t
+    std::array<double, 5> recent_{};  // the same sums over observed windows, decaying
+    double base_ = 0.0, step_ = 0.0;  // the fitted line
     std::array<std::array<double, kBuckets>, kDepths> accepted_{}, trials_{};  // observations, without the priors
-    std::vector<float> verified_;                         // probabilities of the drafts width() chose, for observe()
-    std::vector<float> probabilities_;                    // of the current window's drafts, in order
-    int idle_windows_ = 0;                                // consecutive windows that verified no draft
+    std::vector<float> verified_;       // probabilities of the drafts width() chose, for observe()
+    std::vector<float> probabilities_;  // of the current window's drafts, in order
+    int idle_windows_ = 0;              // consecutive windows that verified no draft
 };
 
 }  // namespace torch::model
