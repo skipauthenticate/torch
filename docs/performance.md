@@ -312,6 +312,14 @@ takes 5.6 s on code review, 5.7 s on prose and 5.7 to 5.8 s on repetition by def
 tokens a window with these options. The server checks 7, and since 0.8.3 up to 256 at once
 ([long copied passages](#long-copied-passages-for-every-request)), which these figures leave out.
 
+Torch 0.8.5 on the same prompts (2026-12-07, the release build with the draft file it installs, Qwen's updated
+layer): decode 62.6 tok/s on code review, 61.3 on prose and 123.9 on repetition (medians; 55.44 to 124.41 over the
+nine requests; a second run gave 62.47, 61.25 and 124.01), 38.4 tok/s one token at a time. Every request generated
+the same ids as 0.8.4, with speculation on and off. The prompt takes as long as with 0.8.4: 5.6 s on code review and
+5.7 s on prose and repetition by default, 5.4 and 5.5 s with `--fast-prefill` (733 and 761 tokens/s at best). The
+runs for the release, with a build from before it, gave 62.4, 61.4 and 123.5
+([the updated draft layer](#qwens-updated-draft-layer-and-the-window-policy-085)).
+
 Torch 0.6.0 on the same prompts: decode 51.5, 51.3 and 109.4 tok/s (48.3 to 109.5 over the nine requests), 36.4 tok/s
 one token at a time; the prompt in 7.0 s on code review and 8.0 s on prose and repetition, 6.8 and 7.8 s with
 `--fast-prefill` (587 and 604 tokens/s at best). Of the 1.4 to 2.2 s that 0.7.0 saves on a prompt, 1.0 s is each
