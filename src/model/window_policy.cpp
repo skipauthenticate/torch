@@ -8,11 +8,13 @@
 namespace torch::model {
 namespace {
 
-// Acceptance rate per probability bucket before any observation, and the weight of that prior in observations.
+// The first draft's acceptance rate per probability bucket before any observation, and the weight of every prior
+// (that one, and for a deeper draft the rate one depth shallower) in observations.
 constexpr std::array<double, WindowPolicy::kBuckets> kPrior = {0.30, 0.30, 0.30, 0.30, 0.50, 0.65, 0.80, 0.93};
 constexpr double kPriorWeight = 20.0;
 constexpr double kMaxTrials = 2000.0;  // beyond this the counts are halved, so old behaviour fades
-constexpr double kCostSmoothing = 0.2;
+constexpr double kCostForget = 0.05;   // each window's weight in the cost line decays by this per later window
+constexpr double kCostPrior = 0.5;     // the weight of the scaled seed line in the fit, in windows
 constexpr int kProbeEvery = 32;  // windows of no drafts after which one draft is verified anyway, to keep learning
 
 }  // namespace
@@ -56,18 +58,14 @@ std::span<const int32_t> matching_continuation(std::span<const int32_t> history,
 }
 
 WindowPolicy::WindowPolicy(int max_drafts, std::vector<double> seed_costs, bool tight)
-    : max_drafts_(max_drafts), tight_(tight), cost_(std::move(seed_costs)) {
+    : max_drafts_(max_drafts), tight_(tight), seed_(std::move(seed_costs)) {
     if (max_drafts < 0 || max_drafts > 7)
         throw Error("A window has at most 7 drafts; lower max_drafts.");
-    if (cost_.size() != static_cast<size_t>(max_drafts) + 1)
+    if (seed_.size() != static_cast<size_t>(max_drafts) + 1)
         throw Error("Give one seed cost per window width, from 0 to max_drafts drafts.");
-    for (double c : cost_)
+    for (double c : seed_)
         if (!(c > 0.0))
             throw Error("Seed costs must be positive milliseconds.");
-    for (int b = 0; b < kBuckets; ++b) {
-        trials_[static_cast<size_t>(b)] = kPriorWeight;
-        accepted_[static_cast<size_t>(b)] = kPrior[static_cast<size_t>(b)] * kPriorWeight;
-    }
 }
 
 int WindowPolicy::bucket(float p) {
@@ -76,21 +74,37 @@ int WindowPolicy::bucket(float p) {
     return std::min(kBuckets - 1, static_cast<int>(p * kBuckets));
 }
 
-double WindowPolicy::acceptance(float p) const {
+double WindowPolicy::acceptance(float p, int depth) const {
     const size_t b = static_cast<size_t>(bucket(p));
-    return accepted_[b] / trials_[b];
+    double rate = kPrior[b];
+    for (int c = 0; c <= depth_class(std::max(depth, 1)); ++c)
+        rate = (accepted_[static_cast<size_t>(c)][b] + kPriorWeight * rate) /
+               (trials_[static_cast<size_t>(c)][b] + kPriorWeight);
+    return rate;
 }
 
-// E(d) / cost(d) for the current window's drafts; when next_acceptance > 0 the drafts past the recorded ones are
-// assumed accepted with that probability each.
-double WindowPolicy::expected_per_ms(int drafts, double next_acceptance) const {
+double WindowPolicy::top_acceptance(int depth) const {
+    double top = 0.0;
+    for (int b = 0; b < kBuckets; ++b)
+        top = std::max(top, acceptance((static_cast<float>(b) + 0.5f) / kBuckets, depth));
+    return top;
+}
+
+double WindowPolicy::cost(int drafts) const {
+    if (!timed_)
+        return seed_[static_cast<size_t>(drafts)];
+    return std::max(base_ + step_ * drafts, 1e-3);
+}
+
+double WindowPolicy::expected_per_ms(int drafts, bool extrapolate) const {
     double chance = 1.0, expected = 1.0;
     for (int i = 0; i < drafts; ++i) {
-        chance *= static_cast<size_t>(i) < probabilities_.size() ? acceptance(probabilities_[static_cast<size_t>(i)])
-                                                                 : next_acceptance;
+        chance *= static_cast<size_t>(i) < probabilities_.size()
+                      ? acceptance(probabilities_[static_cast<size_t>(i)], i + 1)
+                      : (extrapolate ? top_acceptance(i + 1) : 0.0);
         expected += chance;
     }
-    return expected / cost_[static_cast<size_t>(drafts)];
+    return expected / cost(drafts);
 }
 
 bool WindowPolicy::more(int drafted, float p_last) {
@@ -103,15 +117,12 @@ bool WindowPolicy::more(int drafted, float p_last) {
     double best = 0.0, optimistic = 0.0;
     int best_d = 0;
     for (int d = 0; d <= drafted; ++d)
-        if (const double v = expected_per_ms(d, 0.0); v > best)
+        if (const double v = expected_per_ms(d, false); v > best)
             best = v, best_d = d;
     if (tight_ && best_d < drafted)
         return false;
-    double top = 0.0;
-    for (size_t b = 0; b < kBuckets; ++b)
-        top = std::max(top, accepted_[b] / trials_[b]);
     for (int extra = 1; extra <= 2 && drafted + extra <= max_drafts_; ++extra)
-        optimistic = std::max(optimistic, expected_per_ms(drafted + extra, top));
+        optimistic = std::max(optimistic, expected_per_ms(drafted + extra, true));
     return optimistic > best;
 }
 
@@ -120,7 +131,7 @@ int WindowPolicy::width() {
     double best = 0.0;
     const int most = std::min(static_cast<int>(probabilities_.size()), max_drafts_);
     for (int d = 0; d <= most; ++d) {
-        const double value = expected_per_ms(d, 0.0);
+        const double value = expected_per_ms(d, false);
         if (value > best) {
             best = value;
             best_d = d;
@@ -133,6 +144,17 @@ int WindowPolicy::width() {
     return best_d;
 }
 
+// Weighted least squares over the scaled seed line and the recent windows; the step is kept from going negative
+// (a wider window never costs less).
+void WindowPolicy::fit_costs() {
+    std::array<double, 5> s{};
+    for (size_t i = 0; i < s.size(); ++i)
+        s[i] = prior_[i] + recent_[i];
+    const double den = s[0] * s[2] - s[1] * s[1];
+    step_ = den > 1e-9 ? std::max(0.0, (s[0] * s[4] - s[1] * s[3]) / den) : 0.0;
+    base_ = (s[3] - step_ * s[1]) / s[0];
+}
+
 void WindowPolicy::observe(int drafts, int accepted, double window_ms) {
     drafts = std::clamp(drafts, 0, max_drafts_);
     idle_windows_ = drafts == 0 ? idle_windows_ + 1 : 0;
@@ -140,17 +162,36 @@ void WindowPolicy::observe(int drafts, int accepted, double window_ms) {
     // Draft j (0-based) was accepted for j < accepted, rejected for j == accepted, and untested after.
     const int tested = std::min(drafts, accepted + 1);
     for (int j = 0; j < tested && static_cast<size_t>(j) < verified_.size(); ++j) {
-        const size_t b = static_cast<size_t>(bucket(verified_[static_cast<size_t>(j)]));
-        trials_[b] += 1.0;
-        accepted_[b] += j < accepted ? 1.0 : 0.0;
-        if (trials_[b] > kMaxTrials) {
-            trials_[b] *= 0.5;
-            accepted_[b] *= 0.5;
+        const size_t c = static_cast<size_t>(depth_class(j + 1)),
+                     b = static_cast<size_t>(bucket(verified_[static_cast<size_t>(j)]));
+        trials_[c][b] += 1.0;
+        accepted_[c][b] += j < accepted ? 1.0 : 0.0;
+        if (trials_[c][b] > kMaxTrials) {
+            trials_[c][b] *= 0.5;
+            accepted_[c][b] *= 0.5;
         }
     }
     if (window_ms > 0.0 && std::isfinite(window_ms)) {
-        double& c = cost_[static_cast<size_t>(drafts)];
-        c += kCostSmoothing * (window_ms - c);
+        const double d = drafts;
+        if (!timed_) {  // the seed line (least squares over the seeds), scaled so it passes through this window
+            double n = 0.0, sd = 0.0, sdd = 0.0, st = 0.0, sdt = 0.0;
+            for (size_t k = 0; k < seed_.size(); ++k) {
+                const double x = static_cast<double>(k);
+                n += 1.0, sd += x, sdd += x * x, st += seed_[k], sdt += x * seed_[k];
+            }
+            const double den = n * sdd - sd * sd;
+            const double step = den > 1e-9 ? (n * sdt - sd * st) / den : 0.0, base = (st - step * sd) / n;
+            const double scale = window_ms / std::max(base + step * d, 1e-3);
+            // two points of the scaled line, at no drafts and at max_drafts, half the prior weight each
+            const double far = std::max(1, max_drafts_), w = kCostPrior / 2.0;
+            const double t0 = scale * base, t1 = scale * (base + step * far);
+            prior_ = {2.0 * w, w * far, w * far * far, w * (t0 + t1), w * far * t1};
+            timed_ = true;
+        }
+        for (double& v : recent_)
+            v *= 1.0 - kCostForget;
+        recent_[0] += 1.0, recent_[1] += d, recent_[2] += d * d, recent_[3] += window_ms, recent_[4] += d * window_ms;
+        fit_costs();
     }
     verified_.clear();
 }

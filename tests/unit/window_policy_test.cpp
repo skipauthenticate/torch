@@ -1,5 +1,6 @@
 // Checks the window policy with synthetic acceptance and costs: wide windows for confident drafts, narrow ones for
-// weak drafts or steeply rising costs, learning of the acceptance rates and the costs, and determinism.
+// weak drafts or steeply rising costs, learning of the acceptance rates (per depth) and of the cost line, and
+// determinism.
 #include "model/window_policy.h"
 
 #include <algorithm>
@@ -133,16 +134,53 @@ void check_next_window_overlap() {
 }
 
 void check_costs() {
-    WindowPolicy policy(7, linear_costs(7, 37, 7.5));
-    const double seed = policy.cost(3);
-    for (int i = 0; i < 100; ++i) {
+    // before any window: the seed costs as given
+    WindowPolicy policy(7, linear_costs(7, 50, 16));
+    CHECK(policy.cost(3) == 50 + 16 * 3);
+    // windows that cost 30 + 6 d ms, observed at widths 1 and 3 only: every width follows that line, also width 7
+    for (int i = 0; i < 200; ++i) {
+        const int d = i % 2 ? 1 : 3;
         width_for(policy, 0.9f, 7);
-        policy.observe(3, 3, 100.0);
+        policy.observe(d, d, 30 + 6.0 * d);
     }
-    CHECK(std::fabs(policy.cost(3) - 100.0) < 1e-6);
-    CHECK(seed < 100.0 && policy.cost(2) == 37 + 7.5 * 2);  // other widths keep their estimates
-    policy.observe(3, 3, -5.0);                             // a nonsense time changes nothing
-    CHECK(std::fabs(policy.cost(3) - 100.0) < 1e-6);
+    CHECK(std::fabs(policy.cost(1) - 36) < 1.0 && std::fabs(policy.cost(3) - 48) < 1.0);
+    CHECK(std::fabs(policy.cost(7) - 72) < 3.0);  // the seed line (50 + 16 d, 162 at 7) keeps half a window's weight
+    const double before = policy.cost(5);
+    policy.observe(3, 3, -5.0);  // a nonsense time changes nothing
+    CHECK(policy.cost(5) == before);
+    // one width only: it costs what was observed, and the slope comes from the seed line scaled to it
+    WindowPolicy single(7, linear_costs(7, 50, 16));
+    for (int i = 0; i < 50; ++i) {
+        width_for(single, 0.9f, 7);
+        single.observe(2, 2, 41.0);
+    }
+    CHECK(std::fabs(single.cost(2) - 41) < 0.5);
+    CHECK(std::fabs(single.cost(5) - 41 * (50 + 16 * 5) / (50 + 16 * 2.0)) < 0.5);
+}
+
+void check_depths() {
+    // confident drafts (0.95) whose first two are always accepted and the rest always rejected: the rates split by
+    // depth and windows settle at two drafts (one rate for every depth would keep paying for a third); the third
+    // depth's rate stops falling once windows no longer test it
+    WindowPolicy policy(7, linear_costs(7, 37, 7.5));
+    for (int w = 0; w < 300; ++w) {
+        const int width = width_for(policy, 0.95f, 7);
+        policy.observe(width, std::min(width, 2), 37 + 7.5 * width);
+    }
+    CHECK(policy.acceptance(0.95f, 1) > 0.9 && policy.acceptance(0.95f, 2) > 0.9);
+    CHECK(policy.acceptance(0.95f, 3) < 0.5 && policy.acceptance(0.95f, 7) == policy.acceptance(0.95f, 3));
+    CHECK(policy.acceptance(0.95f) == policy.acceptance(0.95f, 1));
+    CHECK(width_for(policy, 0.95f, 7) == 2);
+    // a deeper depth follows a shallower one it has not been tested against: first drafts of probability 0.2 that are
+    // always accepted (windows of one) lift the second draft's rate as well
+    WindowPolicy shallow(7, linear_costs(7, 37, 7.5));
+    const double second_before = shallow.acceptance(0.2f, 2);
+    for (int w = 0; w < 50; ++w) {
+        shallow.more(1, 0.2f);
+        shallow.width();
+        shallow.observe(1, 1, 44.5);
+    }
+    CHECK(shallow.acceptance(0.2f, 2) > second_before + 0.3);
 }
 
 void check_deterministic() {
@@ -186,6 +224,7 @@ int main() {
     check_learning();
     check_next_window_overlap();
     check_costs();
+    check_depths();
     check_deterministic();
     return test::test_exit_code();
 }
