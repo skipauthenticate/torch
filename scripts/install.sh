@@ -61,6 +61,7 @@ if [ -z "$QUANT" ]; then
 fi
 FOLDER=$QUANT BUILD_DRAFT=1  # the shards' folder in the repository; a Qwen3.8 file's draft layer is built here
 VISION=""                    # the vision encoder, at the repository's root: images in prompts (Qwen4)
+DRAFT_FILE=""                # a draft-layer file in the repository's MTP/ folder, at DRAFT_REVISION (Qwen4)
 case "$QUANT" in
     IQ3_S)
         GGUF_REPO=ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF GGUF_LICENSE=Apache-2.0
@@ -72,10 +73,11 @@ case "$QUANT" in
         GGUF_REVISION=f5d175de2cf7f720d45d6064019a81fcf056e986
         SHARDS=(Qwen3.8-Flash-Next-UD-IQ3_XXS-0000{1,2,3,4}-of-00004.gguf)
         SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,248045,846,198,248046,198,248045 ;;
-    Qwen4-UD-Q6_K_XL)  # the draft layer is the multi-token-prediction block in shard 1
+    Qwen4-UD-Q6_K_XL)  # the draft layer is Qwen's updated multi-token-prediction block of December 7, a file of its own
         GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF GGUF_LICENSE=Apache-2.0 FOLDER=UD-Q6_K_XL BUILD_DRAFT=0
         VISION=mmproj-BF16.gguf
         GGUF_REVISION=85a51187d937d87d799be9a10fa30732ee31432c
+        DRAFT_FILE=mtp-Qwen4-35B-A3B-Q8_0.gguf DRAFT_REVISION=400b9113d44de8dfb8541a690aebbeaf8f597d3b
         SHARDS=(Qwen4-35B-A3B-UD-Q6_K_XL-0000{1,2}-of-00002.gguf)
         SMOKE_PROMPT=248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,3710,369,279,6511,314,9338,30,21134,303,799,11316,13,248046,198,248045,74455,198,248068,248069
         SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,2,220,16,15,7891,88
@@ -192,7 +194,7 @@ fi
 
 MODELS="${MODELS:-$SHARE/models}"
 DRAFT="$SHARE/draft/draft-iq4.gguf"
-[ "$BUILD_DRAFT" = 1 ] || DRAFT="$MODELS/$SHARD1"
+[ "$BUILD_DRAFT" = 1 ] || DRAFT="$MODELS/${DRAFT_FILE:-$SHARD1}"
 mkdir_p "$SHARE"
 echo "model file: $QUANT (from $QUANT_FROM)"
 if [ "$REMEMBERED" != "$QUANT" ]; then  # a later run without --quant keeps this model file
@@ -273,17 +275,19 @@ curl_auth() {  # the token reaches curl through a file descriptor, never the com
         curl "$@"
     fi
 }
-# a shard is in the quant's folder, the vision encoder at the repository's root
+# a shard is in the quant's folder, the vision encoder at the repository's root, a draft file in MTP/ at its revision
 shard_url() {
-    local at="$FOLDER/$1"
+    local at="$FOLDER/$1" revision=$GGUF_REVISION
     [ "$1" != "$VISION" ] || at=$1
-    echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/$at"
+    [ "$1" != "$DRAFT_FILE" ] || at=MTP/$1 revision=$DRAFT_REVISION
+    echo "${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$revision/$at"
 }
 part_bytes() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
 if step models; then
     mkdir_p "$MODELS"
     FILES=("${SHARDS[@]}")
     [ -z "$VISION" ] || FILES+=("$VISION")
+    [ -z "$DRAFT_FILE" ] || FILES+=("$DRAFT_FILE")
     # Every missing file's size first, so one disk check covers them all: the bytes their .part files still lack.
     sizes=() missing=0
     for i in "${!FILES[@]}"; do
@@ -325,7 +329,7 @@ fi
 
 # ---- draft layer ----------------------------------------------------------------------------------------------------
 if step draft && [ "$BUILD_DRAFT" = 0 ]; then
-    echo "draft layer: the multi-token-prediction block in $SHARD1"
+    echo "draft layer: the multi-token-prediction block in ${DRAFT_FILE:-$SHARD1}"
 elif step draft; then
     draft="$SHARE/draft/draft-iq4.gguf"
     if [ -f "$draft" ] && [ -f "$SHARE/verified/draft-iq4.gguf" ]; then

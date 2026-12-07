@@ -24,13 +24,13 @@ The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident 
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
 turns that off (and `--lend-kv` does). `python -m torch_server --help` lists every option.
 
-**Qwen4-35B-A3B.** Its draft layer is in shard 1, so `--draft` names the model's shard 1 too, and `--vision` its
-vision encoder for [images](#images):
+**Qwen4-35B-A3B.** `--draft` names Qwen's updated draft layer, `mtp-Qwen4-35B-A3B-Q8_0.gguf` (shard 1 also works:
+it carries the earlier layer, which is accepted less often), and `--vision` its vision encoder for [images](#images):
 
 ```sh
 PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
   --library build/libtorch_engine.so --torch-bin build/torch \
-  --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --draft Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+  --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --draft mtp-Qwen4-35B-A3B-Q8_0.gguf \
   --vision mmproj-BF16.gguf
 ```
 

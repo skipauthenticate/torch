@@ -98,14 +98,26 @@ repository lists one sha256 for both), so a link to UD-Q8_K_XL's shard 2 under t
 | `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` | 30,450,999,392 | `078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d` |
 | `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
 
+Qwen released an updated multi-token-prediction layer on 2026-12-07, and the same repository holds it as a file of its
+own: folder `MTP/` at revision `400b9113` (`400b9113d44de8dfb8541a690aebbeaf8f597d3b`). Its layer has the types of
+UD-Q6_K_XL's `blk.40` (17 Q8_0 matrices, the two BF16 indexer projections, 11 F32 vectors) and the file also carries a
+token embedding and an output head, which the engine does not read: the draft head takes its rows from the model's
+output matrix. The installer downloads it and the launcher passes it as `--draft` (0.8.5). At that revision unsloth
+also rewrote shard 1 with the new layer; its `MTP/graft_mtp.py` makes that file from `85a51187`'s by replacing only the
+bytes of `blk.40`, so the trunk is the same and the pinned shard 1 stays.
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2,006,805,984 | `09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6` |
+
 The architecture is the same `qwen4exp` as Qwen3.8-Flash-Next's, smaller: 40 layers (every fourth full attention),
 hidden size 2,048, 16 query heads and 2 KV heads of 256, DeltaNet with 16 key and 32 value heads, 8 of 256 experts of
 width 512 plus a shared expert, hyper-connection rank 256, and PLE rows of 128 values (16 heads x 128 = 2,048). What
 the engine handles differently from the Qwen3.8 files:
 
 - **The draft layer is in the file.** `block_count` is 41: `blk.40` is the multi-token-prediction block
-  (`qwen4exp.nextn_predict_layers` = 1), with the `blk.40.nextn.*` tensors this project's draft file defines. Pass
-  shard 1 as `--draft` too. Its routed experts are BF16 in this file; the engine quantizes them to Q8_0 at load (the
+  (`qwen4exp.nextn_predict_layers` = 1), with the `blk.40.nextn.*` tensors this project's draft file defines. Shard 1
+  works as `--draft` too; the installer passes the updated layer's file above instead. Its routed experts are BF16 in this file; the engine quantizes them to Q8_0 at load (the
   draft only proposes tokens the model verifies, so this changes the acceptance rate, never the output).
 - **Merged matrices.** The converter writes three pairs of matrices that read the same input as one tensor, the rows of
   the first then the rows of the second: `attn_qkv_gate` (DeltaNet qkv and gate), `ssm_beta_alpha` and each mixer's
