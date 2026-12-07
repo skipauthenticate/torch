@@ -15,11 +15,11 @@
 </p>
 
 **Free, open source, and built for one board.** Torch runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, mixture-of-experts
-LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with their full 262,144-token context, and Qwen4-35B-A3B reads images
-too. It serves the model over an OpenAI-compatible chat API, so your apps, agents and coding tools get a private,
-offline LLM at the edge. Every CUDA
-kernel and default is tuned for this one device, and the output is exactly what the GGUF model file computes:
-speculative decoding changes the speed, never the tokens.
+LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with up to 262,144 tokens of context (all of Qwen3.8-Flash-Next's
+window; Qwen4-35B-A3B's goes to 1M), and Qwen4-35B-A3B reads images too. It serves the model over an OpenAI-compatible
+chat API, so your apps, agents and coding tools get a private, offline LLM at the edge. Every CUDA kernel and default is
+tuned for this one device, and the output is exactly what the GGUF model file computes: speculative decoding changes the
+speed, never the tokens.
 
 <p align="center">
   <img src="docs/images/demo.gif" width="760" alt="A Python answer streaming from Torch on a Jetson AGX Orin: 767 tokens at 75.0 tokens per second, 10.6 seconds from request to last token">
@@ -29,7 +29,7 @@ server (greedy, thinking off). 767 tokens at 75.0 tok/s; the prompt took 0.4 s.<
 
 ## Speed
 
-Tokens per second on a Jetson AGX Orin 64 GB with the full 262K context:
+Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -117,8 +117,8 @@ unified memory, small L2 cache and 16 streaming multiprocessors.
   the NVMe in 128 KiB pieces when they are needed, and the set adapts while it runs.
 - **Speculative decoding with the model's own draft layer.** It proposes up to 5 tokens and one pass checks them, so
   each pass usually yields more than one token. Checking is exact.
-- **Long context.** The model's sparse attention reaches 262,144 tokens, and prompts are read in chunks of 4,096
-  tokens on the Orin's tensor cores.
+- **Long context.** Up to 262,144 tokens, with the models' own sparse attention, and prompts are read in chunks of
+  4,096 tokens on the Orin's tensor cores.
 - **Images.** Qwen4-35B-A3B's vision encoder turns each image into tokens on the GPU, and the model reads them with
   the 2-D positions it was trained with. A later turn that sends the same image again reuses the work done on it.
 - **Exact by design.** Weights as stored, 8-bit activations in the dot products, F16 KV cache, F32 accumulators. Output
