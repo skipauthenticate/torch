@@ -332,7 +332,7 @@ constexpr int kRing256 = std::max({8 * kStages * kWarpStage, 2 * 16 * raw_pitch<
 // The kernel (gemm.h) for format T at kT threads (512 or 256). Shared memory: the item's fragments [unit][32 lanes]
 // [16 B] (a thread's a0..a3: words t of rows g and g + 8, then words 4 + t), its records [unit][8 g][16 B], then the
 // ring.
-template <Type T, int kT, bool kDirect = false>
+template <Type T, int kT, bool kDirect = false, bool kRouted = false>
 __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
     using F = Fmt<T>;
     static_assert(!kDirect || T == Type::Q8_0);
@@ -368,7 +368,11 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
             const auto issue_raw = [&](int c) {
                 uint8_t* stage = ring + (c % 2) * 16 * kRawPitch;
                 const int bytes = min(kRunUnits, a.units - kRunUnits * c) / F::kUnits * F::kBytes;
-                for (int f = threadIdx.x; f < 16 * kRawChunks; f += kT) {
+                // kRouted: odd runs start half a block on, so that no warp has the longer share of both runs. A warp's
+                // copies of rows queue, and an item's rows are in when the longest queue is (measured 2026-12-07:
+                // Qwen4's gate and up 1 to 2% faster).
+                const int f0 = kRouted ? (threadIdx.x + kT / 2 * (c % 2)) % kT : threadIdx.x;
+                for (int f = f0; f < 16 * kRawChunks; f += kT) {
                     const int i = f / kRawChunks, j = f % kRawChunks;
                     const uint8_t* run = run_of(i, c);
                     const auto* src =
@@ -409,6 +413,10 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
         for (int col0 = first; col0 < last; col0 += kPass) {
             uint8_t* wring = ring + warp * kStages * kWarpStage;
             const int wcol = col0 + 32 * half;
+            // kRouted: the n-tiles (8 columns) of this warp's 32 that hold a column. A short bucket's or a last pass's
+            // other tiles are not staged, multiplied or stored (a chunk of 256 tokens routes 8 columns an expert). A
+            // dense matrix's passes are full but for a prompt's last, and keep the one run of four n-tiles.
+            const int tiles = kRouted ? min(4, (last - wcol + 7) / 8) : 4;
             // the output column of each of this thread's tree outputs (i = tid + kT m: column i / 16), read now so a
             // routed down projection's route index is not a load in the tree
             constexpr int kOuts = 16 * kPass / kT;
@@ -418,71 +426,95 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
                 const int c = (static_cast<int>(threadIdx.x) + kT * m) / 16;
                 outs[m] = col0 + c >= last ? -1 : a.index ? a.index[col0 + c] : col0 + c;
             }
-            const auto issue = [&](int b) {  // this warp's unit of octet b (an empty group past the end)
-                if (b < octets && 8 * b + ls < a.units) {
-                    uint8_t* stage = wring + (b % kStages) * kWarpStage;
-                    const int64_t at = int64_t{8 * b + ls} * a.x.stride + wcol;
-                    for (int f = lane; f < 64 + 8 + (F::kSums ? 4 : 0); f += kWarp) {
-                        if (f < 64)
-                            copy16(stage + 16 * f, a.x.q + at * 32 + 16 * f);
-                        else if (f < 72)
-                            copy16(stage + 1024 + 16 * (f - 64), a.x.d + at + 4 * (f - 64));
-                        else
-                            copy16(stage + 1152 + 16 * (f - 72), a.x.sum + at + 8 * (f - 72));
-                    }
-                }
-                copy_commit();
-            };
             float acc[4][4][4] = {};  // [n-tile][pair][canonical lane ls + 8j]
-#pragma unroll
-            for (int b = 0; b < kStages - 1; ++b)
-                issue(b);
-            for (int b0 = 0; b0 < octets; b0 += 4)
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {  // octet b0 + j's unit ls is canonical lane ls + 8j
-                    const int b = b0 + j;
-                    if (b >= octets)
-                        break;
-                    issue(b + kStages - 1);
-                    copy_wait<kStages - 1>();
-                    __syncwarp();
-                    const int u = 8 * b + ls;
-                    if (u >= a.units)  // this lane set has no unit in a short last octet
-                        continue;
-                    uint4 fr, rc;
-                    if constexpr (kDirect) {  // wide Q8 rows read their two weight blocks for this pass only
-                        const uint8_t* ra = row_at(w, row0 + g) + F::kBytes * u;
-                        const uint8_t* rb = row_at(w, row0 + g + 8) + F::kBytes * u;
-                        F::words(ra, 0, t, fr.x, fr.z);
-                        F::words(rb, 0, t, fr.y, fr.w);
-                        rc = F::record(ra, rb, 0);
-                    } else {
-                        fr = *reinterpret_cast<const uint4*>(frag + size_t{512} * u + 16 * lane);
-                        rc = *reinterpret_cast<const uint4*>(rec + size_t{128} * u + 16 * g);
-                    }
-                    const uint8_t* stage = wring + (b % kStages) * kWarpStage;
-#pragma unroll
-                    for (int n = 0; n < 4; ++n) {
-                        const uint2 xb = *reinterpret_cast<const uint2*>(stage + (8 * n + g) * 32 + 8 * t);
-                        const float2 dx = *reinterpret_cast<const float2*>(stage + 1024 + (8 * n + 2 * t) * 4);
-                        int xs[2] = {0, 0};
-                        if constexpr (F::kSums) {
-                            const uint32_t two = *reinterpret_cast<const uint32_t*>(stage + 1152 + (8 * n + 2 * t) * 2);
-                            xs[0] = static_cast<int16_t>(two & 0xffff), xs[1] = static_cast<int16_t>(two >> 16);
+            // The products of a pass whose warp has kN n-tiles, one straight run per count: a test per n-tile inside
+            // the octet loop keeps the compiler from scheduling the tiles' loads and products together (measured: a
+            // prompt's dense products 6 to 8% slower).
+            const auto products = [&]<int kN>() {
+                const auto issue = [&](int b) {  // this warp's unit of octet b (an empty group past the end)
+                    if (b < octets && 8 * b + ls < a.units) {
+                        uint8_t* stage = wring + (b % kStages) * kWarpStage;
+                        const int64_t at = int64_t{8 * b + ls} * a.x.stride + wcol;
+                        // kN n-tiles: 2 chunks a column, then 4 columns' scales a chunk, then 8 columns' sums a
+                        // chunk, in as few copies a lane as hold them (one n-tile's are one copy a lane)
+                        for (int f = lane; f < (F::kSums ? 19 : 18) * kN; f += kWarp) {
+                            if (f < 16 * kN)
+                                copy16(stage + 16 * f, a.x.q + at * 32 + 16 * f);
+                            else if (f < 18 * kN)
+                                copy16(stage + 1024 + 16 * (f - 16 * kN), a.x.d + at + 4 * (f - 16 * kN));
+                            else
+                                copy16(stage + 1152 + 16 * (f - 18 * kN), a.x.sum + at + 8 * (f - 18 * kN));
                         }
-                        int h0[4], h1[4] = {};
-                        if constexpr (F::kHalves) {
-                            mma16(h0, fr.x, fr.y, xb.x);
-                            mma16(h1, fr.z, fr.w, xb.y);
+                    }
+                    copy_commit();
+                };
+#pragma unroll
+                for (int b = 0; b < kStages - 1; ++b)
+                    issue(b);
+                for (int b0 = 0; b0 < octets; b0 += 4)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {  // octet b0 + j's unit ls is canonical lane ls + 8j
+                        const int b = b0 + j;
+                        if (b >= octets)
+                            break;
+                        issue(b + kStages - 1);
+                        copy_wait<kStages - 1>();
+                        __syncwarp();
+                        const int u = 8 * b + ls;
+                        if (u >= a.units)  // this lane set has no unit in a short last octet
+                            continue;
+                        uint4 fr, rc;
+                        if constexpr (kDirect) {  // wide Q8 rows read their two weight blocks for this pass only
+                            const uint8_t* ra = row_at(w, row0 + g) + F::kBytes * u;
+                            const uint8_t* rb = row_at(w, row0 + g + 8) + F::kBytes * u;
+                            F::words(ra, 0, t, fr.x, fr.z);
+                            F::words(rb, 0, t, fr.y, fr.w);
+                            rc = F::record(ra, rb, 0);
                         } else {
-                            mma32(h0, fr, xb);
+                            fr = *reinterpret_cast<const uint4*>(frag + size_t{512} * u + 16 * lane);
+                            rc = *reinterpret_cast<const uint4*>(rec + size_t{128} * u + 16 * g);
                         }
+                        const uint8_t* stage = wring + (b % kStages) * kWarpStage;
 #pragma unroll
-                        for (int p = 0; p < 4; ++p)
-                            acc[n][p][j] += F::value(rc, p / 2, h0[p], h1[p], p % 2 == 0 ? dx.x : dx.y, xs[p % 2]);
+                        for (int n = 0; n < kN; ++n) {
+                            const uint2 xb = *reinterpret_cast<const uint2*>(stage + (8 * n + g) * 32 + 8 * t);
+                            const float2 dx = *reinterpret_cast<const float2*>(stage + 1024 + (8 * n + 2 * t) * 4);
+                            int xs[2] = {0, 0};
+                            if constexpr (F::kSums) {
+                                const uint32_t two =
+                                    *reinterpret_cast<const uint32_t*>(stage + 1152 + (8 * n + 2 * t) * 2);
+                                xs[0] = static_cast<int16_t>(two & 0xffff), xs[1] = static_cast<int16_t>(two >> 16);
+                            }
+                            int h0[4], h1[4] = {};
+                            if constexpr (F::kHalves) {
+                                mma16(h0, fr.x, fr.y, xb.x);
+                                mma16(h1, fr.z, fr.w, xb.y);
+                            } else {
+                                mma32(h0, fr, xb);
+                            }
+#pragma unroll
+                            for (int p = 0; p < 4; ++p)
+                                acc[n][p][j] += F::value(rc, p / 2, h0[p], h1[p], p % 2 == 0 ? dx.x : dx.y, xs[p % 2]);
+                        }
+                        __syncwarp();  // this warp's next issue overwrites the stage it read
                     }
-                    __syncwarp();  // this warp's next issue overwrites the stage it read
-                }
+            };
+            switch (tiles) {  // 0 or less: the second column half's warps past a short pass's columns
+                case 1:
+                    products.template operator()<1>();
+                    break;
+                case 2:
+                    products.template operator()<2>();
+                    break;
+                case 3:
+                    products.template operator()<3>();
+                    break;
+                case 4:
+                    products.template operator()<4>();
+                    break;
+                default:
+                    break;
+            }
             copy_wait<0>();
             __syncthreads();  // every warp is done with its ring: the tree takes it
             auto* node = reinterpret_cast<float(*)[16][kPitch]>(ring);
@@ -490,11 +522,14 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
                 return (acc[n][p][0] + acc[n][p][2]) + (acc[n][p][1] + acc[n][p][3]);
             };
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < 4; ++n) {
+                if (n >= tiles)
+                    break;
 #pragma unroll
                 for (int h = 0; h < 2; ++h)  // rows g and g + 8: pairs 2h and 2h + 1 are adjacent columns
                     *reinterpret_cast<float2*>(&node[ls][g + 8 * h][32 * half + 8 * n + 2 * t]) =
                         make_float2(pair(n, 2 * h), pair(n, 2 * h + 1));
+            }
             __syncthreads();
 #pragma unroll
             for (int m = 0; m < kOuts; ++m) {  // ^4, ^2, ^1 across the lane sets
@@ -513,22 +548,22 @@ __global__ void __launch_bounds__(kT, 512 / kT) gemm_kernel(GemmArgs a) {
     }
 }
 
-template <Type T, int kT>
+template <Type T, int kT, bool kRouted = false>
 void run_gemm(const GemmArgs& a, size_t shared, int blocks, cudaStream_t stream) {
     static size_t allowed = 0;
     if (shared > allowed) {
-        TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_kernel<T, kT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              static_cast<int>(shared)));
+        TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_kernel<T, kT, false, kRouted>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));
         allowed = shared;
     }
-    gemm_kernel<T, kT><<<blocks, kT, shared, stream>>>(a);
+    gemm_kernel<T, kT, false, kRouted><<<blocks, kT, shared, stream>>>(a);
 }
 
 template <Type T>
 bool launch_short(const GemmArgs& a, cudaStream_t stream);
 
 // K <= 640 in the formats gemm_short_kernel takes; else two blocks of 256 threads an SM when their shared memory fits
-// (K up to ~4,000), else one of 512.
+// (K up to ~4,000), else one of 512. Routed experts in blocks of 256 have their own instantiation (kRouted).
 template <Type T>
 void launch_gemm(const GemmArgs& a, cudaStream_t stream) {
     if (launch_short<T>(a, stream))
@@ -541,7 +576,7 @@ void launch_gemm(const GemmArgs& a, cudaStream_t stream) {
     }
     const size_t base = size_t{640} * a.units, two = base + kRing256<T>;
     if (2 * (two + static_cast<size_t>(reserved)) <= static_cast<size_t>(per_sm))
-        return run_gemm<T, 256>(a, two, 2 * sms, stream);
+        return a.table ? run_gemm<T, 256, true>(a, two, 2 * sms, stream) : run_gemm<T, 256>(a, two, 2 * sms, stream);
     run_gemm<T, 512>(a, base + kRing, sms, stream);
 }
 
@@ -556,7 +591,7 @@ void launch_gemm(const GemmArgs& a, cudaStream_t stream) {
 // the experts' IQ4_NL down projections of a 4,096-token prompt: 1,115 -> 707 ms; Qwen4's Q6_K ones (K = 512),
 // 2026-12-04: 724 -> 590 ms. kU is the most units an instantiation takes: 20 (K = 640) for IQ4_NL and Q2_0, 16 (K =
 // 512) for Q4_K, Q5_K, Q6_K and Q8_0, whose raw rows of 20 units would not fit the shared memory (kShortMax).
-constexpr int kShortRows = 128, kShortThreads = 512, kShortTilesN = 2;  // n-tiles a warp
+constexpr int kShortRows = 128, kShortThreads = 512;
 __host__ __device__ constexpr int short_act_q(int units) {
     return units * 32 * 32;
 }
@@ -573,13 +608,24 @@ __host__ __device__ constexpr int short_pitch() {  // a row's raw run, 16-byte a
 template <Type T, int kU>
 constexpr int kShortShared =
     kShortRows / 16 * kU * 640 + std::max(2 * short_stage(kU), kShortRows* short_pitch<T, kU>());
+// A fetching block (kAhead: routed experts, where its shared memory fits) has an item's raw rows cross beside other
+// work: an item's 54 KB of rows take 5 us of its 19 (a chunk of 256 tokens; an SM reads about 12 GB/s of them whatever
+// the other SMs do, and nothing is cached). The next item's first kShortAheadRows rows go past the passes' stages,
+// issued behind the last pass's activations so that they cross beside its products; an item's last rows go into the
+// stages beside its first rows' decode. A warp's cp.async groups complete in order: the rows are issued where nothing
+// the warp waits for comes behind them. Copies issued between the products' lanes cost more than they hide (measured
+// 2026-12-07: 2,044 ms against 1,541, and 1,705 with no fetching block).
+constexpr int kShortAheadRows = 96;
+template <Type T, int kU>
+constexpr int kShortAheadShared =
+    kShortRows / 16 * kU * 640 + 2 * short_stage(kU) + kShortAheadRows * short_pitch<T, kU>();
 template <Type T>
 constexpr int kShortMax = T == Type::IQ4_NL || T == Type::Q2_0 ? 20 : 16;
 
-template <int L>
-__device__ __forceinline__ void short_fold(float (&node)[5][kShortTilesN][4], float (&s)[kShortTilesN][4]) {
+template <int L, int kN>
+__device__ __forceinline__ void short_fold(float (&node)[5][kN][4], float (&s)[kN][4]) {
 #pragma unroll
-    for (int n = 0; n < kShortTilesN; ++n)
+    for (int n = 0; n < kN; ++n)
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             float v = s[n][q];
@@ -593,24 +639,51 @@ __device__ __forceinline__ void short_fold(float (&node)[5][kShortTilesN][4], fl
         }
 }
 
-template <Type T, int kU>
+template <Type T, int kU, bool kRouted = false, bool kAhead = false>
 __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a) {
     using F = Fmt<T>;
     constexpr int kPitch = short_pitch<T, kU>(), kRawChunks = kPitch / 16, kTiles = kShortRows / 16;
     constexpr int kShortUnits = kU, kShortActQ = short_act_q(kU), kShortActD = short_act_d(kU);
     constexpr int kShortStage = short_stage(kU);
+    static_assert(!kAhead || (kRouted && (kShortRows - kShortAheadRows) * kPitch <= 2 * kShortStage));
     extern __shared__ uint4 smem[];
     uint8_t* const frags = reinterpret_cast<uint8_t*>(smem);   // [tile][unit][32 lanes][16 B]
     uint8_t* const recs = frags + kTiles * kShortUnits * 512;  // [tile][unit][8 g][16 B]
     uint8_t* const act = recs + kTiles * kShortUnits * 128;    // raw rows, then the passes' two stages
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
-    const int tile = warp % kTiles, n0 = warp / kTiles * kShortTilesN;  // the warp's 16 rows and 8-column n-tiles
+    // The warp's 16 rows, and its two 8-column n-tiles of a pass's four: 2 nfirst and 2 nfirst + 1 of a dense matrix;
+    // nfirst and nfirst + 2 of a bucket (kRouted), so that a pass of two n-tiles runs on every warp.
+    const int tile = warp % kTiles, nfirst = warp / kTiles;
+    const auto ntile = [&](int n) { return kRouted ? nfirst + 2 * n : 2 * nfirst + n; };
     const uint8_t* const frag = frags + tile * kShortUnits * 512;
     const uint8_t* const rec = recs + tile * kShortUnits * 128;
     const bool routed = a.table != nullptr;
     const int row_items = a.rows / kShortRows;
     const int ranges = routed ? *a.buckets.n_list : (a.x.columns + a.range - 1) / a.range, items = row_items * ranges;
     const int run = (a.units + F::kUnits - 1) / F::kUnits * F::kBytes;
+    // kAhead. The copies of rows i0 .. i1 - 1 of the item from row r0 of the matrix at wi, as one run (16-byte aligned
+    // with its offset kept): against a run a row, one copy fewer in the longest queue and no row and offset to compute
+    // (measured 2026-12-07, Qwen4's down projections at 256 tokens a chunk: 1,541 -> 1,412 ms).
+    uint8_t* const head = act + 2 * kShortStage;  // the first rows of the item after this one, then of this one
+    const auto fetch = [&](const uint8_t* wi, int r0, int i0, int i1, uint8_t* stage) {
+        const uint8_t* r = wi + int64_t{r0 + i0} * a.row_bytes;
+        const auto* src = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(r) & ~uintptr_t{15});
+        const int bytes = static_cast<int>(r - src) + (i1 - i0 - 1) * static_cast<int>(a.row_bytes) + run;
+        for (int f = 16 * threadIdx.x; f < bytes; f += 16 * kShortThreads)
+            copy16(stage + f, src + f);
+    };
+    const auto fetch_head = [&](int item) {  // of this block's first item from `item` that has columns: one group
+        for (; item < items; item += gridDim.x) {
+            const int e = routed ? a.buckets.list[item / row_items] : 0;
+            if (!routed || a.buckets.counts[e] > 0) {
+                fetch(routed ? a.table[e] : a.w, item % row_items * kShortRows, 0, kShortAheadRows, head);
+                break;
+            }
+        }
+        copy_commit();
+    };
+    if constexpr (kAhead)
+        fetch_head(blockIdx.x);
     for (int item = blockIdx.x; item < items; item += gridDim.x) {
         const int row0 = item % row_items * kShortRows, group = item / row_items;
         const int expert = routed ? a.buckets.list[group] : 0;
@@ -621,29 +694,63 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
             continue;  // an unrouted expert of a read-ahead pass (the whole block)
         // ---- the item's raw rows, then their fragments and records (gemm_kernel's decode)
         const auto row_of = [&](int i) { return w + int64_t{row0 + i} * a.row_bytes; };
-        for (int f = threadIdx.x; f < kShortRows * kRawChunks; f += kShortThreads) {
-            const int i = f / kRawChunks, j = f % kRawChunks;
-            const uint8_t* r = row_of(i);
-            const auto* src =
-                reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(r) & ~uintptr_t{15}) + 16 * j;
-            if (src < r + run)
-                copy16(act + i * kPitch + 16 * j, src);
-        }
-        copy_commit();
-        copy_wait<0>();
-        __syncthreads();
-        for (int task = threadIdx.x; task < kTiles * a.units * kWarp; task += kShortThreads) {
-            const int l = task % kWarp, u = task / kWarp % a.units, m = task / kWarp / a.units;
-            const int gg = l / 4, tt = l % 4, s = u % F::kUnits, at = u / F::kUnits * F::kBytes;
-            const int ia = 16 * m + gg, ib = ia + 8;
-            const uint8_t* ra = act + ia * kPitch + (reinterpret_cast<uintptr_t>(row_of(ia)) & 15) + at;
-            const uint8_t* rb = act + ib * kPitch + (reinterpret_cast<uintptr_t>(row_of(ib)) & 15) + at;
-            uint32_t a0, a1, a2, a3;
-            F::words(ra, s, tt, a0, a2);
-            F::words(rb, s, tt, a1, a3);
-            *reinterpret_cast<uint4*>(frags + (m * kShortUnits + u) * 512 + 16 * l) = make_uint4(a0, a1, a2, a3);
-            if (tt == 0)
-                *reinterpret_cast<uint4*>(recs + (m * kShortUnits + u) * 128 + 16 * gg) = F::record(ra, rb, s);
+        if constexpr (kAhead) {  // the first rows are here (fetch_head), the last cross beside their decode
+            // Rows i0 .. i1 - 1: the decode below's tasks, a thread's being its lane's words of the (tile m, unit u)
+            // pairs warp, warp + 16, ... of those tiles (stepped: a task's divisions cost more than its words).
+            const auto decode = [&](int i0, int i1, const uint8_t* stage) {
+                const int pitch = static_cast<int>(a.row_bytes);  // the rows are one run from row i0's offset in 16
+                const uint8_t* rows = stage + (reinterpret_cast<uintptr_t>(row_of(i0)) & 15);
+                int m = i0 / 16, u = warp;
+                for (;; u += kShortThreads / kWarp) {
+                    while (u >= a.units)
+                        u -= a.units, ++m;
+                    if (m >= i1 / 16)
+                        break;
+                    const int s = u % F::kUnits, at = u / F::kUnits * F::kBytes;
+                    const uint8_t* ra = rows + (16 * m + g - i0) * pitch + at;
+                    const uint8_t* rb = ra + 8 * pitch;
+                    uint32_t a0, a1, a2, a3;
+                    F::words(ra, s, t, a0, a2);
+                    F::words(rb, s, t, a1, a3);
+                    *reinterpret_cast<uint4*>(frags + (m * kShortUnits + u) * 512 + 16 * lane) =
+                        make_uint4(a0, a1, a2, a3);
+                    if (t == 0)
+                        *reinterpret_cast<uint4*>(recs + (m * kShortUnits + u) * 128 + 16 * g) = F::record(ra, rb, s);
+                }
+            };
+            fetch(w, row0, kShortAheadRows, kShortRows, act);
+            copy_commit();
+            copy_wait<1>();  // the first rows, issued beside the products of the item before
+            __syncthreads();
+            decode(0, kShortAheadRows, head);
+            copy_wait<0>();  // the last rows
+            __syncthreads();
+            decode(kShortAheadRows, kShortRows, act);
+        } else {
+            for (int f = threadIdx.x; f < kShortRows * kRawChunks; f += kShortThreads) {
+                const int i = f / kRawChunks, j = f % kRawChunks;
+                const uint8_t* r = row_of(i);
+                const auto* src =
+                    reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(r) & ~uintptr_t{15}) + 16 * j;
+                if (src < r + run)
+                    copy16(act + i * kPitch + 16 * j, src);
+            }
+            copy_commit();
+            copy_wait<0>();
+            __syncthreads();
+            for (int task = threadIdx.x; task < kTiles * a.units * kWarp; task += kShortThreads) {
+                const int l = task % kWarp, u = task / kWarp % a.units, m = task / kWarp / a.units;
+                const int gg = l / 4, tt = l % 4, s = u % F::kUnits, at = u / F::kUnits * F::kBytes;
+                const int ia = 16 * m + gg, ib = ia + 8;
+                const uint8_t* ra = act + ia * kPitch + (reinterpret_cast<uintptr_t>(row_of(ia)) & 15) + at;
+                const uint8_t* rb = act + ib * kPitch + (reinterpret_cast<uintptr_t>(row_of(ib)) & 15) + at;
+                uint32_t a0, a1, a2, a3;
+                F::words(ra, s, tt, a0, a2);
+                F::words(rb, s, tt, a1, a3);
+                *reinterpret_cast<uint4*>(frags + (m * kShortUnits + u) * 512 + 16 * l) = make_uint4(a0, a1, a2, a3);
+                if (tt == 0)
+                    *reinterpret_cast<uint4*>(recs + (m * kShortUnits + u) * 128 + 16 * gg) = F::record(ra, rb, s);
+            }
         }
         __syncthreads();  // the fragments are ready; the passes' stages take the raw rows' memory
         // ---- 32-column passes
@@ -651,16 +758,21 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
         const auto issue = [&](int p) {  // pass p's activations (units x 32 columns) into stage p % 2
             uint8_t* st = act + (p % 2) * kShortStage;
             const int col0 = first + 32 * p, nq = 64 * a.units, nd = 8 * a.units, ns = F::kSums ? 4 * a.units : 0;
+            // kRouted: the pass's n-tiles that hold a column (gemm_kernel)
+            const int tiles = kRouted ? min(4, (last - col0 + 7) / 8) : 4;
             for (int f = threadIdx.x; f < nq + nd + ns; f += kShortThreads) {
-                if (f < nq)
-                    copy16(st + 1024 * (f / 64) + 16 * (f % 64),
-                           a.x.q + (int64_t{f / 64} * a.x.stride + col0) * 32 + 16 * (f % 64));
-                else if (f < nq + nd)
-                    copy16(st + kShortActQ + 128 * ((f - nq) / 8) + 16 * ((f - nq) % 8),
-                           a.x.d + int64_t{(f - nq) / 8} * a.x.stride + col0 + 4 * ((f - nq) % 8));
-                else
+                if (f < nq) {
+                    if (f % 64 < 16 * tiles)
+                        copy16(st + 1024 * (f / 64) + 16 * (f % 64),
+                               a.x.q + (int64_t{f / 64} * a.x.stride + col0) * 32 + 16 * (f % 64));
+                } else if (f < nq + nd) {
+                    if ((f - nq) % 8 < 2 * tiles)
+                        copy16(st + kShortActQ + 128 * ((f - nq) / 8) + 16 * ((f - nq) % 8),
+                               a.x.d + int64_t{(f - nq) / 8} * a.x.stride + col0 + 4 * ((f - nq) % 8));
+                } else if ((f - nq - nd) % 4 < tiles) {
                     copy16(st + kShortActQ + kShortActD + 64 * ((f - nq - nd) / 4) + 16 * ((f - nq - nd) % 4),
                            a.x.sum + int64_t{(f - nq - nd) / 4} * a.x.stride + col0 + 8 * ((f - nq - nd) % 4));
+                }
             }
             copy_commit();
         };
@@ -669,84 +781,98 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
             if (p + 1 < passes) {
                 issue(p + 1);
                 copy_wait<1>();
+            } else if constexpr (kAhead) {
+                fetch_head(item + gridDim.x);  // behind the last pass's activations
+                copy_wait<1>();
             } else {
                 copy_wait<0>();
             }
             __syncthreads();  // pass p's stage is in
             const uint8_t* st = act + (p % 2) * kShortStage;
             const int col0 = first + 32 * p;
-            float node[5][kShortTilesN][4], s[kShortTilesN][4];  // [level][n-tile][rows g, g + 8 x columns 2t, 2t + 1]
+            // kRouted: the warp's n-tiles of this pass that hold a column (gemm_kernel). Of a pass of 8, 16, 24 or 32
+            // columns the warps take n-tiles 0 | 1 | 0, 2 and 1 | 0, 2 and 1, 3. One straight run per count.
+            const auto products = [&]<int kN>() {
+                float node[5][kN][4], s[kN][4];  // [level][n-tile][rows g, g + 8 x columns 2t, 2t + 1]
 #pragma unroll
-            for (int i = 0; i < 32; ++i) {  // canonical lane bitrev5(i): unit u (or none)
-                const int u = static_cast<int>(__brev(static_cast<unsigned>(i)) >> 27);
+                for (int i = 0; i < 32; ++i) {  // canonical lane bitrev5(i): unit u (or none)
+                    const int u = static_cast<int>(__brev(static_cast<unsigned>(i)) >> 27);
 #pragma unroll
-                for (int n = 0; n < kShortTilesN; ++n)
+                    for (int n = 0; n < kN; ++n)
 #pragma unroll
-                    for (int q = 0; q < 4; ++q)
-                        s[n][q] = 0.0f;
-                if (u < a.units) {
-                    const uint4 fr = *reinterpret_cast<const uint4*>(frag + 512 * u + 16 * lane);
-                    const uint4 rc = *reinterpret_cast<const uint4*>(rec + 128 * u + 16 * g);
+                        for (int q = 0; q < 4; ++q)
+                            s[n][q] = 0.0f;
+                    if (u < a.units) {
+                        const uint4 fr = *reinterpret_cast<const uint4*>(frag + 512 * u + 16 * lane);
+                        const uint4 rc = *reinterpret_cast<const uint4*>(rec + 128 * u + 16 * g);
 #pragma unroll
-                    for (int n = 0; n < kShortTilesN; ++n) {
-                        const int c = 8 * (n0 + n);
-                        const uint2 xb = *reinterpret_cast<const uint2*>(st + (32 * u + c + g) * 32 + 8 * t);
-                        const float2 dx = *reinterpret_cast<const float2*>(st + kShortActQ + (32 * u + c + 2 * t) * 4);
-                        int xs[2] = {0, 0};
-                        if constexpr (F::kSums) {
-                            const uint32_t two = *reinterpret_cast<const uint32_t*>(st + kShortActQ + kShortActD +
-                                                                                    (32 * u + c + 2 * t) * 2);
-                            xs[0] = static_cast<int16_t>(two & 0xffff), xs[1] = static_cast<int16_t>(two >> 16);
+                        for (int n = 0; n < kN; ++n) {
+                            const int c = 8 * ntile(n);
+                            const uint2 xb = *reinterpret_cast<const uint2*>(st + (32 * u + c + g) * 32 + 8 * t);
+                            const float2 dx =
+                                *reinterpret_cast<const float2*>(st + kShortActQ + (32 * u + c + 2 * t) * 4);
+                            int xs[2] = {0, 0};
+                            if constexpr (F::kSums) {
+                                const uint32_t two = *reinterpret_cast<const uint32_t*>(st + kShortActQ + kShortActD +
+                                                                                        (32 * u + c + 2 * t) * 2);
+                                xs[0] = static_cast<int16_t>(two & 0xffff), xs[1] = static_cast<int16_t>(two >> 16);
+                            }
+                            int h0[4], h1[4] = {};
+                            if constexpr (F::kHalves) {
+                                mma16(h0, fr.x, fr.y, xb.x);
+                                mma16(h1, fr.z, fr.w, xb.y);
+                            } else {
+                                mma32(h0, fr, xb);
+                            }
+#pragma unroll
+                            for (int q = 0; q < 4; ++q)  // the lane's sum: 0 + its one unit's value, as gemm_kernel's
+                                s[n][q] += F::value(rc, q / 2, h0[q], h1[q], q % 2 == 0 ? dx.x : dx.y, xs[q % 2]);
                         }
-                        int h0[4], h1[4] = {};
-                        if constexpr (F::kHalves) {
-                            mma16(h0, fr.x, fr.y, xb.x);
-                            mma16(h1, fr.z, fr.w, xb.y);
-                        } else {
-                            mma32(h0, fr, xb);
-                        }
-#pragma unroll
-                        for (int q = 0; q < 4; ++q)  // the lane's sum: 0 + its one unit's value, as gemm_kernel's
-                            s[n][q] += F::value(rc, q / 2, h0[q], h1[q], q % 2 == 0 ? dx.x : dx.y, xs[q % 2]);
+                    }
+                    switch (__ffs(i + 1) - 1) {  // known once unrolled: levels 0 .. L - 1 complete
+                        case 0:
+                            short_fold<0>(node, s);
+                            break;
+                        case 1:
+                            short_fold<1>(node, s);
+                            break;
+                        case 2:
+                            short_fold<2>(node, s);
+                            break;
+                        case 3:
+                            short_fold<3>(node, s);
+                            break;
+                        case 4:
+                            short_fold<4>(node, s);
+                            break;
+                        default:
+                            short_fold<5>(node, s);
+                            break;
                     }
                 }
-                switch (__ffs(i + 1) - 1) {  // known once unrolled: levels 0 .. L - 1 complete
-                    case 0:
-                        short_fold<0>(node, s);
-                        break;
-                    case 1:
-                        short_fold<1>(node, s);
-                        break;
-                    case 2:
-                        short_fold<2>(node, s);
-                        break;
-                    case 3:
-                        short_fold<3>(node, s);
-                        break;
-                    case 4:
-                        short_fold<4>(node, s);
-                        break;
-                    default:
-                        short_fold<5>(node, s);
-                        break;
-                }
-            }
 #pragma unroll
-            for (int n = 0; n < kShortTilesN; ++n)
+                for (int n = 0; n < kN; ++n)
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const int c = col0 + 8 * (n0 + n) + 2 * t + q % 2, row = row0 + 16 * tile + g + 8 * (q / 2);
-                    const int out = c >= last ? -1 : a.index ? a.index[c] : c;
-                    if (out >= 0)
-                        a.y[int64_t{out} * a.rows + row] = s[n][q];
-                }
+                    for (int q = 0; q < 4; ++q) {
+                        const int c = col0 + 8 * ntile(n) + 2 * t + q % 2;
+                        const int row = row0 + 16 * tile + g + 8 * (q / 2);
+                        const int out = c >= last ? -1 : a.index ? a.index[c] : c;
+                        if (out >= 0)
+                            a.y[int64_t{out} * a.rows + row] = s[n][q];
+                    }
+            };
+            const int tiles = kRouted ? (min(4, (last - col0 + 7) / 8) - nfirst + 1) / 2 : 2;
+            if (tiles == 2)
+                products.template operator()<2>();
+            else if (tiles == 1)
+                products.template operator()<1>();
             __syncthreads();  // every warp is done with this stage (and, after the last pass, the fragments)
         }
     }
 }
 
 // Whole 128-row items of K <= 640 in IQ4_NL or Q2_0, or K <= 512 in Q4_K, Q5_K, Q6_K or Q8_0: gemm_short_kernel, one
-// block an SM.
+// block an SM (kRouted for experts: a fetching block when its memory fits, as Q4_K's, Q5_K's and Q6_K's does).
 template <Type T>
 bool launch_short(const GemmArgs& a, cudaStream_t stream) {
     if constexpr (T != Type::IQ4_NL && T != Type::Q2_0 && T != Type::Q4_K && T != Type::Q5_K && T != Type::Q6_K &&
@@ -756,13 +882,23 @@ bool launch_short(const GemmArgs& a, cudaStream_t stream) {
         constexpr int kU = kShortMax<T>;
         if (a.units > kU || a.rows % kShortRows != 0)
             return false;
-        static int sms = 0;
+        static int sms = 0, optin = 0;
         if (sms == 0) {
-            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<T, kU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  kShortShared<T, kU>));
+            TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+            constexpr auto kSize = cudaFuncAttributeMaxDynamicSharedMemorySize;
+            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<T, kU>, kSize, kShortShared<T, kU>));
+            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<T, kU, true>, kSize, kShortShared<T, kU>));
+            if (kShortAheadShared<T, kU> <= optin)
+                TORCH_CUDA_CHECK(
+                    cudaFuncSetAttribute(gemm_short_kernel<T, kU, true, true>, kSize, kShortAheadShared<T, kU>));
             TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         }
-        gemm_short_kernel<T, kU><<<sms, kShortThreads, kShortShared<T, kU>, stream>>>(a);
+        if (!a.table)
+            gemm_short_kernel<T, kU><<<sms, kShortThreads, kShortShared<T, kU>, stream>>>(a);
+        else if (kShortAheadShared<T, kU> <= optin)
+            gemm_short_kernel<T, kU, true, true><<<sms, kShortThreads, kShortAheadShared<T, kU>, stream>>>(a);
+        else
+            gemm_short_kernel<T, kU, true><<<sms, kShortThreads, kShortShared<T, kU>, stream>>>(a);
         return true;
     }
 }
