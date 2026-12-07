@@ -25,15 +25,19 @@ speculative decoding changes the speed, never the tokens.
 
 Tokens per second on a Jetson AGX Orin 64 GB with the full 262K context:
 
-| Model | Generation | Prompt | Prompt, `--fast-prefill` |
-| :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **123.9** | **733** | **761** |
-| Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 70.2 | 304 | 391 |
-| Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 69.5 | 350 | 365 |
+| Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **62.6** | **61.3** | **123.9** | **733** | **761** |
+| Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 36.9 | 33.2 | 70.2 | 304 | 391 |
+| Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
-<sub>4,096-token prompts and 256-token answers. Each number is the best of three workloads (code review, prose and
-repetition), each the median of three requests. Qwen4-35B-A3B is measured with Torch 0.8.5, Qwen3.8-Flash-Next with
-Torch 0.5.0. [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
+<sub>Generated tokens per second for three kinds of answer, then prompt tokens per second: 4,096-token prompts and
+256-token greedy answers, each number the median of three requests. Code review and prose are what most answers look
+like; repetition shows the most the draft layer can add. An answer that copies a passage of its prompt goes faster
+still: rewriting a 2,300-token file runs at 277 tok/s through the server
+([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.4). Qwen4-35B-A3B is
+measured with Torch 0.8.5, Qwen3.8-Flash-Next with Torch 0.5.0.
+[How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
 ## Install
 
