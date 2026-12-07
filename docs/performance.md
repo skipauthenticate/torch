@@ -422,6 +422,43 @@ proposal, and the target's own draw whenever the two distributions are equal: 2,
 module), as the draft layer is less confident than the model it drafts for, and halving its temperature only matched
 the argmax.
 
+#### Routed experts in chunks of 64 to 256 tokens (0.8.4)
+
+0.8.4 takes 16 to 20% off the routed experts of such a chunk, with the same bits. A chunk sends each token to 8 of a
+layer's 256 experts, so most experts get few of its tokens: 59% of a 256-token chunk's buckets hold 8 columns or
+fewer (78% at 128 tokens, 85% at 64), and the kernels ran every bucket's last pass at its full 32 columns. The gate,
+up and down kernels now skip the 8-column tiles past a bucket's last column (about 10 of the 16 points at 256
+tokens). The down projection also fetches an item's rows as one run and has the next item's first rows cross beside
+the products of the one before: an item's raw rows are 28% of its time, nothing of them is cached, and a warp's
+copies of rows queue, so the cost follows the copies a warp issues and not the bytes. The 4,107-token review prompt
+in chunks, GPU time by stage (`TORCH_PREFILL_STAGES=1`), both builds in one batch on 2026-12-07:
+
+| Chunk, ms | Experts, 0.8.3 | 0.8.4 | | Whole prompt, 0.8.3 | 0.8.4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 tokens (65 chunks) | 13,471 | 10,763 | -20.1% | 19,531 | 16,826 |
+| 128 (33) | 8,321 | 6,749 | -18.9% | 13,256 | 11,686 |
+| 256 (17) | 5,169 | 4,330 | -16.2% | 9,441 | 8,606 |
+
+A 256-token chunk takes 506 ms instead of 555 (255 of them in the experts instead of 304) and a 64-token chunk 259
+instead of 300. The dense stage keeps its time, and a chunk of 4,096 tokens gains 6% in the experts (1,499 to
+1,413 ms for the prompt, measured on 0.8.2, whose kernels 0.8.3 kept). The six requests above again, both builds in
+one batch, token ids equal:
+
+| UD-Q6_K_XL, tok/s (tokens per window) | 0.8.3 | 0.8.4 |
+| --- | ---: | ---: |
+| Rewrite a 2,300-token Python file with a function renamed, sampled | 259.3 (40.6) | 276.7 (40.6) |
+| The same through a `write_file` tool call, sampled | 237.6 (29.8) | 254.3 (29.8) |
+| The same, greedy | 271.5 (39.9) | 289.9 (39.9) |
+| Add type hints to a 1,100-token file (an edit every few lines), sampled | 105.3 (6.2) | 106.8 (6.2) |
+| Write new code, 500 tokens, sampled | 56.2 (2.0) | 56.2 (2.0) |
+| Think about a file at high effort, 700 tokens, sampled | 45.9 (1.7) | 45.9 (1.7) |
+
+The rewrite takes 11.9 s instead of 12.5 s, its prompt included. Tried and dropped, each measured: a warp that only
+fetches (a 9th or 17th warp caps the kernel at 96 registers and the products spill), fetch lanes inside each warp
+(experts 5,869 ms against 4,721: a warp's `cp.async` groups complete in order, so a wait forces all its older
+copies), row copies spread between the products' lanes (down 2,044 ms against 1,541), fetching ahead for gate and up
+(at most 2.5% at 256 tokens, nothing at 64 and 128) and one 256-thread block an SM (1.5 times slower).
+
 #### Where a sampled window's time goes (0.8.2)
 
 A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0

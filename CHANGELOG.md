@@ -5,6 +5,20 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-07
+
+### Changed
+
+- Faster Qwen4-35B-A3B prompts in chunks of 64 to 256 tokens, with the same results: the routed experts take 16 to
+  20% less time (a 4,107-token prompt in chunks of 256: 8.6 s against 9.4). Long copied passages are checked as such
+  chunks: on UD-Q6_K_XL a sampled, streamed request that rewrites a 2,300-token file decodes at 277 tok/s (0.8.3:
+  259), through a tool call at 254 (238), greedy at 290 (271). Requests that copy little or nothing keep their speed
+  ([performance](docs/performance.md#routed-experts-in-chunks-of-64-to-256-tokens-084)).
+  - The routed experts' kernels skip the 8-column tiles past a bucket's last column: at 256 tokens a chunk, 59% of
+    the experts' buckets hold 8 columns or fewer.
+  - The experts' down projection fetches an item's rows as one aligned run instead of a run a row, and the next
+    item's first rows cross beside its products.
+
 ## [0.8.3] - 2026-12-07
 
 ### Changed

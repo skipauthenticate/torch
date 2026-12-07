@@ -75,8 +75,9 @@ void check_shape(Type type, int rows, int cols, int columns, uint32_t seed) {
 // Routed experts: `experts` random matrices of `type` (rows x cols), `columns` columns routing k of them each (some
 // experts unrouted, one popular), grouped by expert; every route bitwise gemv_q8 of its expert on its input. For the
 // gate/up shape the input is the column's (gathered by route), for the down shape each route's own (as h is), stored
-// at the route's row through the slots' index.
-void check_experts(Type type, int rows, int cols, bool per_route, int columns, uint32_t seed) {
+// at the route's row through the slots' index. `every`: the list holds every expert, as a layer that waits for no
+// route counts lists them (the unrouted ones' buckets are empty).
+void check_experts(Type type, int rows, int cols, bool per_route, int columns, uint32_t seed, bool every = false) {
     constexpr int kExperts = 12, k = 10;
     const int units = cols / 32, routes = columns * k;
     std::vector<std::vector<uint8_t>> host;
@@ -110,6 +111,11 @@ void check_experts(Type type, int rows, int cols, bool per_route, int columns, u
     DeviceBuffer<unsigned long long> counts(std::vector<unsigned long long>(kExperts, 5));
     DeviceBuffer<uint32_t> stamps(std::vector<uint32_t>(kExperts, 7));
     kernels::expert_buckets(did.get(), routes, k, kExperts, b, 0, pos.get(), counts.get(), stamps.get(), nullptr);
+    if (every) {
+        const int32_t all[kExperts + 1] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, kExperts};
+        TORCH_CUDA_CHECK(cudaMemcpy(b.list, all, sizeof(int32_t) * kExperts, cudaMemcpyHostToDevice));
+        TORCH_CUDA_CHECK(cudaMemcpy(b.n_list, all + kExperts, sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
     DeviceBuffer<uint8_t> columns_memory(kernels::q8_columns_bytes(units, b.slots + 64));
     kernels::Q8Columns xc = kernels::q8_columns_at(columns_memory.get(), units, b.slots + 64);
     xc.columns = b.slots;
@@ -149,7 +155,7 @@ void check_experts(Type type, int rows, int cols, bool per_route, int columns, u
         differ += std::memcmp(&a[i], &g[i], sizeof(float)) != 0;
     const std::string what = "gemm_q8_experts " + std::string(type_info(static_cast<uint32_t>(type))->name) + " " +
                              std::to_string(rows) + "x" + std::to_string(cols) + ", " + std::to_string(routes) +
-                             " routes";
+                             " routes" + (every ? ", every expert" : "");
     std::printf("%-44s %s (%zu of %zu differ)\n", what.c_str(), differ == 0 ? "ok" : "FAIL", differ, a.size());
     CHECK(differ == 0);
     // the buckets against a host count, the route counts and the window stamps
@@ -379,11 +385,16 @@ int main() {
             check_experts(t, 640, 2560, false, 37, 300u);  // gate and up: the columns' inputs
         for (const Type t : {Type::IQ4_NL, Type::Q2_0})
             check_experts(t, 2560, 640, true, 23, 400u);  // down: each route's h
-        // Qwen4-35B-A3B's experts (rows 512, width 2,048) in the formats of its unsloth files
+        // Qwen4-35B-A3B's experts (rows 512, width 2,048) in the formats of its unsloth files; at 1, 5 and 19 columns
+        // the buckets hold about 1, 5 and 19 routes (the popular expert twice that): passes of one to four n-tiles
         for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S, Type::IQ3_XXS})
-            check_experts(t, 512, 2048, false, 37, 310u);
+            for (const int columns : {37, 1, 5, 19})
+                for (const bool every : {false, true})
+                    check_experts(t, 512, 2048, false, columns, 310u, every);
         for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S})
-            check_experts(t, 2048, 512, true, 23, 410u);
+            for (const int columns : {23, 1, 5, 19})
+                for (const bool every : {false, true})
+                    check_experts(t, 2048, 512, true, columns, 410u, every);
         check_bf16(320, 10240, 37, 0.25f, 500u);     // a mixer's down projection, its SiLU
         check_bf16(320, 10240, 70, 0.25f, 501u, 4);  // with its inject rows paired in
         check_bf16(10240, 320, 9, 0.0f, 502u);       // up (the short-row kernel's shape)
