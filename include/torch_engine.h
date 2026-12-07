@@ -80,8 +80,9 @@ typedef struct torch_engine_image {
 typedef struct torch_engine_params {
     uint32_t struct_size; /* sizeof(torch_engine_params) */
     int32_t max_tokens;   /* tokens to generate, at least 1 */
-    int32_t speculative;  /* nonzero enables the draft. TORCH_ENGINE_SPECULATIVE_BUFFERED also checks long copied
-                           * passages, for callers that pass the ABI 3 size; with an older size any nonzero is "on". */
+    int32_t speculative;  /* nonzero enables the draft, and long copied passages for callers that pass the ABI 3
+                           * size (TORCH_ENGINE_SPECULATIVE_BUFFERED is the same as 1); an older size checks short
+                           * ones. */
     int32_t sample;       /* zero: greedy (the argmax); nonzero: sampled with the fields below */
     float temperature;    /* 0 is greedy; penalties still apply */
     int32_t top_k;        /* 0: off */

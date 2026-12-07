@@ -240,9 +240,10 @@ int main(int argc, const char** argv) {
           "cancel from another thread mid-decode (seeded)");
     check(run(e, p1, n1, stable1, &sampled1, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &s1),
           "then the same request = an uncancelled run");
-    /* speculative = 2 is TORCH_ENGINE_SPECULATIVE_BUFFERED (long copied passages) only for ABI 3's params size; an
-     * older caller's 2 means "on": windows of at most 8 tokens and the ids of speculative = 1. 256 tokens, so a long
-     * copy could start (it needs 127 still to generate); a repetition prompt shows the ABI 3 contrast. */
+    /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
+     * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
+     * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 48 copied tokens, then 63 still to
+     * generate); a repetition prompt shows the ABI 3 contrast. */
     torch_engine_params on = params(0, 0, 1), old2 = params(0, 0, TORCH_ENGINE_SPECULATIVE_BUFFERED), new2 = old2;
     on.max_tokens = old2.max_tokens = new2.max_tokens = 256;
     old2.struct_size = offsetof(torch_engine_params, checkpoints);

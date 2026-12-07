@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/sampling/sample.h"
 #include "model/model.h"
 
 using torch::model::Model;
@@ -35,31 +36,48 @@ int main(int argc, char** argv) try {
     for (int i = 0; i < prefix; ++i)
         prompt[static_cast<size_t>(i)] = 100 + i % 61;
     expect(model.prefill(prompt), model.error());
-    std::vector<int32_t> gold{model.argmax(0)};
-    for (int i = 0; i < width + 16; ++i) {
-        expect(model.verify(std::span(gold).last(1)), model.error());
-        gold.push_back(model.argmax(0));
-    }
+    // Two reference sequences, a token at a time: the argmax, and a sampled request's draws (same seed, no penalties;
+    // a temperature far above any request's, so that the draws leave this periodic prompt's argmax).
+    torch::kernels::SamplingParams sampling;
+    sampling.temperature = 100.0f, sampling.seed = 7;
+    sampling.vocab_used = model.config().n_vocab_used;
+    const int32_t first[2] = {model.argmax(0), model.sample(sampling, 0, 1)[0]};
     std::array<int32_t, width> predictions{};
-    for (const int bad : {-1, 1, 79, width - 1}) {
+    std::vector<int32_t> greedy;
+    const torch::kernels::SamplingParams* const modes[] = {nullptr, &sampling};
+    for (const auto* draws : modes) {
+        const auto next = [&](int t) { return draws ? model.sample(*draws, t, 1)[0] : model.argmax(t); };
+        std::vector<int32_t> gold{first[draws != nullptr]};
         model.rewind();
-        expect(model.verify(std::span(gold).first(7)), model.error());
-        model.lend_chunk();
-        std::vector<int32_t> proposal(gold.begin() + 7, gold.begin() + 7 + width);
-        if (bad >= 0)
-            proposal[static_cast<size_t>(bad)] = (proposal[static_cast<size_t>(bad)] + 1) % 10000;
-        expect(model.prefill(proposal, predictions), model.error());
-        expect(model.prefill_end() == prefix, "Checking copied tokens replaced the prompt checkpoint.");
-        const int accepted = bad < 0 ? width : bad;
-        expect(std::equal(predictions.begin(), predictions.begin() + accepted, gold.begin() + 8),
-               "A target prediction differs from single-token generation.");
-        const int fed = 7 + (bad < 0 ? width : 0);
-        expect(model.position() == prefix + fed, "The model kept tokens after a wrong proposal.");
-        expect(model.verify(std::span(gold).subspan(static_cast<size_t>(fed), 8)), model.error());
-        for (int t = 0; t < 8; ++t)
-            expect(model.argmax(t) == gold[static_cast<size_t>(fed + t + 1)], "The next window used incorrect state.");
+        for (int i = 0; i < width + 16; ++i) {
+            expect(model.verify(std::span(gold).last(1)), model.error());
+            gold.push_back(next(0));
+        }
+        if (draws)
+            expect(gold != greedy, "The draws equal the argmax everywhere: the test compares nothing sampled.");
+        greedy = gold;
+        // A chunk of copied tokens keeps the ones before the first wrong token (all without one), as windows would.
+        for (const int bad : {-1, 1, 79, width - 1}) {
+            model.rewind();
+            expect(model.verify(std::span(gold).first(7)), model.error());
+            model.lend_chunk();
+            std::vector<int32_t> proposal(gold.begin() + 7, gold.begin() + 7 + width);
+            if (bad >= 0)
+                proposal[static_cast<size_t>(bad)] = (proposal[static_cast<size_t>(bad)] + 1) % 10000;
+            expect(model.prefill(proposal, predictions, {}, draws), model.error());
+            expect(model.prefill_end() == prefix, "Checking copied tokens replaced the prompt checkpoint.");
+            const int kept = bad < 0 ? width : bad, fed = 7 + kept;
+            expect(std::equal(predictions.begin(), predictions.begin() + kept, gold.begin() + 8),
+                   "A target prediction differs from single-token generation.");
+            expect(model.position() == prefix + fed, "The chunk did not keep the tokens before the wrong one.");
+            expect(model.verify(std::span(gold).subspan(static_cast<size_t>(fed), 8)), model.error());
+            for (int t = 0; t < 8; ++t)
+                expect(next(t) == gold[static_cast<size_t>(fed + t + 1)], "The next window used incorrect state.");
+        }
     }
-    std::puts("The accepted copy and three rejected copies preserved the prompt checkpoint and next-token IDs.");
+    std::puts(
+        "Greedy and sampled: the accepted copy and three cut copies kept the right tokens, the prompt checkpoint "
+        "and the next tokens.");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
