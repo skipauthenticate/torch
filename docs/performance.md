@@ -389,6 +389,33 @@ copies (54.1, 57.1 and 54.7 tok/s per task against 52.1, 52.7 and 51.9). The ste
 67.9 and 75.9 tok/s, against 55.2 and 55.0. The rate is each request's generated tokens over the time from its first
 streamed token to its last, from the client's session log.
 
+#### Long copied passages for every request
+
+Until 0.8.2 only a buffered greedy request that set `torch.long_copy` checked more than seven copied tokens at once,
+and a wrong token cost the whole check. From 0.8.3 every request does, once a passage has given 48 tokens in short
+checks:
+one prefill chunk of 64 positions, then 128, then 256, and a chunk that meets an edit keeps the tokens before it.
+Through `torch_server` on 2026-12-06, streamed, the server's own decode rate, seed 7. Every request's token ids
+equal 0.8.2's, and the two checked against one token at a time equal those:
+
+| UD-Q6_K_XL, tok/s (tokens per window) | 0.8.2 | 0.8.3 |
+| --- | ---: | ---: |
+| Rewrite a 2,300-token Python file with a function renamed, sampled | 117.6 (7.0) | 258.9 (40.6) |
+| The same through a `write_file` tool call, sampled | 113.8 (6.7) | 237.8 (29.8) |
+| The same, greedy | 119.5 (7.0) | 270.9 (39.9) |
+| Add type hints to a 1,100-token file (an edit every few lines), sampled | 105.2 (5.7) | 104.6 (6.2) |
+| Write new code, 500 tokens, sampled | 56.2 (2.0) | 56.2 (2.0) |
+| Think about a file at high effort, 700 tokens, sampled | 45.8 (1.7) | 45.7 (1.7) |
+
+The rewrite takes 12.6 s instead of 23.5 s, its 3.5 s of prompt included. A checked chunk of 64 positions takes about
+0.30 s, one of 128 0.44 s and one of 256 0.63 s (0.68 s when it meets an edit), against 68 ms for a window of 8: 213,
+290 and 400 tokens a second against 118. In the rewrite, 12 chunks gave 2,068 of the 2,354 tokens and two of them met
+an edit, after 223 and 245 tokens. In the type hints, three chunks ran and two met an edit early (46 of 128 tokens,
+28 of 64): each of those cost about 0.1 s more than short checks, which is why the gate doubles after them.
+The routed experts take 0.30 s of a 256-position chunk (2,048 routes a layer over its 256 experts; a 4,096-token prompt
+chunk spends 0.09 s per 256 tokens there): the next thing to speed up for these chunks and for prompt chunks of this
+size.
+
 Tried and dropped: drafts drawn from the draft layer's own distribution with the request's random numbers (an exact
 proposal, and the target's own draw whenever the two distributions are equal: 2,000 of 2,000 seeds in a test, against
 780 for the argmax). On real text it accepted fewer drafts than the argmax (1.63 tokens a window against 1.72 on the

@@ -5,6 +5,23 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-07
+
+### Changed
+
+- Every request with speculation checks long copied passages, up to 256 positions at once, with the same tokens:
+  streamed, sampled and tool-call requests too (0.8.2: buffered greedy text that set `torch.long_copy`). On
+  Qwen4-35B-A3B UD-Q6_K_XL a sampled, streamed request that rewrites a 2,300-token file decodes at 259 tok/s (0.8.2:
+  118), through a tool call at 238 (114), greedy at 271 (120). Requests that copy little or nothing keep their speed
+  ([performance](docs/performance.md#long-copied-passages-for-every-request)).
+  - After 48 copied tokens in short checks, a passage is checked in prefill chunks of 64, 128, then 256 positions. A
+    sampled request's chunk draws every position with the request's seed, as its windows do.
+  - A chunk that meets a wrong token keeps the tokens before it (0.8.2 went back to the state before the chunk and
+    fed them again in short checks). It replays each DeltaNet layer over the kept columns from inputs it holds until
+    the check: 0.24 GiB more memory when prefill chunks are on.
+  - `torch.long_copy` and `TORCH_ENGINE_SPECULATIVE_BUFFERED` are accepted and no longer change anything. Requests
+    with a repetition, presence or frequency penalty keep the short checks.
+
 ## [0.8.2] - 2026-12-05
 
 ### Changed

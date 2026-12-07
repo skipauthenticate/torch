@@ -82,7 +82,7 @@ There is no `/v1/completions`.
 | `reasoning.enabled`, `reasoning.effort` | Another spelling some clients send: `enabled: false` or `effort: "none"` turns thinking off, and an effort maps as `reasoning_effort`'s does; `reasoning_effort` wins when both are given |
 | `chat_template_kwargs.enable_thinking` | true or false; wins over `reasoning_effort` and `reasoning` |
 | `torch.speculative` (extension) | false: decode one token at a time for this request (default: speculative when the server has a draft file; the tokens are the same either way). A speculative request, greedy or sampled, also checks copies of up to 7 tokens of earlier text in its windows; they are verified like drafts, so the tokens are the same |
-| `torch.long_copy` (extension) | Set to `true` to check up to 256 positions at once when the answer copies an earlier passage. The default is `false`. This option applies to buffered greedy text with speculation enabled. Streaming, tools, custom stops, and sampling use short checks. |
+| `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
 | `torch.token_ids` (extension) | true: the answer's token ids in `torch.token_ids` |
 
 The defaults are the model file's recommended sampling (temperature 1.0, top_k 20, top_p 0.95). Thinking is on unless

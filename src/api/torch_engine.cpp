@@ -212,8 +212,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                                            static_cast<PrefixKind>(p->checkpoint_kinds[i]));
         r.spec = p->speculative ? kSpecDrafts : 0;
         r.copy_depth = p->speculative ? model::kMaxColumns - 1 : 0;
-        // Before ABI 3 any nonzero value meant "on"; only ABI 3 callers mean long copied passages by 2
-        if (extended && p->speculative == TORCH_ENGINE_SPECULATIVE_BUFFERED && !p->sample)
+        // Long copied passages, checked up to copy_window_limit() positions at once (the generator decides when), for
+        // every speculative request of an ABI 3 caller: TORCH_ENGINE_SPECULATIVE_BUFFERED no longer differs.
+        if (extended && p->speculative)
             r.copy_depth = std::max(r.copy_depth, e->model->copy_window_limit() - 1);
         r.draft_depth = r.spec;  // without speculation the draft layer only keeps its K/V rows
         r.swaps_after_prompt = e->swaps;

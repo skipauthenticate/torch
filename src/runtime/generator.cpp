@@ -338,15 +338,23 @@ Result Generator::generate(const Request& r, const Observer& o) {
             return policy.more(drafted, prob);
         };
         std::vector<model::Drafted> d = out.variants[0].drafts.back();
-        // Copied passages: a greedy request checks up to copy_depth tokens (wide windows past kMaxColumns), a sampled
-        // one up to kMaxColumns - 1, since its accept step draws every column from one window's logits.
+        // Copied passages: a request checks up to copy_depth tokens (wide windows past kMaxColumns), one with
+        // penalties up to kMaxColumns - 1, since their history counts follow one window's columns.
+        // shortcut: no wide checks with penalties, upgrade when a client sends penalties with long copies
         const int limit = !adaptive  ? r.spec
-                          : r.sample ? std::max(r.spec, std::min(r.copy_depth, model::kMaxColumns - 1))
+                          : counting ? std::max(r.spec, std::min(r.copy_depth, model::kMaxColumns - 1))
                                      : std::max(r.spec, r.copy_depth);
         out.depth_tried.assign(static_cast<size_t>(limit), 0), out.depth_accepted.assign(static_cast<size_t>(limit), 0);
         std::vector<int32_t> win, a(static_cast<size_t>(limit) + 1);
         std::vector<int32_t> copy;  // the next window's copied tokens: a copy, since `sequence` grows meanwhile
-        size_t next_wide = 0;
+        // Wide checks (one chunk of the last token and up to copy_depth copied ones) start once a passage has given
+        // kCopyGate tokens in short windows, at kCopyFirst tokens, and double after each one that is right throughout.
+        // One that meets an edit keeps the tokens before it but costs the whole pass (~0.3 s at 64 columns, ~0.65 s at
+        // 256, on the Orin), so the gate doubles for the rest of the request when that was under half of the pass.
+        constexpr size_t kCopyGate = 48;
+        constexpr int kCopyFirst = 63;
+        size_t run = 0, gate = kCopyGate;  // `run`: tokens the current passage has given, window after window
+        int reach = kCopyFirst;
         // a copied continuation stops before an image's tokens, whose ids no window takes
         const auto text = [](std::span<const int32_t> s) {
             return s.first(
@@ -356,14 +364,16 @@ Result Generator::generate(const Request& r, const Observer& o) {
             const int depth = static_cast<int>(std::min<size_t>(limit, total - sequence.size() - 1));
             const auto short_copy =
                 text(model::matching_continuation(sequence, std::min(depth, model::kMaxColumns - 1)));
-            if (!short_copy.empty() && depth >= 127 && sequence.size() >= next_wide) {
-                const auto passage =
-                    text(model::matching_continuation(sequence, depth, sequence.size() - prompt.size()));
+            if (!short_copy.empty() && depth >= kCopyFirst && run >= gate) {
+                const auto passage = text(
+                    model::matching_continuation(sequence, std::min(depth, reach), sequence.size() - prompt.size()));
                 const auto stop = [&](int32_t id) {
                     return id == static_cast<int32_t>(m_.config().eos_token) ||
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();
                 };
-                if (!passage.empty() && std::none_of(passage.begin(), passage.end(), stop))
+                // a passage that ends sooner goes in short windows: a narrow chunk costs more a token
+                if (passage.size() >= static_cast<size_t>(kCopyFirst) &&
+                    std::none_of(passage.begin(), passage.end(), stop))
                     return passage;
             }
             return short_copy;
@@ -385,18 +395,19 @@ Result Generator::generate(const Request& r, const Observer& o) {
             else
                 for (int j = 0; j < use; ++j)
                     win.push_back(d[static_cast<size_t>(j)].token);
-            const std::vector<int32_t> passage = std::move(copy);
             copy.clear();
             const bool wide = use >= model::kMaxColumns;
             const auto verify_start = Clock::now();
-            if (!(wide ? m_.prefill(win, std::span(a).first(win.size())) : m_.verify(win))) {
+            if (!(wide ? m_.prefill(win, std::span(a).first(win.size()), {}, r.sample ? &params : nullptr)
+                       : m_.verify(win))) {
                 if (!m_.cancelled())
                     throw Error(m_.error());
                 out.cancelled = true;
                 break;
             }
             int n = 1;
-            if (r.sample) {  // accept_drafts: the drafts equal to the drawn tokens, then the first that differs
+            // accept_drafts: the drafts equal to the drawn tokens, then the first that differs
+            if (r.sample && !wide) {
                 const std::vector<int32_t> drawn = m_.sample(params, 0, use + 1);
                 n = static_cast<int>(drawn.size());
                 std::copy(drawn.begin(), drawn.end(), a.begin());
@@ -418,11 +429,14 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 m_.cancel();
             progress();
             out.verified_drafts += use;
-            if (wide && n <= use) {  // the chunk restored its input state after the first mismatch
-                next_wide = sequence.size() + 128;
-                copy.assign(passage.begin(), passage.begin() + (model::kMaxColumns - 1));
-                continue;
+            if (wide) {  // the chunk kept its first n tokens
+                if (m_.position() != p + n)
+                    throw Error("A checked chunk kept other tokens than the generator accepts; this is a bug.");
+                if (n <= use && 2 * n <= use)
+                    gate *= 2;
+                reach = n <= use ? kCopyFirst : std::min(2 * reach + 1, limit);
             }
+            run = used_copy && n == use + 1 ? run + static_cast<size_t>(n) : 0;
             out.window_tokens += n;
             const size_t before = sequence.size();
             sequence.insert(sequence.end(), a.begin(), a.begin() + n);

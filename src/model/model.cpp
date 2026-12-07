@@ -400,6 +400,29 @@ struct Model::Impl {
     // rings. rewind() restores it; snapshot_at is its position, or -1.
     uint8_t* snapshot = nullptr;
     int snapshot_at = -1;
+    // A checked chunk's layer inputs, kept per layer until its check (a plain chunk's layers share one set): every
+    // DeltaNet layer's qkv, alpha and beta, and with sparse attention every attention layer's raw indexer keys.
+    // A check that meets a wrong token replays them over the columns before it (keep_columns).
+    static constexpr int kCopyColumns = 256;  // the widest checked chunk
+    uint8_t* kept = nullptr;
+    std::vector<float*> kept_qkv, kept_alpha, kept_beta, shared_inputs;
+    std::vector<uint16_t*> kept_raw;
+    bool keeping = false;  // the chunk being enqueued is a checked one
+    uint64_t lay_out_kept(uint8_t* base) {
+        DeviceLayout d(base);
+        const size_t N = static_cast<size_t>(std::min(kCopyColumns, chunk_cap));
+        const size_t layers = static_cast<size_t>(cfg.n_layer);
+        kept_qkv.assign(layers, nullptr), kept_alpha = kept_beta = kept_qkv, kept_raw.assign(layers, nullptr);
+        for (size_t l = 0; l < layers; ++l)
+            if (cfg.recurrent(static_cast<int>(l))) {
+                kept_qkv[l] = d.take<float>(N * static_cast<size_t>(cfg.conv_channels()));
+                kept_alpha[l] = d.take<float>(N * static_cast<size_t>(cfg.ssm_v_heads));
+                kept_beta[l] = d.take<float>(N * static_cast<size_t>(cfg.ssm_v_heads));
+            } else if (sparse_attention(cfg, context)) {
+                kept_raw[l] = d.take<uint16_t>(N * kernels::kIndexDim);
+            }
+        return d.used();
+    }
     std::array<cudaEvent_t, kTableRing> table_copied{};  // after a ring entry's copies
     int table_next = 0;
     // Wide chunks read their layers' non-resident experts ahead (runtime/prefill_reads.h): per layer, its passes'
@@ -600,6 +623,8 @@ struct Model::Impl {
                 reservations.push_back({"prefill expert reads ahead (2 x " + std::to_string(o.prefill_staging) + ")",
                                         runtime::PrefillReads::bytes(cfg, file, o.prefill_staging)});
             reservations.push_back({"session state after a prefill (sessions)", snapshot_bytes()});
+            if (!o.logits && !o.fast_prefill)  // the requests that check copied passages (copy_window_limit)
+                reservations.push_back({"a checked copy's layer inputs", lay_out_kept(nullptr)});
         }
         for (const Reservation& r : o.reserve) {
             reservations.push_back(r);
@@ -670,6 +695,12 @@ struct Model::Impl {
             kernels::upload_gemm_tables();
             TORCH_CUDA_CHECK(cudaMalloc(&d, snapshot_bytes()));
             snapshot = static_cast<uint8_t*>(d);
+            shared_inputs = {chunk.win_qkv[0], chunk.win_alpha[0], chunk.win_beta[0]};
+            if (!o.logits && !o.fast_prefill) {
+                TORCH_CUDA_CHECK(cudaMalloc(&d, lay_out_kept(nullptr)));
+                kept = static_cast<uint8_t*>(d);
+                lay_out_kept(kept);
+            }
             TORCH_CUDA_CHECK(cudaHostAlloc(&h, sizeof(int32_t) * static_cast<size_t>(cfg.n_layer * cfg.n_expert),
                                            cudaHostAllocDefault));
             layer_counts = static_cast<int32_t*>(h);
@@ -964,6 +995,8 @@ struct Model::Impl {
             cudaFreeHost(chunk_host);
         if (snapshot)
             cudaFree(snapshot);
+        if (kept)
+            cudaFree(kept);
         if (layer_counts)
             cudaFreeHost(layer_counts);
         if (mrope)
@@ -1276,6 +1309,10 @@ struct Model::Impl {
                                              cfg.n_rot, cfg.rope_base, cfg.eps, columns, stream, mrope);
                 kernels::index_pool_chunk(c.idx_ring[l], c.idx_raw, L.idx_k_norm, c.idx_pool[l], c.pos, cfg.n_rot,
                                           cfg.rope_base, cfg.eps, columns, stream, mrope);
+                if (keeping)
+                    TORCH_CUDA_CHECK(cudaMemcpyAsync(
+                        kept_raw[l], c.idx_raw, sizeof(uint16_t) * static_cast<size_t>(columns) * kernels::kIndexDim,
+                        cudaMemcpyDeviceToDevice, stream));
             }
             groups(
                 columns,
@@ -1818,7 +1855,7 @@ struct Model::Impl {
     // kMaxColumns gives. The chunk is kept whole: each DeltaNet layer commits its convolution history right after it,
     // the PLE ring at the end. Prompt processing scores the last column. A copied passage needs scores at every column.
     void prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions,
-                 std::span<const float* const> rows = {}) {
+                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr) {
         const auto start = Clock::now();
         if (dstage_times && std::any_of(dstage_windows.begin(), dstage_windows.end(), [](int w) { return w > 0; }))
             report_windows();  // the windows of the previous request
@@ -1841,6 +1878,9 @@ struct Model::Impl {
         const bool checking = !predictions.empty();
         if (checking && (predictions.size() != tokens.size() || n > copy_window_limit()))
             throw Error("The copy window exceeds the prompt workspace.");
+        if (draws && (!checking || draws->repetition_penalty != 1.0f || draws->presence_penalty != 0.0f ||
+                      draws->frequency_penalty != 0.0f))
+            throw Error("A chunk draws only checked positions, without penalties.");
         std::vector<kernels::ArgmaxResult> scores(predictions.size());
         if (window_open)
             commit(window);
@@ -1880,16 +1920,24 @@ struct Model::Impl {
                window_start + static_cast<size_t>(n) > static_cast<size_t>(lend_mark))
             unlend();  // the chunk writes K/V rows at or past the lend mark
         plan_reads(n);
+        keeping = checking;  // copy_window_limit() is 0 without the kept buffers
+        for (size_t l = 0; l < chunk.win_qkv.size(); ++l) {
+            chunk.win_qkv[l] = keeping && kept_qkv[l] ? kept_qkv[l] : shared_inputs[0];
+            chunk.win_alpha[l] = keeping && kept_alpha[l] ? kept_alpha[l] : shared_inputs[1];
+            chunk.win_beta[l] = keeping && kept_beta[l] ? kept_beta[l] : shared_inputs[2];
+        }
         prefilling = true;
         try {
             enqueue_chunk(n, scores);
         } catch (...) {
+            keeping = false;
             prefilling = false, ops = &cols[0], b = cols[0];
             if (chunk_ple_read.valid())
                 chunk_ple_read.wait();  // its thread writes chunk_ple
             throw;
         }
         prefilling = false, ops = &cols[0], b = cols[0];
+        keeping = false;
         const auto gpu_start = Clock::now();
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
@@ -1915,12 +1963,31 @@ struct Model::Impl {
         if (checking) {
             std::transform(scores.begin(), scores.end(), predictions.begin(),
                            [](const auto& best) { return best.index; });
-            const bool match = std::equal(tokens.begin() + 1, tokens.end(), predictions.begin());
-            if (dstage_times)
-                std::fprintf(stderr, "Copied passage of %d positions at %zu: %s\n", n, window_start,
-                             match ? "accepted" : "rejected");
-            if (!match)
+            // A sampled request: each column's own draw, at the position after its token (sample()'s), from the
+            // chunk's logits, kMaxColumns at a time through the windows' scratch and mapped ints.
+            int32_t *in = sampling_host + cfg.n_vocab, *dev = sampling_device + cfg.n_vocab;
+            for (int g = 0; draws && g < n; g += kMaxColumns) {
+                const int count = std::min(kMaxColumns, n - g);
+                std::copy_n(tokens.begin() + g + 1, count - 1, in);  // the group's later inputs (read, not counted)
+                in[kMaxColumns] = static_cast<int32_t>(window_start) + g + 1;
+                kernels::sample_columns(chunk.xn + static_cast<size_t>(g) * cfg.n_vocab, cfg.n_vocab, count, nullptr,
+                                        dev, *draws, dev + kMaxColumns, cols[0].sample_scratch, dev + kMaxColumns + 1,
+                                        stream);
+                TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));  // the next group rewrites the mapped ints
+                std::copy_n(in + kMaxColumns + 1, count, predictions.begin() + g);
+            }
+            TORCH_CUDA_CHECK(cudaGetLastError());
+            // The copied tokens that are right: the columns before the first wrong one stay (keep_columns).
+            const int right = static_cast<int>(
+                std::mismatch(tokens.begin() + 1, tokens.end(), predictions.begin()).first - tokens.begin() - 1);
+            const bool match = right == n - 1;
+            if (!match) {
                 restore_state(undo, window_start);
+                keep_columns(tokens.first(static_cast<size_t>(right) + 1));
+            }
+            if (dstage_times)
+                std::fprintf(stderr, "Copied passage of %d positions at %zu: %d right, %.0f ms\n", n, window_start,
+                             right, ms(Clock::now() - start));
         } else
             take_snapshot();
         times.total += ms(Clock::now() - start);
@@ -1954,7 +2021,7 @@ struct Model::Impl {
     }
 
     int copy_window_limit() const noexcept {
-        if (!chunk_cap || fast_prefill || want_logits)
+        if (!chunk_cap || fast_prefill || want_logits || !kept)
             return 0;
         const uint64_t per_residual = sizeof(float) * static_cast<uint64_t>(cfg.hc) * cfg.n_embd;
         const uint64_t undo_cols = (snapshot_bytes() + per_residual - 1) / per_residual;
@@ -1962,8 +2029,8 @@ struct Model::Impl {
                                    sizeof(kernels::ArgmaxResult) * (kernels::kArgmaxBlocks + 1);
         if (undo_cols >= static_cast<uint64_t>(chunk_cap))
             return 0;
-        return static_cast<int>(std::min(
-            {uint64_t{256}, static_cast<uint64_t>(chunk_cap) - undo_cols, chunk.head_scratch_bytes / per_score}));
+        return static_cast<int>(std::min({uint64_t{kCopyColumns}, static_cast<uint64_t>(chunk_cap) - undo_cols,
+                                          chunk.head_scratch_bytes / per_score}));
     }
 
     uint64_t snapshot_bytes() const {
@@ -2006,6 +2073,37 @@ struct Model::Impl {
         if (snapshot_at < 0)
             throw Error("There is no prefill to go back to; start a new sequence.");
         restore_state(snapshot, static_cast<size_t>(snapshot_at));
+    }
+
+    // After restore_state() took a checked chunk back: the state after its first columns only. Every DeltaNet layer's
+    // convolution and recurrence run again over its kept inputs, from the state before the chunk (the chunk's own
+    // kernels and order, so bitwise the state a chunk of these tokens leaves), each attention layer pools its kept
+    // raw keys again (the ring's last 16), and the PLE ring takes the columns. K/V rows and pooled keys past them are
+    // written again before they are read.
+    void keep_columns(std::span<const int32_t> tokens) {
+        const int n = static_cast<int>(tokens.size());
+        const int DS = cfg.ssm_head_dim, QK = cfg.ssm_k_heads * DS, HV = cfg.ssm_v_heads, CC = cfg.conv_channels();
+        float* conv = chunk.win_conv[0];  // the chunk's scratch: its scores have been read
+        for (int il = 0; il < cfg.n_layer; ++il) {
+            const size_t l = static_cast<size_t>(il);
+            const Layer& L = weights->layers[l];
+            if (L.recurrent) {
+                kernels::conv_silu_l2_window(chunk.conv_state[l], kept_qkv[l], L.conv, conv, CC, 2 * QK, cfg.eps, n,
+                                             stream);
+                kernels::gdn_window(state_in(l), state_out(l), conv, conv + QK, conv + 2 * QK, CC, kept_alpha[l],
+                                    kept_beta[l], L.dt_bias, L.a, nullptr, chunk.o, cfg.ssm_k_heads, HV,
+                                    1.0f / std::sqrt(static_cast<float>(DS)), n, stream);
+                kernels::conv_commit(chunk.conv_state[l], kept_qkv[l], CC, n, stream);
+            } else if (kept_raw[l]) {
+                kernels::index_pool_chunk(chunk.idx_ring[l], kept_raw[l], L.idx_k_norm, chunk.idx_pool[l], chunk.pos,
+                                          cfg.n_rot, cfg.rope_base, cfg.eps, n, stream, mrope);
+            }
+        }
+        kernels::ple_commit(chunk.ple_history, chunk.ple_x, cfg.hc * cfg.n_embd, chunk.pos, n, stream);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaGetLastError());
+        parity ^= 1;  // as after a chunk: the states are in state_out
+        history.insert(history.end(), tokens.begin(), tokens.end());
     }
 
     void restore_state(uint8_t* storage, size_t at) {
@@ -2258,15 +2356,15 @@ bool Model::verify(std::span<const int32_t> tokens) noexcept {
     }
 }
 
-bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions,
-                    std::span<const float* const> rows) noexcept {
+bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions, std::span<const float* const> rows,
+                    const kernels::SamplingParams* draws) noexcept {
     if ((impl_->cancelled = impl_->cancel_requested.exchange(false))) {
         impl_->error = "The request was cancelled between windows.";
         return false;
     }
     try {
         impl_->error.clear();
-        impl_->prefill(tokens, predictions, rows);
+        impl_->prefill(tokens, predictions, rows, draws);
         return true;
     } catch (const std::exception& e) {
         impl_->error = e.what();
