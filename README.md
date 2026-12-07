@@ -21,6 +21,12 @@ offline LLM at the edge. Every CUDA
 kernel and default is tuned for this one device, and the output is exactly what the GGUF model file computes:
 speculative decoding changes the speed, never the tokens.
 
+<p align="center">
+  <img src="docs/images/demo.gif" width="760" alt="A Python answer streaming from Torch on a Jetson AGX Orin: 767 tokens at 75.0 tokens per second, 10.6 seconds from request to last token">
+</p>
+<p align="center"><sub>Real time: Qwen4-35B-A3B UD-Q6_K_XL on a Jetson AGX Orin 64 GB, streamed through Torch 0.8.5's OpenAI-compatible
+server (greedy, thinking off). 767 tokens at 75.0 tok/s; the prompt took 0.4 s.</sub></p>
+
 ## Speed
 
 Tokens per second on a Jetson AGX Orin 64 GB with the full 262K context:
