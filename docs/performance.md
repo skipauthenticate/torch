@@ -304,6 +304,14 @@ server reads it (in a separate session the same day, one generated token): 5.6 s
 and repetition by default, 5.5 and 5.6 s with `--fast-prefill` (medians of three; 733 and 747 tokens/s at best).
 Without the draft layer it takes 0.2-0.3 s less.
 
+Torch 0.8.4 on the same prompts (2026-12-07, the release build): decode 54.2 tok/s on code review, 54.0 on prose and
+120.0 on repetition (medians; 52.25 to 120.42 over the nine requests; a second run gave 53.97, 53.65 and 120.93),
+38.5 tok/s one token at a time. Every request generated the same ids as 0.7.0, with speculation on and off. The prompt
+takes 5.6 s on code review, 5.7 s on prose and 5.7 to 5.8 s on repetition by default, 5.4 and 5.5 s with
+`--fast-prefill` (medians of three, two runs each; 733 and 761 tokens/s at best). `torch run` checks at most 5 copied
+tokens a window with these options. The server checks 7, and since 0.8.3 up to 256 at once
+([long copied passages](#long-copied-passages-for-every-request)), which these figures leave out.
+
 Torch 0.6.0 on the same prompts: decode 51.5, 51.3 and 109.4 tok/s (48.3 to 109.5 over the nine requests), 36.4 tok/s
 one token at a time; the prompt in 7.0 s on code review and 8.0 s on prose and repetition, 6.8 and 7.8 s with
 `--fast-prefill` (587 and 604 tokens/s at best). Of the 1.4 to 2.2 s that 0.7.0 saves on a prompt, 1.0 s is each
