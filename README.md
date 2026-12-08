@@ -33,7 +33,7 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **62.4** | **61.4** | **123.5** | **733** | **761** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **62.6** | **61.3** | **123.9** | **733** | **761** |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 36.9 | 33.2 | 70.2 | 304 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
@@ -42,7 +42,7 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 like; repetition shows the most the draft layer can add. An answer that copies a passage of its prompt goes faster
 still: rewriting a 2,300-token file runs at 277 tok/s through the server
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.4). Qwen4-35B-A3B is
-measured with Torch 0.8.5 (its prompts with 0.8.4), Qwen3.8-Flash-Next with Torch 0.5.0.
+measured with Torch 0.8.5, Qwen3.8-Flash-Next with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
 ## Install
