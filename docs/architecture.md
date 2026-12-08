@@ -173,6 +173,15 @@ sums each column's ten experts in its own rank order, so a column's result never
 its experts. The file needs six expert kernels, each specialised at compile time: gate/up for IQ2_S, IQ3_XXS, IQ3_S
 and IQ4_XS, down for IQ4_NL and Q2_0 [file].
 
+Qwen4-35B-A3B's windows (Q6_K or Q8_0 experts, Q8_0 shared expert) run the block's matrices in two launches
+(`moe_gate_up`, `moe_down`): the window's unique experts' and the shared expert's gate and up rows in one, their down rows and the
+combine in the other. A warp reads a tile of rows with 16-byte loads into registers and decodes it from shared memory,
+once for every column that routed it, while the next tile loads: 155-190 GB/s, where the per-unit loads of the window
+kernels reach 110-150. Each row of each column is still the canonical sum, so the outputs are bitwise the separate
+launches'. Measured with synthetic weights (one layer's block, router to combine, us at 1, 2, 4 and 8 columns): 165,
+236, 357 and 549 against 194, 292, 428 and 695; with Q8_0 experts (UD-Q8_K_XL) 197, 297, 424 and 638 against 216, 329,
+516 and 859.
+
 ### 4. Fused hyper-connection mixers
 
 A hyper-connection mixer is norm, low-rank down projection, activation, up projection and a stream update: five
@@ -181,6 +190,14 @@ block takes a phase-2 item only after the phase-1 counter is complete, and items
 so waiting cannot deadlock and no cooperative launch is needed. The reason is launch count and per-column compute, not
 bandwidth: the 97 mixers move 1.29 GB per window [file], 8.3 ms at 155 GB/s [M2], and five launches each would be ~485
 launches per window, 2.5-5 ms of launch overhead alone [est].
+
+Qwen4-35B-A3B's Q8_0 mixers take three launches in a decode window: the combine and norm, which also writes xn's Q8
+blocks (each thread loads its weights with its inputs: issued after the xn stores, every weight load waited a round
+trip, 7.7 against 3.4 us); the down and merged inject rows, every column in one pass from activations staged in shared
+memory once a block (read per unit from L2, more than four columns took the rows twice); and the up rows with the
+collapse, whose xn values load first. Each output is bitwise the separate launches'. A window's 81 mixes with synthetic
+weights, us a mix at 1, 2, 4, 6 and 8 columns: 37, 39, 44, 50 and 57 against 41, 43, 51, 68 and 76. One launch a mix
+with grid barriers was no faster: the loads a phase waits for queue behind the rows the SMs stream.
 
 ### 5. DeltaNet: two state buffers, commit after accept, replay by the same kernel
 
@@ -238,6 +255,12 @@ ms. The host's work per token is the embedding row, the PLE rows, one graph laun
     prompts, by frequency, then the rest by id. Measured [M8]: against 40,960 rows, depth-1 acceptance on the
     code-review benchmark's answers rose from 79.8% to 83.8% for +0.55 ms a draft step.
   - Its passes run as CUDA graphs, one per extend width and one per depth step.
+  - A step reads about 150 MB at position 4,150: the head's rows 69 MB, attention 38, experts 31, the mixers and the
+    input 22. It runs the trunk's fused launches (each mixer's two Q8_0 launches, q, k and v in one, the router and the
+    shared gate in one, `moe_gate_up` and `moe_down` on its Q8_0 experts), and its Q6_K head rows are re-laid at load so
+    that a 32-value unit is three aligned loads (`gemv_q6k_planar`: 178 against 163 GB/s). Every output is bitwise the
+    separate launches'. Measured with synthetic weights at position 4,150: a step takes 1,085 us on the GPU against
+    1,196, and 1,109 against 1,227 us with the host's wait and next launch.
   - Measured [M4]: one RMS per stream accepted 89.6% at depth 1 against 86.0% for one RMS over all four. The 40,960
     rows lost 0.02 accepted drafts of 3 against the full head, and cut a draft step from 4.8 to 2.1 ms (eager).
 - **The window policy** chooses how many drafts a window verifies. It picks the d that maximises expected tokens per
@@ -388,7 +411,10 @@ output and chunk size is free to follow memory. Per stage:
 - **DeltaNet**: the window recurrence over all columns in one launch, state in registers, the next column's inputs
   loaded during the current one.
 - **Attention**: all K/V rows, raw indexer keys and pooled keys first; then scores, selection and attention over each
-  column's cells in batches of 128 columns (decision 10).
+  column's cells in batches of an eighth of the chunk, at least 128 columns (decision 10). With 8 query heads per KV
+  head (Qwen4-35B-A3B) a block takes one column and KV head whole: it keeps every 128-cell chunk's softmax weights in
+  shared memory and merges the chunks itself, so nothing goes through device memory between them. A window splits the
+  chunks over blocks and merges them in a second launch. Both give the same bits.
 - **The head** runs for the chunk's last column only. The draft layer's K/V-only pass reads the chunk's residuals 8
   columns at a time.
 

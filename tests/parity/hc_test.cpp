@@ -71,7 +71,8 @@ void check_combine() {
     CHECK(test::report("hc_combine", test::worst_relative(dres.download(), want, mag), kTolerance));
 }
 
-// hc_combine_norm must equal hc_combine followed by rms_norm bit for bit (the model relies on it).
+// hc_combine_norm must equal hc_combine followed by rms_norm bit for bit (the model relies on it), and its Q8 blocks
+// those quantize_q8 makes of xn.
 void check_combine_norm() {
     const std::vector<float> res = test::random_floats(static_cast<size_t>(kHc) * kN, -2, 2, 8);
     const std::vector<float> out = test::random_floats(kN, -2, 2, 9);
@@ -81,8 +82,13 @@ void check_combine_norm() {
     DeviceBuffer<float> r1(res), r2(res), dout(out), dinject(inject), dw(w), x1(res.size()), x2(res.size());
     kernels::hc_combine(r1.get(), dout.get(), dinject.get(), kN, kHc, nullptr);
     kernels::rms_norm(r1.get(), kN, dw.get(), kN, nullptr, 0, x1.get(), kN, kN, kHc, kEps, nullptr);
-    kernels::hc_combine_norm(r2.get(), dout.get(), dinject.get(), dw.get(), x2.get(), kN, kHc, kEps, nullptr);
-    const bool same = r1.download() == r2.download() && x1.download() == x2.download();
+    DeviceBuffer<kernels::BlockQ8> q1(res.size() / 32), q2(res.size() / 32);
+    kernels::quantize_q8(x1.get(), static_cast<int64_t>(res.size()), q1.get(), nullptr);
+    kernels::hc_combine_norm(r2.get(), dout.get(), dinject.get(), dw.get(), x2.get(), kN, kHc, kEps, nullptr, 1,
+                             q2.get());
+    const std::vector<kernels::BlockQ8> a = q1.download(), b = q2.download();
+    const bool same = r1.download() == r2.download() && x1.download() == x2.download() &&
+                      std::memcmp(a.data(), b.data(), a.size() * sizeof(kernels::BlockQ8)) == 0;
     CHECK(same);
     std::printf("%-40s %s\n", "hc_combine_norm = combine + rms_norm", same ? "ok" : "FAIL");
 }
@@ -106,11 +112,13 @@ void check_columns() {
     DeviceBuffer<kernels::BlockQ8> dq8(kT * kN / 32);
     kernels::hc_collapse(dxn.get(), dgate.get(), dmixed.get(), dq8.get(), kN, kHc, nullptr, kT);
     kernels::hc_combine(dres.get(), dout.get(), dinject.get(), kN, kHc, nullptr, kT);
-    kernels::hc_combine_norm(dres2.get(), dout.get(), dinject.get(), dw.get(), dxn2.get(), kN, kHc, 1e-6f, nullptr, kT);
+    DeviceBuffer<kernels::BlockQ8> dq8n(kT * HCD / 32);
+    kernels::hc_combine_norm(dres2.get(), dout.get(), dinject.get(), dw.get(), dxn2.get(), kN, kHc, 1e-6f, nullptr, kT,
+                             dq8n.get());
     kernels::hc_broadcast(dx.get(), dbroad.get(), kN, kHc, nullptr, kT);
     const std::vector<float> mixed = dmixed.download(), res_c = dres.download(), res_n = dres2.download(),
                              xn_n = dxn2.download(), broad = dbroad.download();
-    const std::vector<kernels::BlockQ8> q8 = dq8.download();
+    const std::vector<kernels::BlockQ8> q8 = dq8.download(), q8n = dq8n.download();
     for (int t = 0; t < kT; ++t) {  // one column at a time
         const auto part = [&](const std::vector<float>& v, size_t n) {
             return std::vector<float>(v.begin() + static_cast<std::ptrdiff_t>(t * n),
@@ -119,16 +127,18 @@ void check_columns() {
         DeviceBuffer<float> cxn(part(xn, HCD)), cgate(part(gate, HCD)), cmixed(kN), cres(part(res, HCD)),
             cres2(part(res, HCD)), cout(part(out, kN)), cinject(part(inject, kHc)), cxn2(HCD), cx(part(x, kN)),
             cbroad(HCD);
-        DeviceBuffer<kernels::BlockQ8> cq8(kN / 32);
+        DeviceBuffer<kernels::BlockQ8> cq8(kN / 32), cq8n(HCD / 32);
         kernels::hc_collapse(cxn.get(), cgate.get(), cmixed.get(), cq8.get(), kN, kHc, nullptr);
         kernels::hc_combine(cres.get(), cout.get(), cinject.get(), kN, kHc, nullptr);
-        kernels::hc_combine_norm(cres2.get(), cout.get(), cinject.get(), dw.get(), cxn2.get(), kN, kHc, 1e-6f, nullptr);
+        kernels::hc_combine_norm(cres2.get(), cout.get(), cinject.get(), dw.get(), cxn2.get(), kN, kHc, 1e-6f, nullptr,
+                                 1, cq8n.get());
         kernels::hc_broadcast(cx.get(), cbroad.get(), kN, kHc, nullptr);
         same = same && cmixed.download() == part(mixed, kN) && cres.download() == part(res_c, HCD) &&
                cres2.download() == part(res_n, HCD) && cxn2.download() == part(xn_n, HCD) &&
                cbroad.download() == part(broad, HCD);
-        const std::vector<kernels::BlockQ8> one = cq8.download();
-        same = same && std::memcmp(one.data(), q8.data() + t * (kN / 32), one.size() * sizeof(kernels::BlockQ8)) == 0;
+        const std::vector<kernels::BlockQ8> one = cq8.download(), one_n = cq8n.download();
+        same = same && std::memcmp(one.data(), q8.data() + t * (kN / 32), one.size() * sizeof(kernels::BlockQ8)) == 0 &&
+               std::memcmp(one_n.data(), q8n.data() + t * (HCD / 32), one_n.size() * sizeof(kernels::BlockQ8)) == 0;
     }
     CHECK(same);
     std::printf("%-40s %s\n", "5 columns = 5 one-column launches", same ? "ok" : "FAIL");

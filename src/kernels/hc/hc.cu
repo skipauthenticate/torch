@@ -49,25 +49,30 @@ constexpr int kNormThreads = 256;
 
 constexpr int kMaxPerThread = 16;  // n <= 4,096
 
-// One block per stream (blockIdx.x) and column (blockIdx.y). A thread loads all its elements before it sums them, in
-// the same order, so its loads are in flight together instead of one after another.
+// One block per stream (blockIdx.x) and column (blockIdx.y), kPer values a thread (8 up to n = 2,048, else 16). A
+// thread loads all its elements and their weights before it sums them, in the same order, so its loads are in flight
+// together instead of one after another (behind the xn stores each weight load would wait a round trip: 7.7 against
+// 3.4 us at one column). With q8, warp w's values j are xn's block (base + 256 j) / 32 + w, quantized 8 at a time.
+template <int kPer>
 __global__ void __launch_bounds__(kNormThreads)
     hc_combine_norm_kernel(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                           float eps) {
+                           float eps, BlockQ8* q8) {
     const int64_t t = blockIdx.y;
     res += t * hc * n, xn += t * hc * n, out += t * n, inject += t * hc;
     const int64_t base = int64_t{blockIdx.x} * n;  // the stream, in the column and in the weight
     const float g = 2.0f * sigmoid(inject[blockIdx.x] * (1.0f / static_cast<float>(hc)));
-    float v[kMaxPerThread];
+    float v[kPer], wv[kPer];
 #pragma unroll
-    for (int j = 0; j < kMaxPerThread; ++j) {
+    for (int j = 0; j < kPer; ++j) {
         const int i = threadIdx.x + j * kNormThreads;
-        if (i < n)
+        if (i < n) {
             v[j] = res[base + i] + out[i] * g;
+            wv[j] = w[base + i];
+        }
     }
     float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kMaxPerThread; ++j) {
+    for (int j = 0; j < kPer; ++j) {
         const int i = threadIdx.x + j * kNormThreads;
         if (i < n) {
             res[base + i] = v[j];
@@ -76,11 +81,22 @@ __global__ void __launch_bounds__(kNormThreads)
     }
     sum = block_sum(sum);
     const float scale = rsqrtf(sum / static_cast<float>(n) + eps);
+    float y[kPer] = {};
 #pragma unroll
-    for (int j = 0; j < kMaxPerThread; ++j) {
+    for (int j = 0; j < kPer; ++j) {
         const int i = threadIdx.x + j * kNormThreads;
         if (i < n)
-            xn[base + i] = v[j] * scale * w[base + i];
+            xn[base + i] = y[j] = v[j] * scale * wv[j];
+    }
+    if (q8 != nullptr) {  // whole warps (n % 32 == 0): this warp's values j < its count
+        const int first = static_cast<int>(threadIdx.x) / kWarp * kWarp;
+        const int count = (n - first + kNormThreads - 1) / kNormThreads;
+        BlockQ8* const out = q8 + (t * hc * n + base + first) / 32;
+        constexpr int kStride = kNormThreads / kWarp;
+        quantize_q8_blocks<8>(y, out, kStride, count);
+        if constexpr (kPer > 8)
+            if (count > 8)
+                quantize_q8_blocks<8, 8>(y, out + 8 * kStride, kStride, count - 8);
     }
 }
 
@@ -106,8 +122,9 @@ void hc_collapse(const float* xn, const float* gate, float* mixed, BlockQ8* q8, 
 }
 
 void hc_combine_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                     float eps, cudaStream_t stream, int columns) {
-    hc_combine_norm_kernel<<<dim3(hc, columns), kNormThreads, 0, stream>>>(res, out, inject, w, xn, n, hc, eps);
+                     float eps, cudaStream_t stream, int columns, BlockQ8* q8) {
+    const auto kernel = n <= 8 * kNormThreads ? hc_combine_norm_kernel<8> : hc_combine_norm_kernel<kMaxPerThread>;
+    kernel<<<dim3(hc, columns), kNormThreads, 0, stream>>>(res, out, inject, w, xn, n, hc, eps, q8);
 }
 
 void hc_combine(float* res, const float* out, const float* inject, int n, int hc, cudaStream_t stream, int columns) {

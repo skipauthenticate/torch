@@ -9,18 +9,41 @@
 
 namespace torch::kernels {
 
+// Blocks out[k * stride] for k < count, called by all 32 lanes of a warp; lane l holds value l of block k in
+// v[kFirst + k], k < kBlocks. The blocks' warp reductions are interleaved, so their latencies overlap.
+template <int kBlocks, int kFirst = 0, int kN>
+__device__ __forceinline__ void quantize_q8_blocks(const float (&v)[kN], BlockQ8* out, int stride,
+                                                   int count = kBlocks) {
+    static_assert(kFirst + kBlocks <= kN, "blocks past the values");
+    const int lane = threadIdx.x % kWarp;
+    float amax[kBlocks];
+#pragma unroll
+    for (int k = 0; k < kBlocks; ++k)
+        amax[k] = fabsf(v[kFirst + k]);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)  // warp_max
+#pragma unroll
+        for (int k = 0; k < kBlocks; ++k)
+            amax[k] = fmaxf(amax[k], __shfl_xor_sync(0xffffffffu, amax[k], offset));
+#pragma unroll
+    for (int k = 0; k < kBlocks; ++k) {
+        const float d = amax[k] / 127.0f;
+        const int q = amax[k] == 0.0f ? 0 : static_cast<int>(roundf(v[kFirst + k] / d));
+        const int sum = __reduce_add_sync(0xffffffffu, q);
+        if (k < count) {
+            out[k * stride].q[lane] = static_cast<int8_t>(q);
+            if (lane == 0) {
+                out[k * stride].d = __half_as_ushort(__float2half_rn(d));
+                out[k * stride].sum = static_cast<int16_t>(sum);
+            }
+        }
+    }
+}
+
 // Called by all 32 lanes of a warp; lane l holds value l of the block.
 __device__ __forceinline__ void quantize_q8_block(float v, BlockQ8* out) {
-    const int lane = threadIdx.x % kWarp;
-    const float amax = warp_max(fabsf(v));
-    const float d = amax / 127.0f;
-    const int q = amax == 0.0f ? 0 : static_cast<int>(roundf(v / d));
-    out->q[lane] = static_cast<int8_t>(q);
-    const int sum = __reduce_add_sync(0xffffffffu, q);
-    if (lane == 0) {
-        out->d = __half_as_ushort(__float2half_rn(d));
-        out->sum = static_cast<int16_t>(sum);
-    }
+    const float one[1] = {v};
+    quantize_q8_blocks<1>(one, out, 0);
 }
 
 }  // namespace torch::kernels
