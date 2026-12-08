@@ -759,6 +759,9 @@ int main() {
         for (Type t : {Type::IQ4_NL, Type::Q2_0})
             check_down_window(t, 37, 640);  // routed down: rows of 640
         check_down_window(Type::IQ4_NL, 2560, 640);
+        // Qwen4-35B-A3B UD-Q8_K_XL's routed experts in Q8_0: window columns bitwise the one-column launch
+        check_experts_window(Type::Q8_0, 37, 2048);
+        check_down_window(Type::Q8_0, 37, 512);
         // Qwen4-35B-A3B's routed experts in Q6_K: gate and up rows of 2,048 values (64 units) and down rows of 512 (16
         // units), which the window kernels decode a half block a lane
         check_columns(Type::Q6_K, 37, 2048);
