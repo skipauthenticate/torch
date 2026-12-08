@@ -154,12 +154,12 @@ __global__ void __launch_bounds__(kThreads) gemv_q8_direct_kernel(Q8Args a) {
     const uint8_t* up = kSwiglu ? a.up_table[slot] + offset : nullptr;
     const BlockQ8* xs = a.x + slot * a.x_stride;
     float acc = 0.0f, acc_up = 0.0f;
-    for (int u = lane; u < a.units; u += kWarp) {
-        const Act x = act_of<T>(xs[u]);
-        acc += dot_unit<T>(gate, u, x, nullptr);
-        if constexpr (kSwiglu)
-            acc_up += dot_unit<T>(up, u, x, nullptr);
-    }
+    for (int u = lane; u < a.units; u += kWarp)
+        acc += dot_unit<T>(gate, u, act_of<T>(xs[u]), nullptr);
+    // The up rows in a loop of their own, as the gate rows: in one loop with them the compiler fused the gate sums'
+    // multiply-adds but not the up sums', which then differed from gemv_q8_group and the window kernels.
+    for (int u = lane; kSwiglu && u < a.units; u += kWarp)
+        acc_up += dot_unit<T>(up, u, act_of<T>(xs[u]), nullptr);
     const float sum = warp_sum(acc);
     const float sum_up = kSwiglu ? warp_sum(acc_up) : 0.0f;
     if (lane == 0)
