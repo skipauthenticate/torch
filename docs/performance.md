@@ -508,6 +508,78 @@ The updated layer alone, with 0.8.4's policy, gave 56.9, 51.5 and 122.2 sampled 
 sampled window drafts more now (3.7 ms of drafting on average against 1.9) and verifies more (3.35 drafts against
 2.48, the repetition prompts included).
 
+#### Faster prompts and decoding (0.8.6)
+
+0.8.6 takes less time in the prompt's Q8_0 matrices, routed experts and attention, and in decoding's experts, mixers
+and draft layer. Every output stays bitwise what it was: the logits of the 4,107-token code review prompt and 16
+generated tokens are byte-identical to 0.8.5's, and the parity tests check each new path against the one it replaces.
+
+Prompts:
+
+- The Q8_0 matrices of rows of 2,048, 4,096 and 8,192 values (the attention and DeltaNet projections, the shared
+  expert and the mixers' down projections) take items of 64 rows (32 at 8,192) whose decoded weights stay in shared
+  memory for a whole column range, so the activations are read once per 64 rows instead of once per 16, and each warp
+  runs its outputs' whole canonical tree in registers instead of a tree through shared memory: 8,192 x 2,048 at 4,096
+  columns 11.2 -> 19.9 TOPS, the mixers' 256 x 8,192 down projections 3.20 -> 1.27 ms a call. Narrow matrices (the 32
+  rows of beta and alpha) keep the earlier kernel, which is faster there.
+- The routed experts' gate, up and SwiGLU run as one launch per pass; the scales' sign is kept with `prmt`'s
+  sign-replicate selector, each thread owns a fixed set of decode tasks, and the raw rows are staged 240 bytes apart so
+  a warp's 8 rows fall in distinct banks (one layer at 4,096 tokens: 22.9 -> 18.4 ms).
+- Attention over the indexer's cells has a kernel for prefill batches with 8 query heads a KV head: one block takes a
+  column of a KV head, keeps every chunk's weights in shared memory and merges the chunks itself, so the merge pass
+  and its 36 MB of scratch a batch are gone. The indexer scores a batch in one launch and selects with 256 threads a
+  column; batches are an eighth of the chunk (512 at 4,096). One layer of a 4,096-token chunk: 75.2 -> 46.7 ms.
+
+Decoding:
+
+- A window's routed experts and shared expert take two launches a layer: gate and up (routed Q6_K or Q8_0 and the
+  shared Q8_0 rows) and down with the shared down and the combine, each tile decoded once for every column that routed
+  it. The expert gate builds its tables without a serial pass over the routes.
+- The hyper-connection mixers' norm loads its weights with its inputs and writes the quantized input itself (no
+  quantize launch), and their Q8_0 down projection takes every column in one pass.
+- The draft layer uses the trunk's fused mixer and expert launches, runs q, k and v in one launch and the router with
+  the shared gate in another, and its head rows are re-laid at load into a layout of three aligned loads a unit.
+
+GPU time by stage for the 4,107-token review prompt in one chunk of 4,096, warm (`TORCH_PREFILL_STAGES=1`, three
+reads of the prompt in one process, the draft layer loaded as the server loads it), 2026-12-08:
+
+| ms a prompt | Dense | Experts | Attention | DeltaNet | BF16 | Other | Total | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.8.5 | 1,623 | 1,408 | 755 | 426 | 272 | 838 | 5,322 | 5.6 s |
+| 0.8.6 | 990 | 1,182 | 469 | 423 | 272 | 832 | 4,168 | 4.4 s |
+
+A one-token window (stage events on, 128 windows of review-1): 27.94 -> 26.00 ms, the experts 8.74 -> 7.14 ms and the
+mixers 3.98 -> 3.57.
+
+The release race (the nine 4,107-token prompts in one `torch run` process, 256 greedy tokens each,
+`--spec 5 --spec-policy adaptive-stop`, the draft file the installer downloads), 0.8.5 against the 0.8.6 release
+build on 2026-12-08, medians of three, tok/s. Every request generated the same ids as 0.8.5, with speculation on and
+off:
+
+| UD-Q6_K_XL | Code review | Prose | Repetition | One token at a time |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8.5 | 62.6 | 61.3 | 123.9 | 38.4 |
+| 0.8.6 | 69.8 | 65.8 | 143.2 | 41.1 |
+
+A second run gave 69.7, 65.9 and 142.7. The prompt takes 4.4 s on code review and 4.5 s on prose and repetition by
+default, 4.2 and 4.3 s with `--fast-prefill` (933 and 978 tokens/s at best; 0.8.5: 5.6, 5.7, 5.4 and 5.5 s).
+
+Through the server, the requests of [long copied passages](#long-copied-passages-for-every-request), both versions
+with the draft file the installer downloads (tok/s, tokens per window in parentheses; ids equal 0.8.5's on every
+request):
+
+| UD-Q6_K_XL | 0.8.5 | 0.8.6 |
+| --- | ---: | ---: |
+| Rewrite a 2,300-token Python file with a function renamed, sampled | 227.0 (28.4) | 239.8 (28.4) |
+| The same through a `write_file` tool call, sampled | 215.6 (26.2) | 225.6 (26.2) |
+| The same, greedy | 236.3 (28.4) | 250.5 (28.4) |
+| Add type hints to a 1,100-token file, sampled | 116.5 (8.1) | 130.1 (8.1) |
+| Write new code, 500 tokens, sampled | 77.1 (4.5) | 86.6 (4.5) |
+| Think about a file at high effort, 700 tokens, sampled | 47.4 (2.3) | 51.8 (2.3) |
+
+With the earlier draft layer (0.8.4, shard 1's) the sampled rewrite kept 40.6 tokens a window and ran at 277.0 tok/s;
+with Qwen's updated layer it keeps 28.4.
+
 #### Where a sampled window's time goes (0.8.2)
 
 A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0

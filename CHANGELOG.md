@@ -5,6 +5,31 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-08
+
+### Changed
+
+- Faster Qwen4-35B-A3B prompts and decoding, with the same results: the logits of a 4,107-token prompt and 16
+  generated tokens are byte-identical to 0.8.5's, and the race prompts and server requests generate the same tokens.
+  On UD-Q6_K_XL a 4,107-token code review prompt is read in 4.4 s (0.8.5: 5.6), or 4.2 s with `--fast-prefill`
+  (5.4); with speculation the race prompts decode at 69.8 tok/s on code review (62.6), 65.8 on prose (61.3) and 143.2
+  on repetition (123.9), and at 41.1 one token at a time (38.4). Through the server, rewriting a 2,300-token file
+  runs at 240 tok/s sampled (227) ([performance](docs/performance.md#faster-prompts-and-decoding-086)).
+  - Prompts: the Q8_0 matrices of rows of 2,048, 4,096 and 8,192 values keep 64 decoded rows in shared memory for a
+    whole column range, each warp running its outputs' whole canonical tree in registers; the routed experts' gate,
+    up and SwiGLU run as one launch; attention over the indexer's cells has a kernel for prefill batches that merges
+    its chunks itself, and the indexer scores a batch in one launch.
+  - Decoding: a window's routed and shared experts take two launches a layer instead of about nine; the expert gate
+    builds its tables without a serial pass; the hyper-connection mixers' norm writes the quantized input itself and
+    their down projection takes every column in one pass; the draft layer uses the trunk's fused launches and its
+    head rows are re-laid at load.
+
+### Fixed
+
+- Q8_0 routed experts (Qwen4-35B-A3B UD-Q8_K_XL) rounded a one-column SwiGLU product differently from the verify
+  windows, so greedy output with speculation on could differ from speculation off. The one-column product now rounds
+  as the windows do.
+
 ## [0.8.5] - 2026-12-07
 
 ### Changed
