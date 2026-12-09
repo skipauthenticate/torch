@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -51,6 +52,13 @@ struct PrefixCache::Impl {
     uint8_t* pool = nullptr;
     std::unique_ptr<PrefixDisk> disk;
     mutable std::mutex mutex;  // the slots' threads: everything here
+    // The blocks slots are prefilling (a slot's bit, the ids), until they are saved or the request ends.
+    struct Pending {
+        uint32_t bit;
+        std::vector<int32_t> ids;
+    };
+    std::vector<Pending> pending;
+    std::condition_variable settled;
     // Tests only (tests/model/checkpoints.py, tier "damaged"): the parked rows of the checkpoint this many tokens long
     // are damaged on disk just before a restore reads them, so the restore must fall back to a shorter prefix.
     size_t damage_at = 0;
@@ -236,9 +244,21 @@ struct PrefixCache::Impl {
         }
     }
 
-    size_t resume(const Seat& seat, std::span<const int32_t> prompt, size_t stable, PrefixStats& stats) {
+    size_t resume(const Seat& seat, std::span<const int32_t> prompt, size_t stable, PrefixStats& stats, size_t block,
+                  std::unique_lock<std::mutex>& lock) {
         for (;;) {
             const auto key = index.match(prompt, std::min(stable, prompt.size() - 1));
+            const size_t have = key ? index.entries.at(key).ids.size() : 0;
+            finish(seat.bit);
+            if (block > have) {  // this request will save a block: wait while another slot prefills it
+                if (std::any_of(pending.begin(), pending.end(), [&](const Pending& p) {
+                        return p.bit != seat.bit && p.ids.size() > have && starts_with_ids(prompt, p.ids);
+                    })) {
+                    settled.wait(lock);
+                    continue;
+                }
+                pending.push_back({seat.bit, {prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(block)}});
+            }
             {
                 const auto on = seat.model.stream_lock();
                 park_others(seat, key, stats);
@@ -300,7 +320,15 @@ struct PrefixCache::Impl {
         }
     }
 
+    // The blocks a slot was prefilling are not awaited any more (saved, or the request is over).
+    void finish(uint32_t bit, size_t saved_block = SIZE_MAX) {
+        if (std::erase_if(pending, [&](const Pending& p) { return p.bit == bit && p.ids.size() <= saved_block; }))
+            settled.notify_all();
+    }
+
     void save(const Seat& seat, std::span<const int32_t> ids, PrefixKind kind) {
+        if (kind == PrefixKind::block)  // saved or not, the others need not wait for it
+            finish(seat.bit, ids.size());
         if (ids.empty() || ids.size() > static_cast<size_t>(seat.model.checkpoint_limit()))
             return;
         PrefixKey previous = 0;
@@ -345,9 +373,13 @@ PrefixCache::PrefixCache(const PrefixCache& first, model::Model& m, model::Draft
 }
 PrefixCache::~PrefixCache() = default;
 
-size_t PrefixCache::resume(std::span<const int32_t> prompt, size_t stable, PrefixStats& stats) {
+size_t PrefixCache::resume(std::span<const int32_t> prompt, size_t stable, PrefixStats& stats, size_t block) {
+    std::unique_lock lock(impl_->mutex);
+    return impl_->resume({model_, draft_, slot_}, prompt, stable, stats, block, lock);
+}
+void PrefixCache::finish() {
     const std::lock_guard lock(impl_->mutex);
-    return impl_->resume({model_, draft_, slot_}, prompt, stable, stats);
+    impl_->finish(slot_);
 }
 void PrefixCache::save(std::span<const int32_t> ids, PrefixKind kind) {
     const std::lock_guard lock(impl_->mutex);

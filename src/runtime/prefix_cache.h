@@ -36,8 +36,13 @@ public:
     PrefixCache(const PrefixCache&) = delete;
     PrefixCache& operator=(const PrefixCache&) = delete;
     ~PrefixCache();
-    size_t resume(std::span<const int32_t> prompt, size_t stable, PrefixStats& stats);
+    // `block`: the end of the longest block checkpoint the request saves (0: none). While another slot prefills a
+    // block that this prompt starts with, longer than what is saved, this waits for it, so requests that start at once
+    // with the same tools prefill them once.
+    size_t resume(std::span<const int32_t> prompt, size_t stable, PrefixStats& stats, size_t block = 0);
     void save(std::span<const int32_t> ids, PrefixKind kind);
+    // The request is over: other slots stop waiting for the blocks it was going to save.
+    void finish();
     void counts(PrefixStats& stats) const;
     void clear();
 

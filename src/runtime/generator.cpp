@@ -72,10 +72,15 @@ void Generator::forget() {
 Result Generator::generate(const Request& r, const Observer& o) {
     std::vector<int32_t>& sequence = sequence_;
     Result out;
-    struct Leave {  // however the request ends, the other slots' windows stop waiting for this one
+    struct Leave {  // however the request ends, the other slots stop waiting for this one: its windows, its blocks
         model::Model& m;
-        ~Leave() { m.leave(); }
-    } const leave{m_};
+        PrefixCache* prefix;
+        ~Leave() {
+            if (prefix)
+                prefix->finish();
+            m.leave();
+        }
+    } const leave{m_, prefix_.get()};
     const auto request_start = Clock::now();
     const size_t prefilled = r.stable > 0 ? std::min(r.stable, r.prompt.size()) : r.prompt.size();
     // The prompt as it is matched and saved: each image's tokens hold its own ids (image_ids), which the model reads
@@ -126,7 +131,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
     Resume& resume = out.resume;
     resume.fed = static_cast<size_t>(m_.position());
     if (prefix_) {
-        resume.at = prefix_->resume(prompt, prefilled, out.prefix);
+        size_t block = 0;  // the end of the longest block it saves
+        for (const auto& [at, kind] : boundaries)
+            block = kind == PrefixKind::block ? std::max(block, at) : block;
+        resume.at = prefix_->resume(prompt, prefilled, out.prefix, block);
         resume.rewound = resume.at > 0;
         resume.reset = !resume.at && resume.fed > 0;
     } else {
