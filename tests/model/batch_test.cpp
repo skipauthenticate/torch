@@ -19,6 +19,11 @@
 //       1,000 of B's on slot 1, which copies the block's rows from slot 0's KV cache; B on slot 0, which shares no
 //       block and parks A's rows; A on slot 0 again, which copies the block back from slot 1. Every request's tokens
 //       must equal its run without saved prefixes, and the second and fourth must reuse the block.
+//   batch_test block MODEL CONTEXT DRAFT VOCAB X Y Z
+//       One slot with saved prefixes (2 GiB): the prompts X, Y and Z (X.tokens and X.meta, its stable length and then
+//       its block checkpoints: board_gates.py agents-dry), which share their blocks. X (greedy) and Z (sampled) fully
+//       prefilled on an empty cache; then Y, X and Z in turn, where X and Z restore the longest block Y saved: their
+//       tokens must equal the fully prefilled ones.
 //   batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...
 //       One slot per prompt: each takes its prompt and one token (one after another), then every slot decodes TOKENS
 //       more at once from there (greedy, the server's speculation): the tokens per second of all slots together, and
@@ -227,6 +232,55 @@ int prefix(char** argv) {
     return 0;
 }
 
+int block(char** argv) {
+    struct Prompt {
+        std::vector<int32_t> ids;
+        size_t stable = 0;
+        std::vector<std::pair<size_t, PrefixKind>> blocks;
+    };
+    std::vector<Prompt> p(3);
+    for (int i = 0; i < 3; ++i) {
+        p[static_cast<size_t>(i)].ids = read_tokens((std::string(argv[6 + i]) + ".tokens").c_str());
+        std::ifstream meta(std::string(argv[6 + i]) + ".meta");
+        meta >> p[static_cast<size_t>(i)].stable;
+        for (size_t at; meta >> at;)
+            p[static_cast<size_t>(i)].blocks.emplace_back(at, PrefixKind::block);
+        expect(!p[static_cast<size_t>(i)].blocks.empty(), std::string("no block checkpoints in ") + argv[6 + i]);
+    }
+    runtime::PrefixOptions cache;
+    cache.memory_bytes = uint64_t{2} << 30;
+    Engine e(argv[2], std::stoi(argv[3]), argv[4], argv[5], 1, cache);
+    const auto run = [&](const Prompt& q, bool sampled) {
+        runtime::Request r = e.request(q.ids, 128);
+        r.stable = q.stable, r.checkpoints = q.blocks;
+        if ((r.sample = sampled)) {
+            r.sampling.temperature = 1.0f, r.sampling.top_k = 20, r.sampling.top_p = 0.95f;
+            r.seed = 77;
+        }
+        return e.generators[0]->generate(r);
+    };
+    const Prompt &x = p[0], &y = p[1], &z = p[2];
+    e.generators[0]->forget();
+    const std::vector<int32_t> fresh_x = run(x, false).sequence;
+    e.generators[0]->forget();
+    const std::vector<int32_t> fresh_z = run(z, true).sequence;
+    progress("block: fresh runs");
+    e.generators[0]->forget();
+    run(y, false);
+    const runtime::Result rx = run(x, false), rz = run(z, true);
+    const size_t longest = x.blocks.back().first;
+    expect(rx.resume.at == longest && rz.resume.at == longest, "X and Z reused " + std::to_string(rx.resume.at) +
+                                                                   " and " + std::to_string(rz.resume.at) +
+                                                                   " tokens, not " + std::to_string(longest));
+    expect(rx.sequence == fresh_x, "X restored from the block differs from X fully prefilled");
+    expect(rz.sequence == fresh_z, "Z restored from the block differs from Z fully prefilled");
+    std::printf(
+        "block: X greedy and Z sampled restored from the %zu-token block, tokens equal to fully prefilled "
+        "(%zu and %zu generated)\n",
+        longest, fresh_x.size() - x.ids.size(), fresh_z.size() - z.ids.size());
+    return 0;
+}
+
 int speed(int argc, char** argv) {
     const int context = std::stoi(argv[3]), tokens = std::stoi(argv[6]), n = argc - 7;
     std::vector<std::vector<int32_t>> prompts;
@@ -362,12 +416,15 @@ int main(int argc, char** argv) try {
         return prefix(argv);
     if (argc >= 7 && std::strcmp(argv[1], "alone") == 0)
         return alone(argc, argv);
+    if (argc == 9 && std::strcmp(argv[1], "block") == 0)
+        return block(argv);
     std::fprintf(stderr,
                  "usage: batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...\n"
                  "       batch_test requests MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
                  "       batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...\n"
                  "       batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens\n"
-                 "       batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n");
+                 "       batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
+                 "       batch_test block MODEL CONTEXT DRAFT VOCAB X Y Z\n");
     return 2;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "batch_test: %s\n", e.what());

@@ -13,8 +13,9 @@
   board_gates.py URL agents N                      an agent's subagents: N streamed requests at once with one long
                                                    system prompt and tools, on a fresh server, then with new tasks:
                                                    each one's time to its first token and reused tokens, and tok/s
-  board_gates.py TOKENIZER agents-dry N            the agents gate's requests through the server's own checks and
-                                                   chat template, without a server: their prompt tokens
+  board_gates.py TOKENIZER agents-dry N [DIR]      the agents gate's requests through the server's own checks and
+                                                   chat template, without a server: their prompt tokens (with DIR,
+                                                   each one's ids and its stable length and checkpoints, as files)
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
@@ -159,7 +160,7 @@ def agent_bodies(n):
             for label, tasks in (("cold", AGENT_TASKS[:n]), ("warm", AGENT_TASKS[n:2 * n]))]
 
 
-def agents_dry(tokenizer, n):
+def agents_dry(tokenizer, n, out=None):
     from types import SimpleNamespace
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
@@ -174,6 +175,10 @@ def agents_dry(tokenizer, n):
             job, _, _ = Handler._prepare(handler, json.loads(json.dumps(body)))
             print(f"agents-dry {label} {i}: {len(job.ids)} prompt tokens, stable {job.stable}, "
                   f"checkpoints {job.params['checkpoints']}")
+            if out:  # for batch_test block: the ids, and the stable length then the block checkpoints
+                Path(out, f"{label}-{i}.tokens").write_text(",".join(map(str, job.ids)))
+                Path(out, f"{label}-{i}.meta").write_text(
+                    " ".join(map(str, [job.stable] + [at for at, _ in job.params["checkpoints"]])))
 
 
 def agents(url, n):
@@ -426,4 +431,4 @@ if __name__ == "__main__":
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
          "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
-         "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]))}[a[1]]()
+         "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]), a[3] if len(a) > 3 else None)}[a[1]]()
