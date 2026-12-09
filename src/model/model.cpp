@@ -687,6 +687,10 @@ struct Model::Impl {
     std::mutex swap_mutex;               // residency, stamps_cache and swapped_in_window: swaps on either thread
     int swapped_in_window = 0;
     std::atomic<uint32_t> window_stamp{0};  // the gate's stamp for the running window (window_start + 1)
+    // Several slots: the stamps count passes instead (their sequences' positions say nothing of recency), the gate
+    // reading the pass count - 1 from mapped memory; reset() keeps them.
+    int32_t *pass_stamp = nullptr, *pass_stamp_device = nullptr;
+    uint32_t pass_count = 0;
 
     explicit Impl(const Options& o)
         : file(gguf::File::open_model(o.model)), direct(file), cfg(Config::read(file)), context(o.context) {
@@ -809,6 +813,14 @@ struct Model::Impl {
                 free_pages.push_back(p);  // page 0 is taken first
         }
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());  // before anything on the model's non-blocking stream writes them
+        if (n_slots > 1) {
+            void* h_stamp = nullptr;
+            TORCH_CUDA_CHECK(cudaHostAlloc(&h_stamp, sizeof(int32_t), cudaHostAllocMapped));
+            pass_stamp = static_cast<int32_t*>(h_stamp);
+            *pass_stamp = 0;
+            TORCH_CUDA_CHECK(cudaHostGetDevicePointer(&h_stamp, pass_stamp, 0));
+            pass_stamp_device = static_cast<int32_t*>(h_stamp);
+        }
         if (o.images && cfg.image_token < 0)
             throw Error("This model file has no image token (ple.image_token_id): it cannot take images.");
         for (int t = 0; t < kMaxColumns; ++t) {
@@ -909,10 +921,6 @@ struct Model::Impl {
             prefill_reads = std::make_unique<runtime::PrefillReads>(weights->layers, direct, o.prefill_staging);
         if (!o.resident)
             top_up(placement, o.resident_total);
-        // a miss would stall every sequence of the window, and the swaps' recency follows one sequence's positions
-        if (n_slots > 1 && budget.resident + budget.added < budget.experts)
-            throw Error("Several slots need every expert resident; " + std::to_string(budget.resident + budget.added) +
-                        " of " + std::to_string(budget.experts) + " fit. Give fewer slots or a smaller context.");
         if (o.lend_from > 0)
             lend(o.lend_from);
         swaps_per_window = o.swaps_per_window;
@@ -1183,6 +1191,8 @@ struct Model::Impl {
             cudaStreamDestroy(page_stream);
         if (host)
             cudaFreeHost(host);
+        if (pass_stamp)
+            cudaFreeHost(pass_stamp);
         for (const auto& s : slots) {
             if (s->results)
                 cudaFreeHost(s->results);
@@ -1284,7 +1294,8 @@ struct Model::Impl {
         TORCH_CUDA_CHECK(cudaMemsetAsync(states + s.state_offset, 0, s.st.state_bytes, stream));
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         store->before_window();  // swaps still queued land first
-        store->clear_stamps();
+        if (!pass_stamp)
+            store->clear_stamps();
         if (!lend_regions.empty() && lend_mark > lend_step) {  // the new sequence starts below the lent tail again
             const int moved_to = lend_mark;
             lend_mark = lend_step;
@@ -1627,8 +1638,8 @@ struct Model::Impl {
             const runtime::GateTables gt = store->gate_tables(il);
             const int FF = cfg.n_ff_expert, gate_slots = std::min(columns * K, runtime::kGateSlots);
             runtime::expert_gate(c.ids, K, columns, il, store->map(), cfg.n_expert, gt, store->mailbox(), store->seq(),
-                                 store->counters(), store->route_counts(), store->zeros(), c.pos, store->last_use(),
-                                 stream);
+                                 store->counters(), store->route_counts(), store->zeros(),
+                                 pass_stamp ? pass_stamp_device : c.pos, store->last_use(), stream);
             mark(dGate);
             kernels::moe_gate_up(L.gate_exps.type, gt.table, gt.table + runtime::kGateSlots, gt.columns, gt.rank,
                                  gt.count, gate_slots, K, FF, L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E,
@@ -1661,8 +1672,8 @@ struct Model::Impl {
                 float* h = c.h + routes * FF;
                 BlockQ8* q8_h = c.q8_h + routes * FF / 32;
                 runtime::expert_gate(c.ids + routes, K, n, il, store->map(), cfg.n_expert, gt, store->mailbox(),
-                                     store->seq(), store->counters(), store->route_counts(), store->zeros(), c.pos + g,
-                                     store->last_use(), stream);
+                                     store->seq(), store->counters(), store->route_counts(), store->zeros(),
+                                     pass_stamp ? pass_stamp_device : c.pos + g, store->last_use(), stream);
                 mark(dGate);
                 // Each unique expert's gate, up and down rows are read once for all the columns that chose it.
                 kernels::gemv_q8_experts_window(L.gate_exps.type, gt.table, gt.table + runtime::kGateSlots, gt.columns,
@@ -2271,7 +2282,10 @@ struct Model::Impl {
             }
         }
         const Slot& lead = *segs[0].slot;  // swaps and KV lending follow one sequence (Options::slots 1)
-        window_stamp.store(static_cast<uint32_t>(lead.window_start) + 1, std::memory_order_release);
+        if (pass_stamp)
+            *pass_stamp = static_cast<int32_t>(pass_count++);
+        window_stamp.store(pass_stamp ? pass_count : static_cast<uint32_t>(lead.window_start) + 1,
+                           std::memory_order_release);
         hs[1] += ms(Clock::now() - t_embed);
         // All of the window's PLE rows in one batch of reads (rows are E floats a column, hb.ple's layout).
         const auto ple_start = Clock::now();

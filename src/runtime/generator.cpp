@@ -24,6 +24,8 @@ double ms_since(Clock::time_point start) {
 
 // While other slots decode, a prompt goes in chunks of at most this many tokens, so their windows wait for one such
 // chunk at most (the model shares the GPU's time between them: Model::prefill). Any chunk size gives the same state.
+// Not when experts are not all resident: a chunk this wide already routes nearly all of them, and reads every missing
+// one, so narrower chunks would read them several times over.
 constexpr int kSharedChunk = 512;
 
 // The ids that stand for an image's tokens in the sequence the generator matches and saves: negative, so never a
@@ -218,7 +220,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
             break;
         }
         const bool chunked = prefill_columns_ > 0 && i < prefilled;
-        const int columns = chunked && m_.shared() ? std::min(prefill_columns_, kSharedChunk) : prefill_columns_;
+        const auto& budget = m_.budget();
+        const bool resident = budget.resident + budget.added >= budget.experts;
+        const int columns =
+            chunked && m_.shared() && resident ? std::min(prefill_columns_, kSharedChunk) : prefill_columns_;
         const size_t width = chunked
                                  ? std::min<size_t>(static_cast<size_t>(columns),
                                                     (boundary != boundaries.end() ? boundary->first : prefilled) - i)

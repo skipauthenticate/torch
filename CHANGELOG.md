@@ -3,6 +3,14 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.11] - 2026-12-09
+
+### Added
+
+- Several slots for models whose experts do not all fit, such as Qwen3.8-Flash-Next IQ3_S: a pass serves its
+  columns' misses together. With 4 slots of 32,768 tokens paged from 32,768 positions, 4 requests decode 40.4 tok/s
+  together against 26.5-30.2 for one alone; each request's tokens are the same as alone, swaps on.
+
 ## [0.8.10] - 2026-12-09
 
 ### Added
