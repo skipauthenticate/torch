@@ -645,8 +645,15 @@ struct Model::Impl {
     // A token runs as one replayed CUDA graph; TORCH_EAGER=1 (and the stage dumps, from TORCH_DUMP_FROM on) launch
     // kernel by kernel instead.
     const bool eager = dumping || std::getenv("TORCH_EAGER") != nullptr;
-    // One graph per layout of a window's segments (layout_key), recorded at its first use.
-    std::map<uint64_t, cudaGraphExec_t> graphs;
+    // One graph per layout of a window's segments (layout_key), recorded at its first use. Several slots make many
+    // layouts: past kGraphs, the least recently used one goes.
+    static constexpr size_t kGraphs = 64;
+    struct Graph {
+        cudaGraphExec_t exec;
+        uint64_t used;
+    };
+    std::map<uint64_t, Graph> graphs;
+    uint64_t graph_uses = 0;
     bool want_logits = true;
     int layer_ = -1;              // the layer being computed, for dump lines
     uint64_t reserved_later = 0;  // Options::reserve, allocated by the caller after the model
@@ -1072,9 +1079,10 @@ struct Model::Impl {
                 "HOST per window: commit %.3f embed %.3f before_window %.3f launch %.3f swaps %.3f ms (%d windows)\n",
                 hs[0] / hs_windows, hs[1] / hs_windows, hs[2] / hs_windows, hs[3] / hs_windows, hs[4] / hs_windows,
                 hs_windows);
-        for (const auto* table : {&graphs, &commit_graphs})
-            for (const auto& [key, g] : *table)
-                cudaGraphExecDestroy(g);
+        for (const auto& [key, g] : graphs)
+            cudaGraphExecDestroy(g.exec);
+        for (const auto& [key, g] : commit_graphs)
+            cudaGraphExecDestroy(g);
         if (device)
             cudaFree(device);
         if (states)
@@ -2081,17 +2089,30 @@ struct Model::Impl {
         } else {
             auto graph = graphs.find(key);
             if (graph == graphs.end()) {  // recorded at the first window of this layout; its pointers stay fixed
+                if (graphs.size() >= kGraphs) {
+                    const auto old = std::min_element(graphs.begin(), graphs.end(), [](const auto& x, const auto& y) {
+                        return x.second.used < y.second.used;
+                    });
+                    cudaGraphExecDestroy(old->second.exec);
+                    if (const auto t = timelines.find(old->first); t != timelines.end()) {
+                        for (cudaEvent_t e : t->second.events)
+                            cudaEventDestroy(e);
+                        timelines.erase(t);
+                    }
+                    graphs.erase(old);
+                }
                 if (dstage_times)
                     recording = &timelines[key];
                 try {
-                    graph = graphs.emplace(key, capture([&] { enqueue(columns); })).first;
+                    graph = graphs.emplace(key, Graph{capture([&] { enqueue(columns); }), 0}).first;
                 } catch (...) {
                     recording = nullptr;
                     throw;
                 }
                 recording = nullptr;
             }
-            TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second, stream));
+            graph->second.used = ++graph_uses;
+            TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second.exec, stream));
         }
         hs[3] += ms(Clock::now() - t_launch);
         const auto gpu_start = Clock::now();

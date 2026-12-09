@@ -221,6 +221,7 @@ int speed(int argc, char** argv) {
             e.generators[static_cast<size_t>(i)]->generate(e.request(prompts[static_cast<size_t>(i)], 1)).sequence;
     std::vector<double> seconds(static_cast<size_t>(n));
     std::vector<size_t> made(static_cast<size_t>(n));
+    const model::DecodeTimes before = e.s->models[0]->decode_times();
     const auto start = std::chrono::steady_clock::now();
     at_once(n, 0, [&](int i) {
         const auto& p = prompts[static_cast<size_t>(i)];
@@ -239,8 +240,12 @@ int speed(int argc, char** argv) {
             " " + std::to_string(static_cast<double>(made[static_cast<size_t>(i)]) / seconds[static_cast<size_t>(i)])
                       .substr(0, 5);
     }
-    std::printf("speed: %d slots, %zu tokens in %.2f s: %.1f tok/s together (each:%s)\n", n, total, all,
-                static_cast<double>(total) / all, each.c_str());
+    const model::DecodeTimes after = e.s->models[0]->decode_times();
+    std::printf(
+        "speed: %d slots, %zu tokens in %.2f s: %.1f tok/s together (each:%s); windows %.0f ms, of which "
+        "PLE reads %.0f ms and the GPU %.0f ms\n",
+        n, total, all, static_cast<double>(total) / all, each.c_str(), after.total - before.total,
+        after.ple - before.ple, after.gpu - before.gpu);
     return 0;
 }
 
