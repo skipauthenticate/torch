@@ -60,8 +60,8 @@ public:
     Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
           std::vector<int32_t> vocab, int context);
     // The draft layer of another slot of first's trunk (Options::slots), drafting from `trunk`, that slot's Model:
-    // first's weights and head rows, its own K/V caches and activations. It runs while first's runs (each run() holds
-    // the trunk's stream_lock()).
+    // first's weights and head rows, its own K/V caches and activations. The slots' run() calls after a pass meet
+    // (Model::gather): their full passes run at once, one column each, the weights and head rows read once.
     Draft(const Draft& first, const Model& trunk);
     Draft(const Draft&) = delete;
     Draft& operator=(const Draft&) = delete;

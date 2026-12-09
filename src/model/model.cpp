@@ -395,6 +395,10 @@ struct Model::Impl {
         uint64_t ticket = 0;
         bool waiting = false, ran = false, holding = false, active = false;
         std::string failure;
+        // Model::gather: the job it waits to run, and whether one ran since its last window (and its failure).
+        void* job = nullptr;
+        bool served = false;
+        std::string job_failure;
 
         // The DeltaNet state buffers of layer l for the next window: the state before it, and where the state after it
         // goes.
@@ -2043,12 +2047,55 @@ struct Model::Impl {
         }
         lock.lock();
         for (const Window& w : windows) {
-            w.slot->waiting = false, w.slot->ran = w.slot->holding = true;
+            w.slot->waiting = w.slot->served = false, w.slot->ran = w.slot->holding = true;
             w.slot->failure = failure;
         }
         owed = std::max(0.0, owed - took);
         leading = false;
         batch_moved.notify_all();
+    }
+
+    // Model::gather (`run` with the stream's lock, `batch` released meanwhile).
+    void gather(Slot& s, void* job, const std::function<void(std::span<void* const>)>& run) {
+        std::unique_lock lock(batch);
+        s.job = job;
+        s.job_failure.clear();
+        while (s.job) {
+            // a slot outside the last pass (a prompt's chunks, a restored prefix) waits for no one: it may hold locks
+            // (the prefix cache's) that a slot of the pass needs before it gets here
+            if (leading || (s.holding && !std::all_of(slots.begin(), slots.end(), [](const auto& o) {
+                                return !o->holding || o->job || o->served;
+                            }))) {
+                batch_moved.wait(lock);
+                continue;
+            }
+            std::vector<Slot*> with;
+            std::vector<void*> jobs;
+            try {
+                for (const auto& o : slots)
+                    if (o->job)
+                        with.push_back(o.get()), jobs.push_back(o->job);
+            } catch (...) {
+                s.job = nullptr;
+                throw;
+            }
+            leading = true;
+            lock.unlock();
+            std::string failure;
+            try {
+                const std::lock_guard on(gpu);
+                run(jobs);
+            } catch (const std::exception& e) {
+                failure = e.what();
+            }
+            lock.lock();
+            for (Slot* o : with)
+                o->job = nullptr, o->served = true, o->job_failure = failure;
+            leading = false;
+            batch_moved.notify_all();
+        }
+        if (!s.job_failure.empty())
+            throw Error(s.job_failure);
     }
 
     // Model::leave(): the slot's request is over. Its last window is kept whole first, while no other window can run.
@@ -2889,6 +2936,14 @@ void Model::leave() noexcept {
 
 bool Model::shared() const {
     return others() > 0;
+}
+
+int Model::slot_count() const noexcept {
+    return static_cast<int>(impl_->slots.size());
+}
+
+void Model::gather(void* job, const std::function<void(std::span<void* const>)>& run) const {
+    impl_->gather(impl_->at(slot_), job, run);
 }
 
 int Model::others() const {

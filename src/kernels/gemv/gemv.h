@@ -176,7 +176,9 @@ bool q6k_planar_supports(int cols);
 // Writes row `row` (Q6_K, host memory) into the re-laid matrix of `rows` rows at out.
 void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* out);
 // y[r] = W[r] . x for the first `count` of a re-laid matrix's `rows` rows, bitwise gemv_q8 on the Q6_K rows: 178
-// against 163 GB/s on 40,960 rows.
-void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream);
+// against 163 GB/s on 40,960 rows. With `columns` (1 to 8) inputs x, back to back, and their results y (count apart):
+// the weights read once, each column bitwise its one-column launch.
+void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream,
+                     int columns = 1);
 
 }  // namespace torch::kernels
