@@ -1485,11 +1485,8 @@ struct Model::Impl {
         kernels::rms_norm(c.key, E, L.ple_norm_key, E, nullptr, 0, c.key_n, E, E, cfg.hc, cfg.eps, stream, columns);
         kernels::rms_norm(c.res, E, L.ple_norm_query, E, nullptr, 0, c.query, E, E, cfg.hc, cfg.eps, stream, columns);
         const int64_t HCD = int64_t{cfg.hc} * E;
-        for (int t = 0; t < columns; ++t) {
-            kernels::ple_gate(c.key_n + t * HCD, c.query + t * HCD, c.ple_gate + t * cfg.hc, E, cfg.hc, stream);
-            kernels::ple_gated_value(c.value + int64_t{t} * E, c.ple_gate + t * cfg.hc, c.gated + t * HCD, E, cfg.hc,
-                                     stream);
-        }
+        kernels::ple_gate(c.key_n, c.query, c.ple_gate, E, cfg.hc, stream, columns);
+        kernels::ple_gated_value(c.value, c.ple_gate, c.gated, E, cfg.hc, stream, columns);
         kernels::rms_norm(c.gated, E, L.ple_norm_conv, E, nullptr, 0, c.ple_x, E, E, cfg.hc, cfg.eps, stream, columns);
         for (const Segment& g : segs) {  // each sequence's ring
             const int64_t at = g.first * HCD;

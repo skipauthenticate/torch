@@ -55,6 +55,27 @@ void check_gated_value() {
     CHECK(test::report("ple_gated_value (single product)", test::worst_relative(dgated.download(), want, mag), 0));
 }
 
+// Several columns in one launch (a window or a prefill chunk) are bitwise one launch a column.
+void check_columns() {
+    constexpr int kCols = 5;
+    const size_t hcn = static_cast<size_t>(kHc) * kN;
+    const std::vector<float> key = test::random_floats(kCols * hcn, -1, 1, 7),
+                             query = test::random_floats(kCols * hcn, -1, 1, 8),
+                             value = test::random_floats(kCols * static_cast<size_t>(kN), -2, 2, 9);
+    DeviceBuffer<float> dkey(key), dquery(query), dvalue(value), gate_all(kCols * kHc), gated_all(kCols * hcn),
+        gate_one(kCols * kHc), gated_one(kCols * hcn);
+    kernels::ple_gate(dkey.get(), dquery.get(), gate_all.get(), kN, kHc, nullptr, kCols);
+    kernels::ple_gated_value(dvalue.get(), gate_all.get(), gated_all.get(), kN, kHc, nullptr, kCols);
+    for (int t = 0; t < kCols; ++t) {
+        kernels::ple_gate(dkey.get() + t * hcn, dquery.get() + t * hcn, gate_one.get() + t * kHc, kN, kHc, nullptr);
+        kernels::ple_gated_value(dvalue.get() + t * kN, gate_one.get() + t * kHc, gated_one.get() + t * hcn, kN, kHc,
+                                 nullptr);
+    }
+    const bool ok = gate_all.download() == gate_one.download() && gated_all.download() == gated_one.download();
+    CHECK(ok);
+    std::printf("%-40s %s\n", "ple_gate, ple_gated_value: 5 columns bitwise", ok ? "ok" : "FAIL");
+}
+
 void check_conv() {
     const int channels = kHc * kN, steps = 12, ring = 9;
     const std::vector<float> w = test::random_floats(static_cast<size_t>(4) * channels, -1, 1, 5);
@@ -225,6 +246,7 @@ int main() {
     try {
         check_gate();
         check_gated_value();
+        check_columns();
         check_conv();
         check_windows();
         // windows of sequences: every width and cut of two (one near the start, one past a ring's wrap), and some of

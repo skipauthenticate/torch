@@ -7,10 +7,11 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kRing = 9;
 
-// One block per stream.
+// One block per stream (blockIdx.x) and column (blockIdx.y: hc * n values a column, hc gates).
 __global__ void __launch_bounds__(kThreads)
     ple_gate_kernel(const float* key_n, const float* query, float* gate, int n) {
-    const int64_t base = int64_t{blockIdx.x} * n;
+    const int64_t base = (int64_t{blockIdx.y} * gridDim.x + blockIdx.x) * n;
+    gate += int64_t{blockIdx.y} * gridDim.x;
     float dot = 0.0f;
     for (int i = threadIdx.x; i < n; i += kThreads)
         dot += key_n[base + i] * query[base + i];
@@ -23,6 +24,8 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 __global__ void ple_gated_value_kernel(const float* value, const float* gate, float* gated, int n, int hc) {
+    const int64_t t = blockIdx.y;  // the column: n values, hc gates, hc * n outputs
+    value += t * n, gate += t * hc, gated += t * hc * n;
     const int e = blockIdx.x * kThreads + threadIdx.x;
     if (e >= n)
         return;
@@ -79,12 +82,13 @@ __global__ void ple_commit_kernel(float* hist, const float* x, int channels, con
 
 }  // namespace
 
-void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream) {
-    ple_gate_kernel<<<hc, kThreads, 0, stream>>>(key_n, query, gate, n);
+void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream, int columns) {
+    ple_gate_kernel<<<dim3(hc, columns), kThreads, 0, stream>>>(key_n, query, gate, n);
 }
 
-void ple_gated_value(const float* value, const float* gate, float* gated, int n, int hc, cudaStream_t stream) {
-    ple_gated_value_kernel<<<blocks_for(n, kThreads), kThreads, 0, stream>>>(value, gate, gated, n, hc);
+void ple_gated_value(const float* value, const float* gate, float* gated, int n, int hc, cudaStream_t stream,
+                     int columns) {
+    ple_gated_value_kernel<<<dim3(blocks_for(n, kThreads), columns), kThreads, 0, stream>>>(value, gate, gated, n, hc);
 }
 
 void ple_conv(float* res, const float* gated, const float* x, float* hist, const float* w, int channels,
