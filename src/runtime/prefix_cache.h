@@ -1,4 +1,6 @@
-// Saved prompt boundaries for one engine. The memory reservation is made before the model chooses its experts.
+// Saved prompt boundaries for one engine, shared by its slots (model::Options::slots): one index, memory pool and disk,
+// while each slot's KV cache holds the rows of the prefixes it ran. The memory reservation is made before the model
+// chooses its experts.
 #pragma once
 
 #include <filesystem>
@@ -28,6 +30,11 @@ struct PrefixStats {
 class PrefixCache {
 public:
     PrefixCache(model::Model& model, model::Draft* draft, int variants, const PrefixOptions& options);
+    // The cache of first, for another slot's model and draft layer. Calls on the slots' caches may come from their
+    // threads at once.
+    PrefixCache(const PrefixCache& first, model::Model& model, model::Draft* draft);
+    PrefixCache(const PrefixCache&) = delete;
+    PrefixCache& operator=(const PrefixCache&) = delete;
     ~PrefixCache();
     size_t resume(std::span<const int32_t> prompt, size_t stable, PrefixStats& stats);
     void save(std::span<const int32_t> ids, PrefixKind kind);
@@ -36,7 +43,10 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
+    model::Model& model_;
+    model::Draft* draft_;
+    uint32_t slot_;  // its bit in PrefixEntry::live
 };
 
 }  // namespace torch::runtime

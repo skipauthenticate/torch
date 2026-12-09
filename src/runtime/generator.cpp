@@ -22,6 +22,10 @@ double ms_since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// While other slots decode, a prompt goes in chunks of at most this many tokens, so their windows wait for one such
+// chunk at most (the model shares the GPU's time between them: Model::prefill). Any chunk size gives the same state.
+constexpr int kSharedChunk = 512;
+
 // The ids that stand for an image's tokens in the sequence the generator matches and saves: negative, so never a
 // vocabulary id, and drawn from SHA-256 of the image's size and pixels and the token's place, so two prompts agree
 // at an image's positions only when the images are the same (a prefix is then shared up to the first that differs).
@@ -50,6 +54,12 @@ Generator::Generator(model::Model& model, model::Draft* draft, int variants, int
             throw Error("Prefix checkpoints need prompt prefill.");
         prefix_ = std::make_unique<PrefixCache>(model, draft, variants_, options);
     }
+}
+
+Generator::Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns, Generator& first)
+    : m_(model), draft_(draft), variants_(draft ? variants : 0), prefill_columns_(prefill_columns) {
+    if (first.prefix_)
+        prefix_ = std::make_unique<PrefixCache>(*first.prefix_, model, draft);
 }
 
 void Generator::forget() {
@@ -192,8 +202,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
             break;
         }
         const bool chunked = prefill_columns_ > 0 && i < prefilled;
+        const int columns = chunked && m_.shared() ? std::min(prefill_columns_, kSharedChunk) : prefill_columns_;
         const size_t width = chunked
-                                 ? std::min<size_t>(static_cast<size_t>(prefill_columns_),
+                                 ? std::min<size_t>(static_cast<size_t>(columns),
                                                     (boundary != boundaries.end() ? boundary->first : prefilled) - i)
                              : i < prompt.size() ? std::min<size_t>(static_cast<size_t>(r.window), prompt.size() - i)
                                                  : 1;

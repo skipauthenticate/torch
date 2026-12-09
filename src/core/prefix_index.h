@@ -17,7 +17,7 @@ struct PrefixEntry {
     PrefixKind kind;
     PrefixKey block = 0, previous = 0;
     uint64_t used = 0;
-    bool live = true;
+    uint32_t live = 1;  // the slots whose KV rows still hold its positions, a bit each (model::Options::slots)
 };
 
 inline bool starts_with_ids(std::span<const int32_t> ids, std::span<const int32_t> prefix) {
@@ -42,18 +42,20 @@ public:
         return best;
     }
 
-    // Rows below the restore point stay valid when their token ids match the retained prefix.
-    std::vector<PrefixKey> to_park(std::span<const int32_t> retained) const {
+    // Rows below the restore point stay valid when their token ids match the retained prefix: the entries whose rows
+    // the slot (its live bit) overwrites.
+    std::vector<PrefixKey> to_park(std::span<const int32_t> retained, uint32_t slot = 1) const {
         std::vector<PrefixKey> keys;
         for (const auto& [key, e] : entries)
-            if (e.live && !starts_with_ids(retained, e.ids))
+            if ((e.live & slot) && !starts_with_ids(retained, e.ids))
                 keys.push_back(key);
         return keys;
     }
 
-    PrefixKey insert(std::span<const int32_t> ids, PrefixKind kind, PrefixKey block, PrefixKey previous) {
+    PrefixKey insert(std::span<const int32_t> ids, PrefixKind kind, PrefixKey block, PrefixKey previous,
+                     uint32_t live = 1) {
         const auto key = ++clock_;
-        entries.emplace(key, PrefixEntry{{ids.begin(), ids.end()}, kind, block, previous, key, true});
+        entries.emplace(key, PrefixEntry{{ids.begin(), ids.end()}, kind, block, previous, key, live});
         return key;
     }
 

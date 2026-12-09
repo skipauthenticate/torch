@@ -129,8 +129,6 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         opt.model = o->model;
         opt.context = o->context;
         opt.slots = abi1 || abi2 || abi3 || abi4 ? 1 : std::max(1, o->slots);
-        if (opt.slots > 1 && prefix.enabled())  // shortcut: one slot's checkpoints, until the cache is shared
-            throw Error("Prompt checkpoints take one slot for now: give slots 1 or no prefix memory and disk.");
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");
@@ -170,9 +168,12 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         if (vision)
             e->vision = std::make_unique<model::Vision>(vision, e->models[0]->config().n_embd, vision_tokens,
                                                         e->models[0]->stream());
-        for (size_t i = 0; i < e->models.size(); ++i) {
-            e->generators.push_back(std::make_unique<runtime::Generator>(
-                *e->models[i], e->drafts.empty() ? nullptr : e->drafts[i].get(), 1, opt.prefill_columns, prefix));
+        for (size_t i = 0; i < e->models.size(); ++i) {  // the slots share the first's prefix cache
+            model::Draft* d = e->drafts.empty() ? nullptr : e->drafts[i].get();
+            e->generators.push_back(
+                i == 0 ? std::make_unique<runtime::Generator>(*e->models[i], d, 1, opt.prefill_columns, prefix)
+                       : std::make_unique<runtime::Generator>(*e->models[i], d, 1, opt.prefill_columns,
+                                                              *e->generators[0]));
             e->generators.back()->set_vision(e->vision.get());
         }
         e->busy.assign(e->models.size(), 0);

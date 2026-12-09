@@ -130,6 +130,8 @@ public:
     // more for its own checks). prefill_columns is the model's Options::prefill_columns.
     Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns,
               const PrefixOptions& options = {});
+    // Another slot's generator (model::Options::slots), sharing first's prefix cache when it has one.
+    Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns, Generator& first);
     void forget();
     // The vision encoder for requests with images (null: none); it runs on the model's stream.
     void set_vision(model::Vision* vision) noexcept { vision_ = vision; }

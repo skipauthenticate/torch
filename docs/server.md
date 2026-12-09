@@ -225,10 +225,21 @@ With `--lend-kv`, the engine uses idle attention rows to hold experts. It limits
 16,384 tokens. Later positions are fed again. With both extra tiers off, the original single-turn slot still
 supports an immediate follow-up.
 
+## Several requests at once
+
+`--slots N` (1 to 8) runs up to N requests at once, for clients that send several at a time (an agent's
+subagents). Each request takes a slot with a KV cache of `--context` tokens of its own (`--slots 4 --context 65536`
+takes about the memory of one 262,144-token slot) and gets the same tokens it gets alone; their windows share the
+GPU's passes over the weights (architecture decision 16). While others decode, a request verifies one token a
+window, without speculation, and a new prompt is read in chunks of 512 tokens that take at most about half of the
+GPU's time. A request takes the slot whose last prompt it continues furthest, so a conversation's next turn finds its
+earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. More than one
+slot needs every expert resident.
+
 ## Limits and cancelling
 
-- One request runs at a time, on one engine thread; `--queue` more may wait (default 4). Beyond that: 429 with
-  `Retry-After: 1`.
+- `--slots` requests run at once (default 1), each on an engine thread of its own; `--queue` more may wait (default
+  4). Beyond that: 429 with `Retry-After: 1`.
 - The body is at most 16 MiB, and a client has 60 s to send its request.
 - Between windows and between prefill chunks the engine thread checks the client's connection and stops when it has
   closed, streaming or not. During the prompt the check comes once per prefill chunk, so a cancel there takes effect

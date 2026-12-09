@@ -70,7 +70,7 @@ typedef struct torch_engine_options {
     const char* vision; /* ABI 4: the vision encoder file (the model's mmproj), or NULL: prompts without images */
     int32_t vision_max_tokens; /* ABI 4: the largest image it takes, in tokens (0: 1,024); its activations' memory */
     int32_t slots; /* ABI 5: requests that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
-                    * than one needs every expert resident, and no prefix memory or disk yet. */
+                    * than one needs every expert resident. The saved prefixes are the slots' together. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
  * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the

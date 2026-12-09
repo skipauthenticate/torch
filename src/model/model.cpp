@@ -425,6 +425,10 @@ struct Model::Impl {
     bool leading = false;
     uint64_t tickets = 0;
     const Slot* chunk_owner = nullptr;
+    // Prefill time-sharing: a chunk that ran while other slots decoded owes them its time (ms), which their windows pay
+    // back, and the next chunk waits while any is owed: prompts take about half of the GPU's time at most while others
+    // decode.
+    double owed = 0;
     // The window or chunk being enqueued: its sequences' columns, in column order (the ops on sequence state run once
     // per segment, the others once over all columns).
     std::vector<Segment> segs;
@@ -1974,6 +1978,7 @@ struct Model::Impl {
                   [](const Window& x, const Window& y) { return x.slot->index < y.slot->index; });
         lock.unlock();
         std::string failure;
+        double took = 0;  // with the stream held
         try {
             const std::lock_guard on(gpu);
             const auto t_commit = Clock::now();
@@ -1982,6 +1987,7 @@ struct Model::Impl {
                     commit(*o, o->window);
             hs[0] += ms(Clock::now() - t_commit);
             run(windows);
+            took = ms(Clock::now() - t_commit);
         } catch (const std::exception& e) {
             failure = e.what();
         }
@@ -1990,6 +1996,7 @@ struct Model::Impl {
             w.slot->waiting = false, w.slot->ran = w.slot->holding = true;
             w.slot->failure = failure;
         }
+        owed = std::max(0.0, owed - took);
         leading = false;
         batch_moved.notify_all();
     }
@@ -2517,20 +2524,30 @@ struct Model::Impl {
     }
 
     // Before a slot's prefill(): it is done with its last window's columns, and the chunk's buffers become its own once
-    // no other slot's are in them. Returns the stream's lock.
-    std::unique_lock<std::mutex> own_chunk(Slot& s) {
+    // no other slot's are in them and no chunk time is owed. Returns whether other slots decode.
+    bool own_chunk(Slot& s) {
         {
             const std::lock_guard on(gpu);
             if (s.window_open)  // kept whole, while no other window can run
                 commit(s, s.window);
         }
-        {
-            std::unique_lock lock(batch);
-            release(s);
-            batch_moved.wait(lock, [&] { return chunk_owner == nullptr; });
-            chunk_owner = &s;
-        }
-        return std::unique_lock(gpu);
+        std::unique_lock lock(batch);
+        release(s);
+        batch_moved.wait(lock, [&] { return chunk_owner == nullptr && (owed <= 0 || !decoding(s)); });
+        chunk_owner = &s;
+        return decoding(s);
+    }
+
+    // After a chunk of `ms` that ran while other slots decoded (`contended`), or not.
+    void chunk_done(bool contended, double ms) {
+        const std::lock_guard lock(batch);
+        owed = contended ? owed + ms : 0;
+    }
+
+    // Another slot waits in verify() or will come back to it (`batch` held).
+    bool decoding(const Slot& s) const {
+        return std::any_of(slots.begin(), slots.end(),
+                           [&](const auto& o) { return o.get() != &s && (o->waiting || o->holding); });
     }
 
     // After a window: the experts it read from the SSD, still in the staging buffers, are swapped in (swap_staged).
@@ -2654,8 +2671,13 @@ bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predicti
                     const kernels::SamplingParams* draws) noexcept {
     auto& s = impl_->at(slot_);
     return no_throw(s, true, [&] {
-        const auto on = impl_->own_chunk(s);
+        const bool contended = impl_->own_chunk(s);
+        std::unique_lock on(impl_->gpu);
+        const auto start = std::chrono::steady_clock::now();
         impl_->prefill(s, tokens, predictions, rows, draws);
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        on.unlock();
+        impl_->chunk_done(contended, took);
     });
 }
 

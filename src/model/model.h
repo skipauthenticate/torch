@@ -240,6 +240,7 @@ public:
     void leave() noexcept;
     // Another slot takes part in windows (from its first verify() to its leave()).
     bool shared() const;
+    int slot() const noexcept { return slot_; }
     // The stream's lock, which the calls above take themselves: work on stream() outside them (the draft layer, the
     // vision encoder) holds it.
     std::unique_lock<std::mutex> stream_lock() const;

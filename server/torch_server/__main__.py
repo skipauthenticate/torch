@@ -47,7 +47,7 @@ def main(argv=None):
     p.add_argument("--context", type=int, default=16384, help="tokens the KV cache holds (1 to 262,144), each slot's")
     p.add_argument("--slots", type=int, default=1,
                    help="requests that run at once (1 to 8), each with --context tokens; more than one needs every "
-                        "expert resident and no --prefix-memory-gib or --prefix-disk yet")
+                        "expert resident")
     p.add_argument("--prefill", type=int, default=4096, help="the widest prefill chunk (1 to 4,096)")
     p.add_argument("--lend-kv", action="store_true", help="the KV cache's unused tail holds experts until needed")
     p.add_argument("--fast-prefill", action="store_true",
