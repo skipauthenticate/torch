@@ -18,6 +18,7 @@
 #include "../unit/check.h"
 #include "device.h"
 #include "formats/types.h"
+#include "kernels/hc/hc.h"
 #include "kernels/moe/moe.h"
 
 using namespace torch;
@@ -70,6 +71,46 @@ void check_shape(Type type, int rows, int cols, int columns, uint32_t seed) {
                              " columns";
     std::printf("%-44s %s (%zu of %zu differ)\n", what.c_str(), differ == 0 ? "ok" : "FAIL", differ, a.size());
     CHECK(differ == 0);
+}
+
+// A mixer's up projection with the collapse (gemm_q8_collapse): mixed and its Q8 bitwise gemm_q8 then hc_collapse,
+// from xn as hc_combine_norm writes it and, with `recompute`, from the residual and the scales it writes instead.
+void check_collapse(int n_embd, int cols, int columns, bool recompute, uint32_t seed) {
+    constexpr int kHc = 4;
+    const int rows = kHc * n_embd, units = cols / 32;
+    const size_t n = static_cast<size_t>(columns), streams = static_cast<size_t>(rows) * n;
+    DeviceBuffer<uint8_t> dw(random_matrix(Type::Q8_0, rows, cols, seed));
+    DeviceBuffer<float> x(test::random_floats(static_cast<size_t>(cols) * n, -2.0f, 2.0f, seed + 1));
+    const std::vector<float> res = test::random_floats(streams, -2.0f, 2.0f, seed + 2);
+    DeviceBuffer<float> res_a(res), res_b(res), xn_a(streams), xn_b(streams), scales(kHc * n),
+        out(test::random_floats(n_embd * n, -1.0f, 1.0f, seed + 3)),
+        inject(test::random_floats(kHc * n, -2.0f, 2.0f, seed + 4)), w(test::random_floats(rows, 0.5f, 1.5f, seed + 5));
+    DeviceBuffer<BlockQ8> xnq_a(streams / 32), xnq_b(streams / 32);
+    kernels::hc_combine_norm(res_a.get(), out.get(), inject.get(), w.get(), xn_a.get(), n_embd, kHc, 1e-6f, nullptr,
+                             columns, xnq_a.get());
+    kernels::hc_combine_norm(res_b.get(), out.get(), inject.get(), w.get(), xn_b.get(), n_embd, kHc, 1e-6f, nullptr,
+                             columns, xnq_b.get(), recompute ? scales.get() : nullptr);
+    DeviceBuffer<BlockQ8> xq(static_cast<size_t>(units) * n);
+    kernels::quantize_q8(x.get(), int64_t{cols} * columns, xq.get(), nullptr);
+    DeviceBuffer<uint8_t> memory(kernels::q8_columns_bytes(units, columns));
+    const kernels::Q8Columns xc = kernels::q8_columns_at(memory.get(), units, columns);
+    kernels::q8_to_columns(xq.get(), xc, nullptr);
+    DeviceBuffer<float> gate(streams), want(n_embd * n), got(n_embd * n);
+    DeviceBuffer<BlockQ8> want_q(n_embd / 32 * n), got_q(n_embd / 32 * n);
+    kernels::gemm_q8(Type::Q8_0, dw.get(), rows, cols, xc, gate.get(), nullptr);
+    kernels::hc_collapse(xn_a.get(), gate.get(), want.get(), want_q.get(), n_embd, kHc, nullptr, columns);
+    CHECK(kernels::gemm_q8_collapse_supports(Type::Q8_0, cols, n_embd, kHc));
+    kernels::gemm_q8_collapse(dw.get(), cols, xc, recompute ? nullptr : xn_b.get(),
+                              {res_b.get(), w.get(), scales.get()}, got.get(), got_q.get(), n_embd, nullptr);
+    const auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    const bool ok = same(want.download(), got.download()) && same(want_q.download(), got_q.download()) &&
+                    same(xnq_a.download(), xnq_b.download()) && same(res_a.download(), res_b.download());
+    const std::string what = "gemm_q8_collapse " + std::to_string(rows) + "x" + std::to_string(cols) + " at " +
+                             std::to_string(columns) + " columns" + (recompute ? ", xn recomputed" : "");
+    std::printf("%-44s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    CHECK(ok);
 }
 
 // Routed experts: `experts` random matrices of `type` (rows x cols), `columns` columns routing k of them each (some
@@ -484,6 +525,10 @@ int main() {
         check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
         check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
         check_expert_h();
+        for (int columns : {9, 64, 300, 4096})
+            for (bool recompute : {false, true})  // Qwen4's mixer up rows
+                check_collapse(2048, 256, columns, recompute, 900u + static_cast<uint32_t>(columns));
+        check_collapse(512, 320, 77, true, 950u);
         for (const int columns : {37, 5, 300})  // buckets of 1 to 300 slots: short and several passes
             check_swiglu(columns, 810u + static_cast<uint32_t>(columns));
         check_bf16_tc(320, 10240, 37, 0.25f, 600u);     // --fast-prefill: a mixer's down projection, its SiLU

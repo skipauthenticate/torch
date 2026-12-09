@@ -1414,8 +1414,19 @@ struct Model::Impl {
         const bool q8_down = !prefilling && down.type == Type::Q8_0;
         // xn's Q8 blocks for a Q8_0 down projection, or a chunk's quantized one (the products then skip quantize_q8)
         BlockQ8* const xq = q8_down || (prefilling && combine && down.type != Type::BF16) ? q8_of(c.xn) : nullptr;
+        // A chunk's Q8_0 up rows: the product and the collapse in one launch, no 4-stream gate written or read. When
+        // the down and inject rows read xn's Q8 blocks only, xn itself is not written: the collapse recomputes it from
+        // the residual and the norm's scales (kept where the gate would be).
+        const bool fused_up = prefilling && columns > kMaxColumns &&
+                              kernels::gemm_q8_can_run(up.type, up.cols, columns) &&
+                              kernels::gemm_q8_collapse_supports(up.type, up.cols, E, cfg.hc);
+        float* const scales =
+            fused_up && xq && combine && inject && !dumping && inject->type != Type::BF16 && inject->cols == down.cols
+                ? c.hc_gate
+                : nullptr;
         if (combine)
-            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq);
+            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq,
+                                     scales);
         else
             kernels::rms_norm(c.res, E, norm, E, nullptr, 0, c.xn, E, E, cfg.hc, cfg.eps, stream, columns);
         // A BF16 down projection applies the low-rank SiLU as it stores; BF16 inject rows read the same input, so
@@ -1464,8 +1475,19 @@ struct Model::Impl {
         else if (prefilling || up.type != Type::BF16 ||
                  !kernels::gemv_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8, stream,
                                               columns)) {
-            matvec(up, c.lo, c.hc_gate, false, columns);
-            kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+            if (fused_up) {
+                BlockQ8* const lq = q8_of(c.lo);
+                kernels::quantize_q8(c.lo, int64_t{up.cols} * columns, lq, stream);
+                const kernels::Q8Columns xc = kernels::q8_columns_at(ops->q8_columns, up.cols / 32, columns);
+                kernels::q8_to_columns(lq, xc, stream);
+                stage(kDense, [&] {
+                    kernels::gemm_q8_collapse(up.data, up.cols, xc, scales ? nullptr : c.xn, {c.res, norm, scales},
+                                              c.mixed, c.q8, E, stream);
+                });
+            } else {
+                matvec(up, c.lo, c.hc_gate, false, columns);
+                kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+            }
         }
         each_column(columns, [&] {
             dump("hc_norm", layer_, b.xn, cfg.hc * E);

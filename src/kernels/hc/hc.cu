@@ -56,7 +56,7 @@ constexpr int kMaxPerThread = 16;  // n <= 4,096
 template <int kPer>
 __global__ void __launch_bounds__(kNormThreads)
     hc_combine_norm_kernel(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                           float eps, BlockQ8* q8) {
+                           float eps, BlockQ8* q8, float* scales) {
     const int64_t t = blockIdx.y;
     res += t * hc * n, xn += t * hc * n, out += t * n, inject += t * hc;
     const int64_t base = int64_t{blockIdx.x} * n;  // the stream, in the column and in the weight
@@ -85,9 +85,14 @@ __global__ void __launch_bounds__(kNormThreads)
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int i = threadIdx.x + j * kNormThreads;
-        if (i < n)
-            xn[base + i] = y[j] = v[j] * scale * wv[j];
+        if (i < n) {
+            y[j] = v[j] * scale * wv[j];
+            if (scales == nullptr)
+                xn[base + i] = y[j];
+        }
     }
+    if (scales != nullptr && threadIdx.x == 0)
+        scales[t * hc + blockIdx.x] = scale;
     if (q8 != nullptr) {  // whole warps (n % 32 == 0): this warp's values j < its count
         const int first = static_cast<int>(threadIdx.x) / kWarp * kWarp;
         const int count = (n - first + kNormThreads - 1) / kNormThreads;
@@ -122,9 +127,9 @@ void hc_collapse(const float* xn, const float* gate, float* mixed, BlockQ8* q8, 
 }
 
 void hc_combine_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                     float eps, cudaStream_t stream, int columns, BlockQ8* q8) {
+                     float eps, cudaStream_t stream, int columns, BlockQ8* q8, float* scales) {
     const auto kernel = n <= 8 * kNormThreads ? hc_combine_norm_kernel<8> : hc_combine_norm_kernel<kMaxPerThread>;
-    kernel<<<dim3(hc, columns), kNormThreads, 0, stream>>>(res, out, inject, w, xn, n, hc, eps, q8);
+    kernel<<<dim3(hc, columns), kNormThreads, 0, stream>>>(res, out, inject, w, xn, n, hc, eps, q8, scales);
 }
 
 void hc_combine(float* res, const float* out, const float* inject, int n, int hc, cudaStream_t stream, int columns) {

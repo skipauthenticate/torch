@@ -71,6 +71,22 @@ inline bool gemm_q8_can_run(Type type, int cols, int columns) {
 // format's blocks that gemm_q8_can_run accepts, and x.units == cols / 32.
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream);
 
+// A mixer's up projection and hc_collapse in one launch, for a chunk: w is hc * n_embd Q8_0 rows of `cols` values (the
+// gate of stream s, element e is row s * n_embd + e), x their input columns. Writes what gemm_q8 followed by
+// hc_collapse (kernels/hc/hc.h) writes to mixed and q8 (bitwise), without the gate. xn is the mixer's normalized
+// streams, or null with `norm`: xn recomputed as res * scale * w from the residual, the norm's weights w and the
+// scales hc_combine_norm wrote. For gemm_q8_collapse_supports' shapes only.
+struct CollapseNorm {
+    const float* res = nullptr;
+    const float* w = nullptr;
+    const float* scales = nullptr;
+};
+inline bool gemm_q8_collapse_supports(Type type, int cols, int n_embd, int hc) {
+    return type == Type::Q8_0 && hc == 4 && n_embd % 32 == 0 && cols % 32 == 0 && cols <= 512;
+}
+void gemm_q8_collapse(const uint8_t* w, int cols, const Q8Columns& x, const float* xn, const CollapseNorm& norm,
+                      float* mixed, BlockQ8* q8, int n_embd, cudaStream_t stream);
+
 // ---- Routed experts over a chunk --------------------------------------------------------------------------------
 //
 // A chunk's routes (column t's rank-k expert is route t * k_used + k) grouped by expert: expert e's routes take slots
