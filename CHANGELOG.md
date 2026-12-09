@@ -5,6 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Several requests at once speculate: while others decode, each request drafts and the pass verifies the drafts most
+  likely accepted across the requests, with the same tokens.
+
 ## [0.8.7] - 2026-12-09
 
 ### Added

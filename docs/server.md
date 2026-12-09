@@ -230,8 +230,8 @@ supports an immediate follow-up.
 `--slots N` (1 to 8) runs up to N requests at once, for clients that send several at a time (an agent's
 subagents). Each request takes a slot with a KV cache of `--context` tokens of its own (`--slots 4 --context 65536`
 takes about the memory of one 262,144-token slot) and gets the same tokens it gets alone; their windows share the
-GPU's passes over the weights (architecture decision 16). While others decode, a request verifies one token a
-window, without speculation, and a new prompt is read in chunks of 512 tokens that take at most about half of the
+GPU's passes over the weights (architecture decision 16). While others decode, their drafts share each pass's
+8 columns, the likeliest first, and a new prompt is read in chunks of 512 tokens that take at most about half of the
 GPU's time. A request takes the slot whose last prompt it continues furthest, so a conversation's next turn finds its
 earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. More than one
 slot needs every expert resident.

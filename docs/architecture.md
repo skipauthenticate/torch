@@ -550,8 +550,12 @@ request gets alone, bit for bit.
   the last pass have all come back (to `verify()`, `prefill()` or the end of their request), so the pass's shared
   buffers hold each slot's results until it has read them (sample, accept, the draft layer's residuals); then the
   slots waiting run together, first come first. Every use of the CUDA stream holds one lock.
-- **One column each.** While other requests decode, a request verifies one column a window, without drafts or copied
-  passages; its draft layer still writes its K/V rows, so drafting resumes at full strength when it is alone again.
+- **Drafts in the pass.** While other requests decode, a request drafts at most 8 / S - 1 tokens (S requests
+  decoding) and offers them with their chances of acceptance (the window policy's learned rates, decision 13): the
+  pass takes each request's first column, then the drafts most likely accepted while the tokens a draft column is
+  expected to add per millisecond beat those of the pass so far (a pass cost line measured on the Orin), at most 8
+  columns in all. Which drafts run only changes how many tokens a window keeps, never which. No copied passages while
+  others decode; a request alone verifies as it would without slots.
 - **Prompts.** One prompt at a time holds the prefill chunk. While others decode, a prompt goes in chunks of at most
   512 tokens, and a chunk waits until the windows since the last one have had as much GPU time: prompts take about
   half of it at most.

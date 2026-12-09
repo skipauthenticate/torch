@@ -391,6 +391,7 @@ struct Model::Impl {
         // and its failure; whether it still reads its last window's columns (from that window to its next verify(),
         // prefill() or leave()); and whether it takes part in windows (from its first verify() to leave()).
         std::span<const int32_t> request;
+        std::span<const float> gains;  // Model::verify's: empty, or one per draft
         uint64_t ticket = 0;
         bool waiting = false, ran = false, holding = false, active = false;
         std::string failure;
@@ -1934,7 +1935,7 @@ struct Model::Impl {
     };
     std::array<double, 5> hs{};  // measurement: host ms in commit, embedding, before_window, launch, swaps
     int hs_windows = 0;
-    void verify(Slot& s, std::span<const int32_t> tokens) {
+    void verify(Slot& s, std::span<const int32_t> tokens, std::span<const float> gains = {}) {
         const int columns = static_cast<int>(tokens.size());
         if (columns < 1 || columns > kMaxColumns)
             throw Error("A window holds 1 to " + std::to_string(kMaxColumns) + " tokens, not " +
@@ -1945,14 +1946,22 @@ struct Model::Impl {
                             std::to_string(cfg.n_vocab) + ".");
         if (s.history.size() + tokens.size() > static_cast<size_t>(context))
             throw Error("The context of " + std::to_string(context) + " tokens is full; start a new sequence.");
+        if (!gains.empty() && gains.size() + 1 != tokens.size())
+            throw Error("A window's gains are one per token after the first.");
         std::unique_lock lock(batch);
         release(s);
         s.active = s.waiting = true, s.ran = false;
-        s.request = tokens, s.ticket = ++tickets;
+        s.request = tokens, s.gains = gains, s.ticket = ++tickets;
         while (!s.ran) {
-            if (!leading && std::none_of(slots.begin(), slots.end(), [](const auto& o) { return o->holding; }))
-                lead(lock);
-            else
+            if (!leading && std::none_of(slots.begin(), slots.end(), [](const auto& o) { return o->holding; })) {
+                try {
+                    lead(lock);
+                } catch (...) {  // nothing ran: this window leaves the queue, another slot may lead
+                    s.waiting = false;
+                    batch_moved.notify_all();
+                    throw;
+                }
+            } else
                 batch_moved.wait(lock);
         }
         if (!s.failure.empty())
@@ -1967,23 +1976,56 @@ struct Model::Impl {
         batch_moved.notify_all();
     }
 
+    // The pass's columns (`batch` held): each waiting slot's first token, first come first, a window without gains or
+    // alone whole (it waits for the next pass if it does not fit), then the drafts by marginal acceptance: a draft
+    // column goes in while the tokens it is expected to add per millisecond of pass beat the pass's tokens per
+    // millisecond so far, by a pass cost line (kPass* below, measured on the Orin with Qwen4-35B-A3B). Which drafts
+    // run never changes a request's tokens, only how many a window keeps.
+    std::vector<Window> allocate(std::span<Slot* const> queue) const {
+        constexpr double kPassMs = 26.0, kPassColumnMs = 6.0, kPassSlotMs = 1.0;
+        std::vector<Window> windows;
+        int columns = 0;
+        for (Slot* o : queue) {
+            const size_t want = o->gains.empty() || queue.size() == 1 ? o->request.size() : 1;
+            if (columns + static_cast<int>(want) <= kMaxColumns) {
+                windows.push_back({o, o->request.first(want)});
+                columns += static_cast<int>(want);
+            }
+        }
+        struct Offer {
+            float gain;
+            size_t window;
+        };
+        std::vector<Offer> offers;  // per window in draft order, each no more likely than the one before
+        for (size_t w = 0; w < windows.size(); ++w) {
+            float gain = 1.0f;
+            for (size_t j = 0; windows[w].tokens.size() == 1 && j < windows[w].slot->gains.size(); ++j)
+                offers.push_back({gain = std::min(gain, windows[w].slot->gains[j]), w});
+        }
+        std::stable_sort(offers.begin(), offers.end(), [](const Offer& x, const Offer& y) { return x.gain > y.gain; });
+        double tokens = static_cast<double>(windows.size()),
+               pass = kPassMs + kPassColumnMs * (columns - 1) + kPassSlotMs * (static_cast<double>(windows.size()) - 1);
+        for (const Offer& o : offers) {
+            if (columns == kMaxColumns || o.gain * pass <= kPassColumnMs * tokens)
+                break;
+            Window& w = windows[o.window];
+            w.tokens = w.slot->request.first(w.tokens.size() + 1);
+            ++columns, tokens += o.gain, pass += kPassColumnMs;
+        }
+        return windows;
+    }
+
     // Runs one window for the waiting slots (`lock` on `batch`, released while the window runs).
     void lead(std::unique_lock<std::mutex>& lock) {
-        leading = true;
         std::vector<Slot*> queue;
         for (const auto& o : slots)
             if (o->waiting)
                 queue.push_back(o.get());
         std::sort(queue.begin(), queue.end(), [](const Slot* x, const Slot* y) { return x->ticket < y->ticket; });
-        std::vector<Window> windows;
-        int columns = 0;
-        for (Slot* o : queue)
-            if (columns + static_cast<int>(o->request.size()) <= kMaxColumns) {
-                windows.push_back({o, o->request});
-                columns += static_cast<int>(o->request.size());
-            }
+        std::vector<Window> windows = allocate(queue);
         std::sort(windows.begin(), windows.end(),  // slot order: fewer layouts to record
                   [](const Window& x, const Window& y) { return x.slot->index < y.slot->index; });
+        leading = true;  // only once nothing above can throw: a leader that never ran would hold every verify()
         lock.unlock();
         std::string failure;
         double took = 0;  // with the stream held
@@ -2024,9 +2066,10 @@ struct Model::Impl {
     }
 
     // Another slot takes part in windows.
-    bool shared(const Slot& s) {
+    int others(const Slot& s) {
         const std::lock_guard lock(batch);
-        return std::any_of(slots.begin(), slots.end(), [&](const auto& o) { return o.get() != &s && o->active; });
+        return static_cast<int>(
+            std::count_if(slots.begin(), slots.end(), [&](const auto& o) { return o.get() != &s && o->active; }));
     }
 
     // Runs the windows of these sequences as one pass over the model (milestone M4's window, one segment of columns per
@@ -2684,9 +2727,13 @@ bool Model::decode(int32_t token) noexcept {
     return no_throw(s, true, [&] { impl_->decode(s, token); });
 }
 
-bool Model::verify(std::span<const int32_t> tokens) noexcept {
+bool Model::verify(std::span<const int32_t> tokens, std::span<const float> gains) noexcept {
     auto& s = impl_->at(slot_);
-    return no_throw(s, true, [&] { impl_->verify(s, tokens); });
+    return no_throw(s, true, [&] { impl_->verify(s, tokens, gains); });
+}
+
+int Model::window_columns() const noexcept {
+    return impl_->at(slot_).window;
 }
 
 bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions, std::span<const float* const> rows,
@@ -2841,7 +2888,11 @@ void Model::leave() noexcept {
 }
 
 bool Model::shared() const {
-    return impl_->shared(impl_->at(slot_));
+    return others() > 0;
+}
+
+int Model::others() const {
+    return impl_->others(impl_->at(slot_));
 }
 
 std::unique_lock<std::mutex> Model::stream_lock() const {
