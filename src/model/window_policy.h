@@ -60,6 +60,11 @@ public:
     // called after the next window's drafting has begun.
     int width();
 
+    // With other requests in the pass (batching): for the first `drafts` drafts of the current window, the chance
+    // that each and every one before it are accepted (q_1 .. q_drafts above), and they count as verified for
+    // observe(), which then learns from the ones the pass ran.
+    std::vector<float> chances(int drafts);
+
     // After a window verified `drafts` drafts and the target accepted `accepted` of them (0 .. drafts), which took
     // window_ms in all: updates the acceptance rates (from the current window's draft probabilities) and the cost line.
     void observe(int drafts, int accepted, double window_ms);

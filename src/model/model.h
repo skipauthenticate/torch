@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -145,7 +146,11 @@ public:
     // Runs 1 to kMaxColumns tokens at the next positions as one window (milestone M4): afterwards argmax(t) and
     // logits(t) are the results after tokens[0..t], equal bit for bit to decoding the tokens one at a time. All of
     // them join the sequence until accept() keeps fewer. decode(token) is a window of one. Errors as decode().
-    bool verify(std::span<const int32_t> tokens) noexcept;
+    // With other slots' windows in the pass (Options::slots), gains (one per token after the first: the chance that it
+    // and every earlier draft are accepted) let the pass verify fewer of the tokens, so that the pass's columns go to
+    // the drafts most likely accepted: window_columns() then says how many ran. Without gains the window runs whole.
+    bool verify(std::span<const int32_t> tokens, std::span<const float> gains = {}) noexcept;
+    int window_columns() const noexcept;  // the tokens the last verify() ran
     // Keeps the first n tokens of the last window (1 <= n <= its width), as if only they had been decoded. The
     // window's results are not valid afterwards: read them first.
     bool accept(int n) noexcept;
@@ -241,6 +246,14 @@ public:
     void leave() noexcept;
     // Another slot takes part in windows (from its first verify() to its leave()).
     bool shared() const;
+    int others() const;               // how many other slots take part in windows
+    int slot_count() const noexcept;  // Options::slots
+    // Work the slots share after a pass (the draft layer's: Draft::run). Each slot of the last pass calls it with its
+    // job; once every one of them has a job waiting, has had one run since that pass, or has gone on to verify(),
+    // prefill() or leave(), one of the threads runs `run` over the waiting jobs (in slot order) with the stream's lock
+    // held, and each call returns after it. A slot that was not in the last pass waits for no one. Throws Error when
+    // `run` failed.
+    void gather(void* job, const std::function<void(std::span<void* const>)>& run) const;
     int slot() const noexcept { return slot_; }
     // The stream's lock, which the calls above take themselves: work on stream() outside them (the draft layer, the
     // vision encoder) holds it.

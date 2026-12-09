@@ -2139,7 +2139,7 @@ constexpr int kPlanarUnits = 64;  // q6k_planar_supports: rows of 2,048 values, 
 // them as dot_unit<Q6_K> does (each 16-value half's exact sum of (q - 32) * a, times its scale), canonical order.
 __global__ void __launch_bounds__(kThreads)
     gemv_q6k_planar_kernel(const uint8_t* __restrict__ w, int rows, int count, const BlockQ8* __restrict__ x,
-                           float* __restrict__ y) {
+                           float* __restrict__ y, int columns) {
     constexpr int U = kPlanarUnits, kPerLane = U / kWarp;
     const int lane = threadIdx.x % kWarp, row = blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp;
     if (row >= count)
@@ -2157,32 +2157,36 @@ __global__ void __launch_bounds__(kThreads)
         const int u = lane + kWarp * i;
         low[i] = __ldg(lo + u), high[i] = __ldg(hi + u), scales[i] = __ldg(sc + u), ds[i] = __ldg(d + u / 8);
     }
-    float acc = 0.0f;
+    for (int col = 0; col < columns; ++col, x += U, y += count) {  // the row's weights read once for every column
+        float acc = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kPerLane; ++i) {
-        const BlockQ8& b = x[lane + kWarp * i];
-        int q[8], sum[2];
+        for (int i = 0; i < kPerLane; ++i) {
+            const BlockQ8& b = x[lane + kWarp * i];
+            int q[8], sum[2];
 #pragma unroll
-        for (int k = 0; k < 8; ++k)
-            q[k] = reinterpret_cast<const int*>(b.q)[k];
+            for (int k = 0; k < 8; ++k)
+                q[k] = reinterpret_cast<const int*>(b.q)[k];
 #pragma unroll
-        for (int h = 0; h < 2; ++h)  // the (q - 32) offset: -32 times the half's activation sum
-            sum[h] = -32 * __dp4a(q[4 * h], 0x01010101,
-                                  __dp4a(q[4 * h + 1], 0x01010101,
-                                         __dp4a(q[4 * h + 2], 0x01010101, __dp4a(q[4 * h + 3], 0x01010101, 0))));
-        const uint32_t lw[4] = {low[i].x, low[i].y, low[i].z, low[i].w}, hw[2] = {high[i].x, high[i].y};
+            for (int h = 0; h < 2; ++h)  // the (q - 32) offset: -32 times the half's activation sum
+                sum[h] = -32 * __dp4a(q[4 * h], 0x01010101,
+                                      __dp4a(q[4 * h + 1], 0x01010101,
+                                             __dp4a(q[4 * h + 2], 0x01010101, __dp4a(q[4 * h + 3], 0x01010101, 0))));
+            const uint32_t lw[4] = {low[i].x, low[i].y, low[i].z, low[i].w}, hw[2] = {high[i].x, high[i].y};
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t l4 = (j % 2 == 0 ? lw[j / 2] : lw[j / 2] >> 4) & 0x0f0f0f0fu;
-            const uint32_t h2 = (hw[j / 4] >> 2 * (j % 4) & 0x03030303u) << 4;
-            sum[j / 4] = __dp4a(static_cast<int>(l4 | h2), q[j], sum[j / 4]);
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t l4 = (j % 2 == 0 ? lw[j / 2] : lw[j / 2] >> 4) & 0x0f0f0f0fu;
+                const uint32_t h2 = (hw[j / 4] >> 2 * (j % 4) & 0x03030303u) << 4;
+                sum[j / 4] = __dp4a(static_cast<int>(l4 | h2), q[j], sum[j / 4]);
+            }
+            const int total =
+                static_cast<int8_t>(scales[i] & 0xff) * sum[0] + static_cast<int8_t>(scales[i] >> 8) * sum[1];
+            acc +=
+                __half2float(__ushort_as_half(ds[i])) * __half2float(__ushort_as_half(b.d)) * static_cast<float>(total);
         }
-        const int total = static_cast<int8_t>(scales[i] & 0xff) * sum[0] + static_cast<int8_t>(scales[i] >> 8) * sum[1];
-        acc += __half2float(__ushort_as_half(ds[i])) * __half2float(__ushort_as_half(b.d)) * static_cast<float>(total);
+        acc = warp_sum(acc);
+        if (lane == 0)
+            y[row] = acc;
     }
-    acc = warp_sum(acc);
-    if (lane == 0)
-        y[row] = acc;
 }
 
 }  // namespace
@@ -2221,10 +2225,11 @@ void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* ou
     }
 }
 
-void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream) {
-    if (!q6k_planar_supports(cols) || count > rows)
-        throw Error("gemv_q6k_planar takes rows of 2,048 values; this is a bug in the engine.");
-    gemv_q6k_planar_kernel<<<blocks_for(count, kThreads / kWarp), kThreads, 0, stream>>>(w, rows, count, x, y);
+void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream,
+                     int columns) {
+    if (!q6k_planar_supports(cols) || count > rows || columns < 1 || columns > 8)
+        throw Error("gemv_q6k_planar takes rows of 2,048 values and 1 to 8 columns; this is a bug in the engine.");
+    gemv_q6k_planar_kernel<<<blocks_for(count, kThreads / kWarp), kThreads, 0, stream>>>(w, rows, count, x, y, columns);
 }
 
 }  // namespace torch::kernels

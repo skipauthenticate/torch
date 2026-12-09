@@ -144,6 +144,16 @@ int WindowPolicy::width() {
     return best_d;
 }
 
+std::vector<float> WindowPolicy::chances(int drafts) {
+    drafts = std::clamp(drafts, 0, static_cast<int>(probabilities_.size()));
+    verified_.assign(probabilities_.begin(), probabilities_.begin() + drafts);
+    std::vector<float> out;
+    double chance = 1.0;
+    for (int i = 0; i < drafts; ++i)
+        out.push_back(static_cast<float>(chance *= acceptance(probabilities_[static_cast<size_t>(i)], i + 1)));
+    return out;
+}
+
 // Weighted least squares over the scaled seed line and the recent windows; the step is kept from going negative
 // (a wider window never costs less).
 void WindowPolicy::fit_costs() {

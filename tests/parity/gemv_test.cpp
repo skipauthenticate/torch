@@ -720,6 +720,27 @@ void check_q6k_planar() {
         std::bit_cast<uint32_t>(c[777]) == 0xffffffffu;
     CHECK(same);
     std::printf("%-40s %s\n", "q6k planar 1000x2048, prefix 777", same ? "ok" : "FAIL");
+    // three columns at once (the draft layer's batched pass), each bitwise its one-column launch
+    constexpr int kColumns = 3;
+    std::vector<float> xs;
+    for (int col = 0; col < kColumns; ++col) {
+        const std::vector<float> x = activations(kCols, 150 + col);
+        xs.insert(xs.end(), x.begin(), x.end());
+    }
+    DeviceBuffer<BlockQ8> dxs(quantize(xs));
+    DeviceBuffer<float> wide(static_cast<size_t>(777) * kColumns), one(777);
+    kernels::gemv_q6k_planar(dp.get(), kRows, 777, kCols, dxs.get(), wide.get(), nullptr, kColumns);
+    const std::vector<float> got = wide.download();
+    bool columns_same = true;
+    for (int col = 0; col < kColumns; ++col) {
+        kernels::gemv_q6k_planar(dp.get(), kRows, 777, kCols, dxs.get() + col * (kCols / 32), one.get(), nullptr);
+        const std::vector<float> o = one.download();
+        columns_same = columns_same && std::equal(o.begin(), o.end(), got.begin() + col * 777, [](float x, float y) {
+                           return std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(y);
+                       });
+    }
+    CHECK(columns_same);
+    std::printf("%-40s %s\n", "q6k planar 3 columns", columns_same ? "ok" : "FAIL");
 }
 
 // moe_gate_up and moe_down (a window's routed and shared experts in two launches) against the launches they replace,

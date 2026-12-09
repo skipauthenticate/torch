@@ -2,9 +2,11 @@
 // each the very results it gets alone.
 //
 //   batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...
-//       One slot per prompt, each prompt prefilled alone. Then STEPS one-token windows of every slot at once, each slot
-//       on a thread of its own (the argmax fed back), against the same windows of each slot alone (rewound to its
-//       prompt): every window's logits must be byte-identical.
+//       One slot per prompt, each prompt prefilled alone. Then STEPS windows of every slot at once, each slot on a
+//       thread of its own, against the same windows of each slot alone (rewound to its prompt): every column's logits
+//       must be byte-identical. Window t of slot i has 1 + (t + i) % (8 / slots) columns (the argmax fed back, then
+//       prompt tokens as drafts) and keeps 1 + (3 t + i) % width of them (accept() cuts the rest), so cut windows of
+//       several widths share passes.
 //   batch_test requests MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...
 //       One slot per prompt, requests as the server runs them (speculative, the draft layer of each slot, wide copy
 //       checks): greedy, then sampled with a seed (the last prompt also with penalties). Each request alone, one after
@@ -131,15 +133,24 @@ int windows(int argc, char** argv) {
     const auto run = [&](int i, std::vector<std::string>& digests) {
         model::Model& m = *s.models[static_cast<size_t>(i)];
         m.rewind();
-        int32_t next = first[static_cast<size_t>(i)];
+        const std::vector<int32_t>& p = prompts[static_cast<size_t>(i)];
+        std::vector<int32_t> win{first[static_cast<size_t>(i)]};
         for (int t = 0; t < steps; ++t) {
-            expect(m.verify(std::span(&next, 1)), m.error());
-            const std::span<const float> logits = m.logits(0);
-            expect(logits.size() == vocab, "no logits");
-            const auto d =
-                Sha256().add({reinterpret_cast<const uint8_t*>(logits.data()), logits.size_bytes()}).digest();
+            const int width = 1 + (t + i) % std::max(1, model::kMaxColumns / n), keep = 1 + (3 * t + i) % width;
+            for (int j = 1; j < width; ++j)
+                win.push_back(p[static_cast<size_t>(t * 7 + j) % p.size()]);
+            expect(m.verify(win), m.error());
+            Sha256 h;
+            for (int c = 0; c < width; ++c) {
+                const std::span<const float> logits = m.logits(c);
+                expect(logits.size() == vocab, "no logits");
+                h.add({reinterpret_cast<const uint8_t*>(logits.data()), logits.size_bytes()});
+            }
+            const auto d = h.digest();
             digests.emplace_back(reinterpret_cast<const char*>(d.data()), d.size());
-            next = m.argmax(0);
+            win.assign(1, m.argmax(keep - 1));
+            if (keep < width)
+                expect(m.accept(keep), m.error());
         }
         m.leave();
     };
@@ -154,7 +165,9 @@ int windows(int argc, char** argv) {
                        together[static_cast<size_t>(i)][static_cast<size_t>(t)],
                    "slot " + std::to_string(i) + ": the logits of window " + std::to_string(t) +
                        " differ from the slot's alone");
-    std::printf("windows: %d slots x %d one-token windows together, every logit byte equal to each alone\n", n, steps);
+    std::printf(
+        "windows: %d slots x %d windows (1 to %d columns, cut) together, every logit byte equal to each alone\n", n,
+        steps, std::max(1, model::kMaxColumns / n));
     return 0;
 }
 
@@ -297,13 +310,14 @@ int speed(int argc, char** argv) {
     progress("speed: prompts in");
     std::vector<double> seconds(static_cast<size_t>(n));
     std::vector<size_t> made(static_cast<size_t>(n));
+    std::vector<runtime::Result> results(static_cast<size_t>(n));
     const model::DecodeTimes before = e.s->models[0]->decode_times();
     const auto start = std::chrono::steady_clock::now();
     at_once(n, 0, [&](int i) {
         const auto& p = prompts[static_cast<size_t>(i)];
         const auto began = std::chrono::steady_clock::now();
-        made[static_cast<size_t>(i)] =
-            e.generators[static_cast<size_t>(i)]->generate(e.request(p, tokens)).sequence.size() - p.size();
+        results[static_cast<size_t>(i)] = e.generators[static_cast<size_t>(i)]->generate(e.request(p, tokens));
+        made[static_cast<size_t>(i)] = results[static_cast<size_t>(i)].sequence.size() - p.size();
         seconds[static_cast<size_t>(i)] =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     });
@@ -322,6 +336,13 @@ int speed(int argc, char** argv) {
         "PLE reads %.0f ms and the GPU %.0f ms\n",
         n, total, all, static_cast<double>(total) / all, each.c_str(), after.total - before.total,
         after.ple - before.ple, after.gpu - before.gpu);
+    for (int i = 0; i < n; ++i) {
+        const runtime::Result& r = results[static_cast<size_t>(i)];
+        const double w = std::max(1, r.windows);
+        std::printf(
+            "  slot %d: %d windows, %d drafts verified, %.2f tokens, %.1f ms verifying, %.1f ms drafting a window\n", i,
+            r.windows, r.verified_drafts, r.window_tokens / w, r.verify_ms / w, r.extend_ms / w);
+    }
     return 0;
 }
 

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,7 +60,8 @@ int ring_rows(int context) {
 
 // The draft's device memory: a K/V cache per variant first (zeroed with `zeros` at start), the inputs of an extend's
 // columns (embedding and positions per column), then the activations: kMaxColumns columns of those the KV-only pass
-// uses (it runs an extend's positions as columns), one column of the rest.
+// uses (it runs an extend's positions as columns), `full` columns of the rest (1, or kMaxColumns with several slots:
+// the slots' full passes at once, Impl::run_jobs).
 struct Buffers {
     std::vector<uint16_t*> k_cache, v_cache;  // per variant: [ring_rows][kv heads x head dim], F16
     float* zeros;                             // hc zeros: the inject that adds e to every stream with weight 1
@@ -79,7 +81,7 @@ struct Buffers {
     kernels::ArgmaxResult *best, *scratch;
     BlockQ8 *q8, *q8_h;
 
-    void lay_out(Layout& d, const Config& c, int context, size_t variants) {
+    void lay_out(Layout& d, const Config& c, int context, size_t variants, size_t full) {
         const size_t E = static_cast<size_t>(c.n_embd), HCD = static_cast<size_t>(c.hc) * E;
         const size_t KV = static_cast<size_t>(c.n_head_kv * c.head_dim),
                      HD = static_cast<size_t>(c.n_head * c.head_dim);
@@ -99,20 +101,21 @@ struct Buffers {
         res = d.take<float>(HCD * C), xn = d.take<float>(HCD * C);
         lo = d.take<float>(static_cast<size_t>(c.hc_rank) * C), hc_gate = d.take<float>(HCD * C);
         mixed = d.take<float>(E * C);
-        inject = d.take<float>(static_cast<size_t>(c.hc)), out = d.take<float>(E);
+        inject = d.take<float>(static_cast<size_t>(c.hc) * full), out = d.take<float>(E * full);
         en = d.take<float>(E * C), e = d.take<float>(E * C), n = d.take<float>(HCD * C);
-        q = d.take<float>(2 * HD), k = d.take<float>(KV * C), v = d.take<float>(KV * C), attn = d.take<float>(HD);
+        q = d.take<float>(2 * HD * full), k = d.take<float>(KV * C), v = d.take<float>(KV * C);
+        attn = d.take<float>(HD * full);
         const int64_t scratch_floats = kernels::attention_scratch_floats(c.n_head, static_cast<int>(rows), 1);
         attn_scratch = d.take<float>(static_cast<size_t>(scratch_floats));
-        router = d.take<float>(static_cast<size_t>(c.n_expert)), weights = d.take<float>(K);
-        hx = d.take<float>(K * FF), y = d.take<float>(K * E);
-        shared_g = d.take<float>(SH), shared_u = d.take<float>(SH), shared_h = d.take<float>(SH);
-        shared_y = d.take<float>(E), shared_gate = d.take<float>(1);
-        ids = d.take<int32_t>(K), table = d.take<const uint8_t*>(3 * K);
+        router = d.take<float>(static_cast<size_t>(c.n_expert) * full), weights = d.take<float>(K * full);
+        hx = d.take<float>(K * FF * full), y = d.take<float>(K * E);
+        shared_g = d.take<float>(SH), shared_u = d.take<float>(SH), shared_h = d.take<float>(SH * full);
+        shared_y = d.take<float>(E), shared_gate = d.take<float>(full);
+        ids = d.take<int32_t>(K * full), table = d.take<const uint8_t*>(3 * K * full);
         columns = d.take<uint8_t>(K), rank = d.take<int8_t>(K * kMaxColumns), count = d.take<int32_t>(1);
-        logits = d.take<float>(static_cast<size_t>(c.n_vocab)), prob = d.take<float>(1);
-        best = d.take<kernels::ArgmaxResult>(1), scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
-        q8 = d.take<BlockQ8>(std::max(HCD, HD) * C / 32), q8_h = d.take<BlockQ8>(K * FF / 32);
+        logits = d.take<float>(static_cast<size_t>(c.n_vocab) * full), prob = d.take<float>(full);
+        best = d.take<kernels::ArgmaxResult>(full), scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
+        q8 = d.take<BlockQ8>(std::max(HCD, HD) * C / 32), q8_h = d.take<BlockQ8>(K * FF / 32 * full);
     }
 };
 
@@ -124,15 +127,15 @@ struct Host {
     kernels::ArgmaxResult* best;
     float* prob;
 
-    static uint64_t bytes(const Config& c) {
+    static uint64_t bytes(const Config& c, uint64_t full) {
         return kMaxColumns * (static_cast<uint64_t>(c.n_embd) * sizeof(float) + 3 * sizeof(int32_t)) +
-               sizeof(kernels::ArgmaxResult) + sizeof(float);
+               full * (sizeof(kernels::ArgmaxResult) + sizeof(float));
     }
-    void lay_out(uint8_t* at, const Config& c) {
+    void lay_out(uint8_t* at, const Config& c, size_t full) {
         embd = reinterpret_cast<float*>(at);
         pos = reinterpret_cast<int32_t*>(embd + static_cast<size_t>(kMaxColumns) * static_cast<size_t>(c.n_embd));
         best = reinterpret_cast<kernels::ArgmaxResult*>(pos + 3 * kMaxColumns);
-        prob = reinterpret_cast<float*>(best + 1);
+        prob = reinterpret_cast<float*>(best + full);
     }
 };
 
@@ -143,11 +146,16 @@ int max_head_rows(const std::vector<DraftVariant>& variants) {
     return rows;
 }
 
-uint64_t device_bytes(const Config& c, int context, size_t variants) {
+uint64_t device_bytes(const Config& c, int context, size_t variants, size_t full) {
     Layout dry(nullptr);
     Buffers b;
-    b.lay_out(dry, c, context, variants);
+    b.lay_out(dry, c, context, variants, full);
     return dry.used();
+}
+
+// The columns of full passes a draft lays out: all slots' at once with several (Draft::Impl::run_jobs).
+size_t full_columns(int slots) {
+    return slots > 1 ? kMaxColumns : 1;
 }
 
 }  // namespace
@@ -173,6 +181,10 @@ struct Draft::Impl {
     // (the same result, bit for bit).
     const bool eager = std::getenv("TORCH_EAGER") != nullptr;
     std::vector<cudaGraphExec_t> graphs;
+    // With several slots: the full passes of the slots' jobs at once in this draft's buffers, a graph per layout
+    // (run_jobs' key).
+    const size_t full_cols = full_columns(trunk.slot_count());
+    std::map<std::vector<int>, cudaGraphExec_t> batch_graphs;
 
     Impl(const Model& m, const std::filesystem::path& path, std::vector<DraftVariant> vs, std::vector<int32_t> ids,
          int ctx)
@@ -245,16 +257,16 @@ struct Draft::Impl {
     // column tables.
     void allocate() {
         void* d = nullptr;
-        const uint64_t bytes = device_bytes(cfg, context, variants.size());
+        const uint64_t bytes = device_bytes(cfg, context, variants.size(), full_cols);
         TORCH_CUDA_CHECK(cudaMalloc(&d, bytes));
         device = static_cast<uint8_t*>(d);
         Layout layout(device);
-        b.lay_out(layout, cfg, context, variants.size());
+        b.lay_out(layout, cfg, context, variants.size(), full_cols);
         TORCH_CUDA_CHECK(cudaMemsetAsync(device, 0, b.zeroed, stream));
         void* h = nullptr;
-        TORCH_CUDA_CHECK(cudaHostAlloc(&h, Host::bytes(cfg), cudaHostAllocDefault));
+        TORCH_CUDA_CHECK(cudaHostAlloc(&h, Host::bytes(cfg, full_cols), cudaHostAllocDefault));
         host = static_cast<uint8_t*>(h);
-        hb.lay_out(host, cfg);
+        hb.lay_out(host, cfg, full_cols);
         const int K = cfg.n_expert_used;
         const std::vector<uint8_t> columns(static_cast<size_t>(K), 1);
         std::vector<int8_t> rank(static_cast<size_t>(K) * kMaxColumns, -1);
@@ -271,6 +283,8 @@ struct Draft::Impl {
         for (cudaGraphExec_t g : graphs)
             if (g)
                 cudaGraphExecDestroy(g);
+        for (const auto& [key, g] : batch_graphs)
+            cudaGraphExecDestroy(g);
         if (device)
             cudaFree(device);
         if (host)
@@ -346,6 +360,50 @@ struct Draft::Impl {
         matvec(L.wo, b.attn, b.out);
     }
 
+    // The experts' two fused launches apply (moe_gate_up, moe_down).
+    bool fused(const Layer& L) const {
+        const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert;
+        const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+        return L.gate_exps.type == L.up_exps.type && L.shared_gate.type == L.shared_up.type && aligned(w->gate_exps) &&
+               aligned(w->up_exps) && aligned(w->down_exps) && L.gate_exps.slice_bytes % 16 == 0 &&
+               L.down_exps.slice_bytes % 16 == 0 && aligned(L.shared_gate.data) && aligned(L.shared_up.data) &&
+               aligned(L.shared_down.data) &&
+               kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type,
+                                           E, FF, cfg.n_ff_shared, K);
+    }
+
+    // The experts of full-pass column c (several slots' passes at once: run_jobs), as experts() with the fused
+    // launches and a BF16 router (batchable()).
+    void experts_column(const Layer& L, int c) {
+        const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert, SH = cfg.n_ff_shared;
+        const size_t u = static_cast<size_t>(c);
+        const float* mixed = b.mixed + u * static_cast<size_t>(E);
+        const BlockQ8* q8 = b.q8 + u * static_cast<size_t>(E / 32);
+        float *router = b.router + u * static_cast<size_t>(cfg.n_expert), *weights = b.weights + u * K,
+              *gate = b.shared_gate + u, *hx = b.hx + u * static_cast<size_t>(K) * FF,
+              *sh = b.shared_h + u * static_cast<size_t>(SH), *out = b.out + u * static_cast<size_t>(E);
+        int32_t* ids = b.ids + u * K;
+        const uint8_t** table = b.table + u * 3 * K;
+        BlockQ8* q8_h = b.q8_h + u * static_cast<size_t>(K) * FF / 32;
+        kernels::gemv_bf16_pair(L.router.data, L.router.rows, L.shared_gate_inp.data, L.shared_gate_inp.rows, E, mixed,
+                                router, gate, stream);
+        kernels::router_top_k(router, cfg.n_expert, K, ids, weights, stream);
+        kernels::expert_table(
+            ids, K, {w->gate_exps, w->up_exps, w->down_exps, L.gate_exps.slice_bytes, L.down_exps.slice_bytes}, table,
+            stream);
+        kernels::moe_gate_up(L.gate_exps.type, table, table + K, b.columns, b.rank, b.count, K, K, FF,
+                             L.shared_gate.data, L.shared_up.data, SH, E, q8, hx, sh, 1, stream);
+        kernels::quantize_q8(hx, int64_t{K} * FF, q8_h, stream);
+        kernels::moe_down(L.down_exps.type, table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data, E, FF,
+                          SH, q8_h, sh, weights, gate, out, 1, stream);
+    }
+
+    // Several slots' full passes can run at once (run_jobs): the experts' fused launches and a BF16 router.
+    bool batchable() const {
+        const Layer& L = w->layer;
+        return full_cols > 1 && fused(L) && L.router.type == Type::BF16 && L.shared_gate_inp.type == Type::BF16;
+    }
+
     void experts(const Layer& L) {
         const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert;
         if (L.router.type == Type::BF16 && L.shared_gate_inp.type == Type::BF16) {  // one launch, bitwise the two
@@ -359,13 +417,7 @@ struct Draft::Impl {
         kernels::expert_table(
             b.ids, K, {w->gate_exps, w->up_exps, w->down_exps, L.gate_exps.slice_bytes, L.down_exps.slice_bytes},
             b.table, stream);
-        const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
-        if (L.gate_exps.type == L.up_exps.type && L.shared_gate.type == L.shared_up.type && aligned(w->gate_exps) &&
-            aligned(w->up_exps) && aligned(w->down_exps) && L.gate_exps.slice_bytes % 16 == 0 &&
-            L.down_exps.slice_bytes % 16 == 0 && aligned(L.shared_gate.data) && aligned(L.shared_up.data) &&
-            aligned(L.shared_down.data) &&
-            kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type, E,
-                                        FF, cfg.n_ff_shared, K)) {  // two launches, bitwise the ones below
+        if (fused(L)) {  // two launches, bitwise the ones below
             kernels::moe_gate_up(L.gate_exps.type, b.table, b.table + K, b.columns, b.rank, b.count, K, K, FF,
                                  L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E, b.q8, b.hx, b.shared_h, 1,
                                  stream);
@@ -470,10 +522,10 @@ struct Draft::Impl {
         hb.pos[2 * kMaxColumns + c] = std::min(position, rows - 1);
     }
 
-    // The drafted token of the last full pass, after the GPU has finished.
-    Drafted result(const DraftVariant& dv) const {
-        const int32_t row = hb.best->index;
-        return {dv.head_rows > 0 ? vocab[static_cast<size_t>(row)] : row, *hb.prob};
+    // The drafted token of the last full pass (of its column c), after the GPU has finished.
+    Drafted result(const DraftVariant& dv, int c = 0) const {
+        const int32_t row = hb.best[c].index;
+        return {dv.head_rows > 0 ? vocab[static_cast<size_t>(row)] : row, hb.prob[c]};
     }
 
     // Runs what `enqueue` puts on the stream: directly when eager, else graph `index`, recorded at its first use (every
@@ -512,27 +564,42 @@ struct Draft::Impl {
         return variants.size() * 2 * (kMaxColumns + 1) + static_cast<size_t>(variant);
     }
 
-    void run(int variant, int t, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
-             const std::function<bool(int, float)>& more) {
-        const auto on = trunk.stream_lock();
-        const int n = static_cast<int>(next.size());
-        if (variant < 0 || variant >= static_cast<int>(variants.size()) || depth < 0 || depth > kMaxDepth || n < 1 ||
-            n > kMaxColumns)
+    // A Draft::run call.
+    struct Job {
+        Impl* d;
+        int variant, t;
+        std::span<const int32_t> next;
+        int depth;
+        std::vector<Drafted>* out;
+        const std::function<bool(int, float)>* more;
+    };
+
+    // Draft::run's argument checks (before any work, so that one slot's mistake never fails another's).
+    void check(const Job& j) const {
+        const int n = static_cast<int>(j.next.size());
+        if (j.variant < 0 || j.variant >= static_cast<int>(variants.size()) || j.depth < 0 || j.depth > kMaxDepth ||
+            n < 1 || n > kMaxColumns)
             throw Error("Ask for an existing draft variant, 1 to " + std::to_string(kMaxColumns) +
                         " positions and a depth between 0 and " + std::to_string(kMaxDepth) + ".");
-        for (const int32_t token : next)  // a negative id is an image token (Model::prefill)
+        for (const int32_t token : j.next)  // a negative id is an image token (Model::prefill)
             if (token >= cfg.n_vocab || (token < 0 && (cfg.image_token < 0 || !trunk.mrope())))
                 throw Error("Token id " + std::to_string(token) + " is outside the vocabulary.");
-        if (t < 0 || t + n > trunk.position())
+        if (j.t < 0 || j.t + n > trunk.position())
             throw Error("Draft from positions the trunk has computed in its last window.");
-        const int last = t + n - 1 + std::max(depth - 1, 0);
+        const int last = j.t + n - 1 + std::max(j.depth - 1, 0);
         if (last >= context)
             throw Error("Drafting to position " + std::to_string(last) + " passes the context of " +
                         std::to_string(context) + " tokens.");
+    }
+
+    // One job alone (the stream's lock held).
+    void run(const Job& j) {
+        const int n = static_cast<int>(j.next.size()), variant = j.variant, depth = j.depth, t = j.t;
         const DraftVariant& dv = variants[static_cast<size_t>(variant)];
+        std::vector<Drafted>& out = *j.out;
         out.clear();
         for (int i = 0; i < n; ++i)
-            set_slot(i, next[static_cast<size_t>(i)], t + i);
+            set_slot(i, j.next[static_cast<size_t>(i)], t + i);
         launch(extend_graph(variant, depth > 0, n), [&] {
             upload(n);
             if (const int kv = depth > 0 ? n - 1 : n; kv > 0)
@@ -544,10 +611,10 @@ struct Draft::Impl {
             TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
             out.push_back(result(dv));
         }
-        for (int j = 1; j < depth; ++j) {  // from S' and the previous draft, one position further each
-            if (more && !more(j, out.back().prob))
+        for (int k = 1; k < depth; ++k) {  // from S' and the previous draft, one position further each
+            if (*j.more && !(*j.more)(k, out.back().prob))
                 break;
-            set_slot(0, out.back().token, t + n - 1 + j);
+            set_slot(0, out.back().token, t + n - 1 + k);
             launch(step_graph(variant), [&] {
                 upload(1);
                 full(variant, b.res, 0);
@@ -557,6 +624,162 @@ struct Draft::Impl {
         }
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
+    }
+
+    // The slots' jobs after a pass (Model::gather, the stream's lock held). Each job's KV-only positions run on its
+    // own draft as alone; then the full passes of every job that drafts run at once in the first job's buffers, one
+    // column each (its own K/V ring, positions and images), step after step while jobs go on drafting: the head and
+    // the layer's matrices are read once for all of them. Each column is bitwise its one-column pass.
+    static void run_jobs(std::span<void* const> all) {
+        std::vector<Job*> jobs;
+        for (void* p : all)
+            jobs.push_back(static_cast<Job*>(p));
+        Impl& lead = *jobs[0]->d;
+        const bool together =
+            jobs.size() > 1 && lead.batchable() &&
+            std::all_of(jobs.begin(), jobs.end(), [&](const Job* j) { return j->variant == jobs[0]->variant; });
+        if (!together) {
+            for (const Job* j : jobs)
+                j->d->run(*j);
+            return;
+        }
+        std::vector<Job*> live;
+        std::vector<int> from;  // where a column's input is: -1 its trunk's residual, else a column of lead.b.res
+        for (Job* j : jobs) {
+            Impl& d = *j->d;
+            const int n = static_cast<int>(j->next.size()), kv = j->depth > 0 ? n - 1 : n;
+            j->out->clear();
+            if (kv > 0) {
+                for (int i = 0; i < kv; ++i)
+                    d.set_slot(i, j->next[static_cast<size_t>(i)], j->t + i);
+                d.launch(d.extend_graph(j->variant, false, kv), [&] {
+                    d.upload(kv);
+                    d.kv_only_columns(j->variant, kv);
+                });
+            }
+            if (j->depth > 0)
+                live.push_back(j), from.push_back(-1);
+        }
+        const DraftVariant& dv = lead.variants[static_cast<size_t>(jobs[0]->variant)];
+        for (int step = 0; !live.empty(); ++step) {
+            std::vector<int> key{jobs[0]->variant};
+            for (size_t c = 0; c < live.size(); ++c) {
+                const Job& j = *live[c];
+                const int n = static_cast<int>(j.next.size());
+                lead.set_slot(static_cast<int>(c), step == 0 ? j.next.back() : j.out->back().token, j.t + n - 1 + step);
+                key.insert(key.end(), {j.d->trunk.slot(), from[c], from[c] < 0 ? n - 1 : 0});
+            }
+            lead.launch_batch(key, [&] {
+                lead.upload(static_cast<int>(live.size()));
+                lead.full_batch(jobs[0]->variant, live, from);
+            });
+            TORCH_CUDA_CHECK(cudaStreamSynchronize(lead.stream));
+            std::vector<Job*> going;
+            std::vector<int> going_from;
+            for (size_t c = 0; c < live.size(); ++c) {
+                Job& j = *live[c];
+                j.out->push_back(lead.result(dv, static_cast<int>(c)));
+                const int made = static_cast<int>(j.out->size());
+                if (made < j.depth && (!*j.more || (*j.more)(made, j.out->back().prob)))
+                    going.push_back(&j), going_from.push_back(static_cast<int>(c));
+            }
+            live = std::move(going), from = std::move(going_from);
+        }
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(lead.stream));
+        TORCH_CUDA_CHECK(cudaGetLastError());
+    }
+
+    // The full passes of jobs' columns (run_jobs): column c's input from its trunk's residual or from column from[c]
+    // of b.res (the block's own state S' of the step before), its embedding and positions in this draft's columns c.
+    void full_batch(int variant, std::span<Job* const> jobs, std::span<const int> from) {
+        const DraftVariant& dv = variants[static_cast<size_t>(variant)];
+        const Layer& L = w->layer;
+        const int E = cfg.n_embd, HCD = cfg.hc * E, J = static_cast<int>(jobs.size());
+        const int D = cfg.head_dim, H = cfg.n_head, HKV = cfg.n_head_kv, KV = HKV * D, HD = H * D;
+        kernels::rms_norm(b.embd, E, w->enorm, 0, nullptr, 0, b.en, E, E, 1, cfg.eps, stream, J);
+        matvec(w->fc_embedding, b.en, b.e, false, J);
+        for (int c = 0; c < J; ++c) {  // every input is normalized before fc_hidden writes b.res
+            const Job& j = *jobs[static_cast<size_t>(c)];
+            const float* x = from[static_cast<size_t>(c)] < 0
+                                 ? j.d->trunk.residual(static_cast<int>(j.next.size()) - 1)
+                                 : b.res + static_cast<size_t>(from[static_cast<size_t>(c)]) * HCD;
+            float* n = b.n + static_cast<size_t>(c) * HCD;
+            if (dv.pooled_hnorm)
+                kernels::rms_norm(x, HCD, w->hnorm, 0, nullptr, 0, n, HCD, HCD, 1, cfg.eps, stream);
+            else
+                kernels::rms_norm(x, E, w->hnorm, E, nullptr, 0, n, E, E, cfg.hc, cfg.eps, stream);
+        }
+        for (int c = 0; c < J * cfg.hc; c += kMaxColumns)
+            matvec(w->fc_hidden, b.n + static_cast<size_t>(c) * E, b.res + static_cast<size_t>(c) * E, false,
+                   std::min(kMaxColumns, J * cfg.hc - c));
+        mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, b.e, b.zeros, J);
+        products({{&L.wq, b.q}, {&L.wk, b.k}, {&L.wv, b.v}}, J);
+        for (int c = 0; c < J; ++c) {
+            const Impl& d = *jobs[static_cast<size_t>(c)]->d;
+            const size_t u = static_cast<size_t>(c);
+            uint16_t *kc = d.b.k_cache[static_cast<size_t>(variant)], *vc = d.b.v_cache[static_cast<size_t>(variant)];
+            float* q = b.q + u * 2 * HD;
+            kernels::qk_norm_rope_store(q, 2 * D, L.q_norm, b.k + u * KV, L.k_norm, b.v + u * KV, kc, vc, H, HKV,
+                                        cfg.n_rot, b.pos + c, cfg.rope_base, cfg.eps, 1, stream,
+                                        b.pos + kMaxColumns + c, d.trunk.mrope());
+            kernels::attention_decode(q, q + D, 2 * D, kc, vc, b.attn + u * HD, b.attn_scratch,
+                                      b.pos + 2 * kMaxColumns + c, H, HKV, 1.0f / std::sqrt(static_cast<float>(D)),
+                                      ring_rows(context), 1, stream);
+        }
+        matvec(L.wo, b.attn, b.out, false, J);
+        mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, &L.hc_ffn_inject, b.out, b.inject, J);
+        for (int c = 0; c < J; ++c)
+            experts_column(L, c);
+        mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject, J);
+        const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
+        if (dv.head_rows > 0 && planar)
+            kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream, J);
+        else
+            matvec(rows, b.mixed, b.logits, true, J);
+        for (int c = 0; c < J; ++c) {
+            const float* logits = b.logits + static_cast<size_t>(c) * static_cast<size_t>(rows.rows);
+            kernels::argmax(logits, rows.rows, b.scratch, b.best + c, stream);
+            kernels::argmax_prob(logits, rows.rows, b.best + c, b.prob + c, stream);
+        }
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult) * static_cast<size_t>(J),
+                                         cudaMemcpyDeviceToHost, stream));
+        TORCH_CUDA_CHECK(
+            cudaMemcpyAsync(hb.prob, b.prob, sizeof(float) * static_cast<size_t>(J), cudaMemcpyDeviceToHost, stream));
+    }
+
+    // launch() for run_jobs' layouts: a graph per key, recorded at its first use (at most kBatchGraphs kept).
+    template <class F>
+    void launch_batch(const std::vector<int>& key, F&& enqueue) {
+        constexpr size_t kBatchGraphs = 64;
+        if (eager) {
+            enqueue();
+            return;
+        }
+        auto it = batch_graphs.find(key);
+        if (it == batch_graphs.end()) {
+            if (batch_graphs.size() >= kBatchGraphs) {
+                for (const auto& [k, g] : batch_graphs)
+                    cudaGraphExecDestroy(g);
+                batch_graphs.clear();
+            }
+            cudaGraph_t g = nullptr;
+            TORCH_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            try {
+                enqueue();
+            } catch (...) {
+                cudaStreamEndCapture(stream, &g);
+                if (g)
+                    cudaGraphDestroy(g);
+                throw;
+            }
+            TORCH_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            cudaGraphExec_t exec = nullptr;
+            const cudaError_t made = cudaGraphInstantiate(&exec, g, 0);
+            cudaGraphDestroy(g);
+            TORCH_CUDA_CHECK(made);
+            it = batch_graphs.emplace(key, exec).first;
+        }
+        TORCH_CUDA_CHECK(cudaGraphLaunch(it->second, stream));
     }
 
     int first_kv_difference(int a, int b2, int rows, int first) const {
@@ -597,7 +820,8 @@ Reservation Draft::reservation(const std::filesystem::path& model, const std::fi
                 std::to_string(static_cast<size_t>(slots) * variants.size()) + " K/V rings of " +
                 std::to_string(ring_rows(context)) + " rows",
             DraftWeights::bytes(c, draft) + static_cast<uint64_t>(rows) * row +
-                static_cast<uint64_t>(slots) * (device_bytes(c, context, variants.size()) + Host::bytes(c))};
+                static_cast<uint64_t>(slots) * (device_bytes(c, context, variants.size(), full_columns(slots)) +
+                                                Host::bytes(c, full_columns(slots)))};
 }
 
 Draft::Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
@@ -610,7 +834,14 @@ Draft::~Draft() = default;
 
 void Draft::run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
                 const std::function<bool(int, float)>& more) {
-    impl_->run(variant, position, next, depth, out, more);
+    Impl::Job job{impl_.get(), variant, position, next, depth, &out, &more};
+    impl_->check(job);
+    if (impl_->full_cols == 1) {
+        const auto on = impl_->trunk.stream_lock();
+        impl_->run(job);
+    } else {
+        impl_->trunk.gather(&job, Impl::run_jobs);
+    }
 }
 
 void Draft::checkpoint_rows(int end, int variants, std::vector<std::span<uint8_t>>& out) const {

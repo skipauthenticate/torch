@@ -362,6 +362,14 @@ Result Generator::generate(const Request& r, const Observer& o) {
             return policy.more(drafted, prob);
         };
         std::vector<model::Drafted> d = out.variants[0].drafts.back();
+        // With other slots decoding: drafts in a pass of kMaxColumns columns, one each at least (batching phase 2),
+        // drafted while their chance stays above what a pass of two windows takes (Model::verify's allocation).
+        const auto shared_drafts = [&] { return std::min(r.spec, model::kMaxColumns / (m_.others() + 1) - 1); };
+        constexpr double kSharedChance = 0.35;
+        double chance = 1.0;
+        const std::function<bool(int, float)> likely = [&](int drafted, float prob) {
+            return (chance *= policy.acceptance(prob, drafted)) >= kSharedChance;
+        };
         // Copied passages: a request checks up to copy_depth tokens (wide windows past kMaxColumns), one with
         // penalties up to kMaxColumns - 1, since their history counts follow one window's columns.
         // shortcut: no wide checks with penalties, upgrade when a client sends penalties with long copies
@@ -408,12 +416,17 @@ Result Generator::generate(const Request& r, const Observer& o) {
         while (sequence.size() < total && !(out.cancelled = cancel_now)) {
             const int p = m_.position();           // the window's first position, that of sequence.back()
             int use = static_cast<int>(d.size());  // drafts to verify
-            // other slots decode too: their windows share the columns, one each (batching phase 1)
+            // Other slots decode too: their windows share the pass's columns. This one offers its drafts, at most
+            // kMaxColumns / slots - 1, with their chances, and the pass takes those most likely accepted.
             const bool shared = m_.shared();
             const bool used_copy = !copy.empty() && !shared;
-            if (shared)
-                use = 0;
-            else if (used_copy)
+            std::vector<float> gains;
+            if (shared) {
+                use = std::min(use, shared_drafts());
+                for (int j = 0; j < use; ++j)
+                    policy.more(j + 1, d[static_cast<size_t>(j)].prob);  // records the probabilities
+                gains = policy.chances(use);
+            } else if (used_copy)
                 use = static_cast<int>(copy.size());
             else if (adaptive) {
                 for (size_t j = 0; j < d.size(); ++j)
@@ -430,12 +443,14 @@ Result Generator::generate(const Request& r, const Observer& o) {
             const bool wide = use >= model::kMaxColumns;
             const auto verify_start = Clock::now();
             if (!(wide ? m_.prefill(win, std::span(a).first(win.size()), {}, r.sample ? &params : nullptr)
-                       : m_.verify(win))) {
+                       : m_.verify(win, gains))) {
                 if (!m_.cancelled())
                     throw Error(m_.error());
                 out.cancelled = true;
                 break;
             }
+            if (shared)
+                use = m_.window_columns() - 1;  // the drafts the pass took
             int n = 1;
             // accept_drafts: the drafts equal to the drawn tokens, then the first that differs
             if (r.sample && !wide) {
@@ -501,12 +516,16 @@ Result Generator::generate(const Request& r, const Observer& o) {
             for (int g = 0; g < extend; g += model::kMaxColumns) {
                 const int count = std::min(extend - g, model::kMaxColumns);
                 const bool last = g + count == extend;
-                const int depth = continuing && last && copy.empty() && alone ? r.spec : 0;
+                const int depth = !continuing || !last || !copy.empty() ? 0 : alone ? r.spec : shared_drafts();
+                chance = 1.0;
                 if (wide)
                     m_.stage_residuals(g, count);
                 draft_->run(0, p + g, std::span(a).subspan(static_cast<size_t>(g), static_cast<size_t>(count)), depth,
                             continuing && last ? d : scratch,
-                            depth && stop_early ? more : std::function<bool(int, float)>());
+                            !depth       ? std::function<bool(int, float)>()
+                            : !alone     ? likely
+                            : stop_early ? more
+                                         : std::function<bool(int, float)>());
             }
             if (continuing)
                 out.extended = p + n - 1;
@@ -514,6 +533,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
             out.extend_ms += this_extend_ms;
             if (adaptive && !used_copy && copy.empty() && !shared)
                 policy.observe(use, n - 1, this_verify_ms + this_extend_ms);
+            else if (shared)
+                policy.observe(use, n - 1, 0.0);  // the acceptance only: the pass's time is not this window's
         }
         sequence.resize(std::min(sequence.size(), total));
         out.spec_ms = ms_since(spec_start);
