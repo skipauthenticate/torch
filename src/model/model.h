@@ -80,6 +80,9 @@ struct Options {
     // Prompts may hold images (set_images, prefill's rows): the rotary kernels then read each token's M-RoPE
     // position from device memory (kernels/attention/mrope.h). Off, they compute the position as before.
     bool images = false;
+    // Sequences the model holds at once, 1 to kMaxColumns, each with a KV cache of `context` tokens: the first
+    // Model is slot 0, Model(first, slot) the others (docs/architecture.md, batching).
+    int slots = 1;
 };
 
 // An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
@@ -116,8 +119,11 @@ struct DecodeTimes {
 class Model {
 public:
     // Plans the memory budget, then loads the weights. Throws Error when a file is missing or not the supported
-    // model, or when memory is short.
+    // model, or when memory is short. This Model is the sequence of slot 0.
     explicit Model(const Options& options);
+    // The sequence of slot `slot` (1 to Options::slots - 1) of `first`'s model: its own state, the same weights and
+    // buffers. Every call below is about this slot's sequence, except where it says otherwise.
+    Model(Model& first, int slot);
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     ~Model();
@@ -224,7 +230,8 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;  // shared by the slots' Models
+    int slot_ = 0;
 };
 
 }  // namespace torch::model
