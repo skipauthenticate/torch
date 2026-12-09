@@ -338,8 +338,10 @@ int speed(int argc, char** argv) {
         after.ple - before.ple, after.gpu - before.gpu);
     for (int i = 0; i < n; ++i) {
         const runtime::Result& r = results[static_cast<size_t>(i)];
-        std::printf("  slot %d: %d windows, %d drafts verified, %.2f tokens a window\n", i, r.windows,
-                    r.verified_drafts, r.windows ? static_cast<double>(r.window_tokens) / r.windows : 0.0);
+        const double w = std::max(1, r.windows);
+        std::printf(
+            "  slot %d: %d windows, %d drafts verified, %.2f tokens, %.1f ms verifying, %.1f ms drafting a window\n", i,
+            r.windows, r.verified_drafts, r.window_tokens / w, r.verify_ms / w, r.extend_ms / w);
     }
     return 0;
 }
