@@ -30,7 +30,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - The server saved only the first system block of a prompt as a reusable prefix. Qwen4-35B-A3B's chat template
   renders the tools and the system message as two blocks, so a new conversation with the same system prompt read it
-  again (20,700 tokens: about 22 s); every leading system block is now saved.
+  again (20,700 tokens: about 22 s); the last leading system block is now saved instead.
 
 ## [0.8.6] - 2026-12-08
 

@@ -69,7 +69,8 @@ typedef struct torch_engine_options {
     uint64_t prefix_disk_bytes;   /* maximum disk bytes. Give both directory and size to enable disk copies. */
     const char* vision; /* ABI 4: the vision encoder file (the model's mmproj), or NULL: prompts without images */
     int32_t vision_max_tokens; /* ABI 4: the largest image it takes, in tokens (0: 1,024); its activations' memory */
-    int32_t slots; /* ABI 5: requests that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
+    int64_t slots; /* ABI 5 (64 bits, so that the struct's size differs from ABI 4's, padding included): requests
+                    * that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
                     * than one needs every expert resident. The saved prefixes are the slots' together. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image

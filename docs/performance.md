@@ -669,9 +669,9 @@ answers' tokens per second together:
 | `--slots 1` | 26.0, 28.9, 33.0, 38.0; 19.7 tok/s | 0.6, 5.5, 8.0, 12.5; 54.4 tok/s |
 
 With nothing saved, the first request reads the whole prompt and the three that start with it wait for its system
-blocks, then copy their rows from its slot. The prompt's system blocks are saved prefixes in both rows: the tools'
-(821 tokens) and the system message's (21,544). Before this, the server saved the first only, and every new
-conversation read the 20,700-token system message again (about 22 s).
+blocks, then copy their rows from its slot. In both rows the prompt's last system block (the tools and the system
+message, 21,544 tokens) is a saved prefix. Before this, the server saved the first block only (the tools, 821
+tokens), and every new conversation read the 20,700-token system message again (about 22 s).
 
 Every request's tokens are its tokens alone. Four slots of 8,192 or 65,536 tokens, requests started 0.4 s apart,
 greedy and sampled (one with a repetition penalty): 672 tokens equal to each run alone, and the 65,536-token slots'

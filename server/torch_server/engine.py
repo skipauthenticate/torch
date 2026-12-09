@@ -5,7 +5,7 @@ on the thread that called generate(); an exception inside one is kept and stops 
 swallow it, and the generation would go on).
 """
 import ctypes
-from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_uint32, c_uint64
+from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
 ABI_VERSION = 5
@@ -19,7 +19,7 @@ class Options(Structure):
                 ("prefill_columns", c_int32), ("lend_kv", c_int32), ("swaps_per_window", c_int32),
                 ("fast_prefill", c_int32), ("prefix_memory_bytes", c_uint64), ("prefix_disk_dir", c_char_p),
                 ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32),
-                ("slots", c_int32)]
+                ("slots", c_int64)]
 
 
 class Image(Structure):

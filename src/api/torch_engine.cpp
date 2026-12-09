@@ -128,7 +128,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         prefix.reserve(opt.reserve);
         opt.model = o->model;
         opt.context = o->context;
-        opt.slots = abi1 || abi2 || abi3 || abi4 ? 1 : std::max(1, o->slots);
+        opt.slots =
+            abi1 || abi2 || abi3 || abi4 ? 1 : static_cast<int>(std::clamp<int64_t>(o->slots, 1, 9));  // 9: refused
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");

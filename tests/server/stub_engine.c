@@ -109,7 +109,7 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         e->disk_only = o->prefix_memory_bytes == 0 && o->prefix_disk_bytes;
     }
     e->context = o->context, e->prefill = o->prefill_columns;
-    e->slots = abi1 || abi2 || abi3 || abi4 || o->slots < 1 ? 1 : o->slots;
+    e->slots = abi1 || abi2 || abi3 || abi4 || o->slots < 1 ? 1 : o->slots > 8 ? 8 : (int32_t)o->slots;
     if (!abi1 && !abi2 && !abi3 && o->vision)
         e->vision_tokens = o->vision_max_tokens > 0 ? o->vision_max_tokens : 1024;
     last_fast_prefill = abi1 ? 0 : o->fast_prefill != 0;
