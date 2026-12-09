@@ -220,6 +220,9 @@ int speed(int argc, char** argv) {
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[7 + i]));
     Engine e(argv[2], context, argv[4], argv[5], n);
+    const Budget& budget = e.s->models[0]->budget();
+    std::printf("memory: %d of %d experts resident, %.2f GiB available after loading\n", budget.resident + budget.added,
+                budget.experts, static_cast<double>(budget.available_after_load) / static_cast<double>(kGiB));
     for (int i = 0; i < n; ++i)  // the prompt and one token; the next request rewinds to the prompt's end
         prompts[static_cast<size_t>(i)] =
             e.generators[static_cast<size_t>(i)]->generate(e.request(prompts[static_cast<size_t>(i)], 1)).sequence;

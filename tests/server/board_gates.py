@@ -7,6 +7,8 @@
   board_gates.py URL session                       turn 2's cached_tokens == turn 1's stable_tokens
   board_gates.py URL disconnect BODY BODY2         close a stream mid-answer (BODY), and a request mid-prompt (BODY2)
   board_gates.py URL speed BODY                    one speculative greedy request: decode tok/s
+  board_gates.py URL together N                    requests one at a time, then N at a time (a server with
+                                                   --slots N): the same ids, greedy and seeded
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
@@ -83,6 +85,37 @@ def sampled(url, bodies):
             print(f"{Path(p).stem} seed {seed}: {len(ids[True])} ids speculative, {len(ids[False])} one-token: "
                   f"{'equal' if ok else 'DIFFER'}", flush=True)
     sys.exit(1 if bad else 0)
+
+
+QUESTIONS = ["Write a Python function that checks whether a string is a palindrome, with a docstring.",
+             "Explain in three short paragraphs how a refrigerator works.",
+             "List ten capital cities of Europe with one fact about each.",
+             "Write a haiku about the sea, then explain its imagery.",
+             "What are the differences between TCP and UDP? Answer with a table.",
+             "Write a story of about 150 words about a lost key."]
+
+
+def together(url, n):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bodies = []
+    for i, q in enumerate(QUESTIONS):
+        base = {"messages": [{"role": "user", "content": q}], "max_tokens": 200, "reasoning_effort": "none",
+                "torch": {"token_ids": True}}
+        bodies += [base | {"temperature": 0}, base | {"temperature": 1.0, "seed": 100 + i}]
+
+    def ids(body):
+        return post(url, body)["torch"]["token_ids"]
+
+    alone = [ids(b) for b in bodies]
+    start = time.monotonic()
+    with ThreadPoolExecutor(n) as pool:
+        both = list(pool.map(ids, bodies))
+    seconds = time.monotonic() - start
+    same = sum(a == b for a, b in zip(alone, both))
+    print(f"together: {same} of {len(bodies)} requests equal one at a time; {sum(map(len, both))} tokens in "
+          f"{seconds:.1f} s, {n} at a time")
+    sys.exit(0 if same == len(bodies) else 1)
 
 
 def openai_client(url):
@@ -265,4 +298,5 @@ if __name__ == "__main__":
     else:
         {"sampled": lambda: sampled(a[0], a[2:]), "openai": lambda: openai_client(a[0]),
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
-         "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0])}[a[1]]()
+         "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
+         "together": lambda: together(a[0], int(a[2]))}[a[1]]()
