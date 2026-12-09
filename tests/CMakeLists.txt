@@ -75,6 +75,8 @@ if(TORCH_CUDA)
 
   add_executable(copy_window_test model/copy_window_test.cpp)
   target_link_libraries(copy_window_test PRIVATE torch_engine)
+  add_executable(batch_test model/batch_test.cpp)
+  target_link_libraries(batch_test PRIVATE torch_engine Threads::Threads)
 
   add_executable(torch_engine_test api/torch_engine_test.c)
   set_target_properties(torch_engine_test PROPERTIES C_STANDARD 11)

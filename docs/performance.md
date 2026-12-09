@@ -580,6 +580,29 @@ request):
 With the earlier draft layer (0.8.4, shard 1's) the sampled rewrite kept 40.6 tokens a window and ran at 277.0 tok/s;
 with Qwen's updated layer it keeps 28.4.
 
+#### Long copied passages start sooner (0.8.7)
+
+With Qwen's updated draft layer (0.8.5) the sampled rewrite kept 28.4 tokens a window where shard 1's layer kept 40.6.
+The same wide checks ran, but later in the passage: a passage that reached the prompt's end-of-turn token was not
+copied at all (218 tokens in 27 short windows), a draft window started the count of windows that continue a passage
+again, and a check that began a few tokens before the file's first change lost and doubled the gate. From 0.8.7 a
+passage is cut before its first stop id instead of skipped, the windows whose tokens continue it count whether they
+drafted or copied, and the gate starts at 24 copied tokens instead of 48 (it still doubles after a check that loses).
+Only which windows run changes: every request generates the same tokens.
+
+| UD-Q6_K_XL | 0.8.6 | 0.8.7 |
+| --- | ---: | ---: |
+| Rewrite a 2,300-token Python file with a function renamed, sampled | 239.4 (28.4) | 303.5 (65.4) |
+| The same through a `write_file` tool call, sampled | 225.5 (26.2) | 282.3 (54.3) |
+| The same, greedy | 249.7 (28.4) | 320.0 (65.4) |
+| Add type hints to a 1,100-token file, sampled | 130.1 (8.1) | 148.1 (15.3) |
+| Write new code, 500 tokens, sampled | 87.0 (4.5) | 87.4 (4.5) |
+| Think about a file at high effort, 700 tokens, sampled | 52.4 (2.3) | 52.9 (2.3) |
+
+Tokens per second through the server (tokens per window), both builds in one stop of the board. The race prompts
+generate the same tokens at the same speed: code review 70.1, prose 66.6 and repetition 142.9 tok/s (0.8.6: 69.8,
+65.8 and 143.2).
+
 #### Where a sampled window's time goes (0.8.2)
 
 A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0
@@ -617,6 +640,44 @@ Tried and dropped, all exact: decoding a Q6_K half block (four units) a lane, wh
 shuffles to keep the sums' order, and read the activations four units apart (gate and up 26% slower at T = 3; the down
 rows 1-2% faster); three and four rows a lane group (gate and up 303 and 219 us at T = 3: register spills), and two at
 T = 2 (173 against 155 us).
+
+### Several requests at once
+
+`--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08.
+
+Decoding, slots of 65,536 tokens (`tests/model/batch_test speed`): each slot takes a race prompt (review-1, prose-1,
+repetition-1, review-2) and one token, then every slot decodes 256 more at once, with the server's request settings:
+
+| Slots | Together, tok/s | Each, tok/s | Free memory after loading |
+| --- | ---: | --- | ---: |
+| 1 | 63.5 | 63.5 | 23.6 GiB |
+| 2 | 61.1 | 31.1, 30.6 | 21.9 GiB |
+| 4 | 82.1 | 21.5, 20.5, 20.8, 20.7 | 18.8 GiB |
+
+With four slots a pass of four columns takes 48.8 ms, 44.6 of them on the GPU. One request alone drafts and verifies
+up to six columns a window; with others it verifies one, so two requests together decode about as fast as one alone,
+and four 1.3 times as fast.
+
+An agent's subagents (`board_gates.py agents 4`, a loopback server with `--context 65536 --prefix-memory-gib 2`): four
+streamed requests at once, sampled as agents send them, 256 tokens at most. Their 21,564-token prompts differ only in
+the task at the end (a 20,700-token system message and ten tools come first). First tokens, in seconds, and the four
+answers' tokens per second together:
+
+| | Nothing saved yet | The prompt saved |
+| --- | --- | --- |
+| `--slots 4` | 26.4, 26.5, 27.0, 27.4; 22.6 tok/s | 0.9, 1.3, 1.5, 1.8; 62.8 tok/s |
+| `--slots 1` | 26.0, 28.9, 33.0, 38.0; 19.7 tok/s | 0.6, 5.5, 8.0, 12.5; 54.4 tok/s |
+
+With nothing saved, the first request reads the whole prompt and the three that start with it wait for its system
+blocks, then copy their rows from its slot. In both rows the prompt's last system block (the tools and the system
+message, 21,544 tokens) is a saved prefix. Before this, the server saved the first block only (the tools, 821
+tokens), and every new conversation read the 20,700-token system message again (about 22 s).
+
+Every request's tokens are its tokens alone. Four slots of 8,192 or 65,536 tokens, requests started 0.4 s apart,
+greedy and sampled (one with a repetition penalty): 672 tokens equal to each run alone, and the 65,536-token slots'
+equal to one 262,144-token slot's. 32 one-token windows of four slots together: every logit byte equal to each alone.
+Through the server with four slots, 14 requests (one with a picture) four at a time: the ids of one at a time. A saved
+prefix restored from another slot's rows: the tokens of a run without it.
 
 ## Measured so far
 

@@ -1,14 +1,14 @@
-"""The engine's C API (include/torch_engine.h) through ctypes: one handle, one request at a time, from one thread.
+"""The engine's C API (include/torch_engine.h) through ctypes: one handle, generate() from up to `slots` threads at once.
 
 Every struct carries its size. The Python wrapper requires the matching C API version. Callbacks run
 on the thread that called generate(); an exception inside one is kept and stops the request (ctypes would print and
 swallow it, and the generation would go on).
 """
 import ctypes
-from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_uint32, c_uint64
+from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -18,7 +18,8 @@ class Options(Structure):
                 ("draft_head_rows", c_int32), ("placement", c_char_p), ("context", c_int32),
                 ("prefill_columns", c_int32), ("lend_kv", c_int32), ("swaps_per_window", c_int32),
                 ("fast_prefill", c_int32), ("prefix_memory_bytes", c_uint64), ("prefix_disk_dir", c_char_p),
-                ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32)]
+                ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32),
+                ("slots", c_int64)]
 
 
 class Image(Structure):
@@ -60,7 +61,8 @@ class Engine:
 
     def __init__(self, library, model, draft=None, draft_vocab=None, draft_head_rows=0, placement=None,
                  context=16384, prefill_columns=4096, lend_kv=False, swaps_per_window=0, fast_prefill=False,
-                 prefix_memory_bytes=0, prefix_disk_dir=None, prefix_disk_bytes=0, vision=None, vision_max_tokens=0):
+                 prefix_memory_bytes=0, prefix_disk_dir=None, prefix_disk_bytes=0, vision=None, vision_max_tokens=0,
+                 slots=1):
         lib = ctypes.CDLL(str(library))
         lib.torch_engine_abi_version.restype = c_uint32
         if lib.torch_engine_abi_version() != ABI_VERSION:
@@ -79,13 +81,13 @@ class Engine:
         lib.torch_engine_close.restype = None
         self._lib = lib
         self.has_draft = draft is not None
-        self.context = context
+        self.context, self.slots = context, slots
         # the largest image in tokens, 0 without a vision encoder (the engine's default is 1,024)
         self.vision_tokens = (vision_max_tokens or 1024) if vision is not None else 0
         self._keep = [_bytes(path) for path in (model, draft, draft_vocab, placement, prefix_disk_dir, vision)]
         o = Options(ctypes.sizeof(Options), self._keep[0], self._keep[1], self._keep[2], draft_head_rows, self._keep[3],
                     context, prefill_columns, int(lend_kv), swaps_per_window, int(fast_prefill), prefix_memory_bytes, self._keep[4],
-                    prefix_disk_bytes, self._keep[5], self.vision_tokens)
+                    prefix_disk_bytes, self._keep[5], self.vision_tokens, slots)
         handle, error = c_void_p(), ctypes.create_string_buffer(1024)
         status = lib.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error))
         if status != OK or not handle.value:
@@ -93,8 +95,8 @@ class Engine:
         self._handle = handle
 
     def generate(self, ids, stable, params, on_tokens, on_progress):
-        """Runs one request. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to stop it.
-        Returns (status, Stats, the first exception a callback raised or None)."""
+        """Runs one request in a free slot. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to
+        stop it. Returns (status, Stats, the first exception a callback raised or None)."""
         raised = []
 
         def tokens(_, p, n):
@@ -137,10 +139,11 @@ class Engine:
         return self._lib.torch_engine_forget(self._handle)
 
     def error(self):
+        """The calling thread's last failure."""
         return (self._lib.torch_engine_error(self._handle) or b"").decode(errors="replace")
 
     def cancel(self):
-        """From any thread: the running request stops before its next window or chunk."""
+        """From any thread: the running requests stop before their next window or chunk."""
         self._lib.torch_engine_cancel(self._handle)
 
     def reset(self):

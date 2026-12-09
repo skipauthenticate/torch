@@ -85,19 +85,21 @@ def look(url, text="What is in the picture?"):
 
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
-                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0):
+                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
-                               vision_max_tokens=vision_max_tokens)
-        self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens)
+                               vision_max_tokens=vision_max_tokens, slots=slots)
+        self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
+                             slots=slots)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
-        self.server.worker.join(5)
+        for w in self.server.workers:
+            w.join(5)
         self.engine.close()
 
     def request(self, method, path, body=None, headers=None, raw=None):
@@ -252,6 +254,16 @@ class Templates(unittest.TestCase):
 
 
 class Prefixes(unittest.TestCase):
+    def test_system_blocks(self):
+        # a template may render the tools and the system message as blocks of their own: each one's end is marked
+        s, e = CHAT.system_start, CHAT.system_end
+        ids = s + [5] + e + s + [6, 7] + e + [9, 9]
+        first, second = len(s) + 1 + len(e), 2 * len(s) + 3 + 2 * len(e)
+        self.assertEqual(CHAT.system_boundaries(ids, len(ids)), [first, second])
+        self.assertEqual(CHAT.system_boundaries(ids, second - 1), [first])  # the second's delimiter is not stable
+        self.assertEqual(CHAT.system_boundary(ids, len(ids)), first)
+        self.assertEqual(CHAT.system_boundaries([9] + ids, len(ids) + 1), [])
+
     def test_interleaved_system_and_turn(self):
         server = Running(prefix_memory_bytes=2**30)
         self.addCleanup(server.close)
@@ -260,9 +272,10 @@ class Prefixes(unittest.TestCase):
         a = [system, {"role": "user", "content": "Explain attention."}]
         b = [system, {"role": "user", "content": "Explain experts."}]
         ids, stable = CHAT.prompt(a, False, None)
-        block = CHAT.system_boundary(ids, stable)
+        blocks = CHAT.system_boundaries(ids, stable)  # the last: the end of the system message
+        block = blocks[-1]
         self.assertGreater(block, 0)
-        self.assertEqual(CHAT.system_boundary(ids, block - 1), 0)
+        self.assertEqual(CHAT.system_boundaries(ids, block - 1), blocks[:-1])
 
         def send(messages):
             status, response = server.chat({"messages": messages, "reasoning_effort": "none"})
@@ -282,7 +295,7 @@ class Prefixes(unittest.TestCase):
         send(title)
         edited = send(a + [reply, {"role": "user", "content": "Give two examples."}])
         self.assertEqual(edited["cached_tokens"], first["stable_tokens"])
-        self.assertEqual(CHAT.system_boundary(*CHAT.prompt(title, False, None)), 0)
+        self.assertEqual(CHAT.system_boundaries(*CHAT.prompt(title, False, None)), blocks[:-1])  # the template's own
         self.assertEqual(server.engine.forget(), E.OK)
         self.assertEqual(send(b)["cached_tokens"], 0)
 
@@ -524,6 +537,27 @@ class Limits(unittest.TestCase):
                 t.join()
             self.assertIn(429, results)
             self.assertIn(200, results)
+        finally:
+            s.close()
+
+    def test_slots_run_requests_at_once(self):
+        # two slots: two requests at once take about one's time, not two
+        s = Running(delay_ms=60, slots=2)
+        try:
+            answer(*["word "] * 30)
+            started = time.monotonic()
+            self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
+            alone = time.monotonic() - started
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(s.chat({"reasoning_effort": "none"})[0]))
+                       for _ in range(2)]
+            started = time.monotonic()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(results, [200, 200])
+            self.assertLess(time.monotonic() - started, 1.5 * alone)
         finally:
             s.close()
 

@@ -7,6 +7,15 @@
   board_gates.py URL session                       turn 2's cached_tokens == turn 1's stable_tokens
   board_gates.py URL disconnect BODY BODY2         close a stream mid-answer (BODY), and a request mid-prompt (BODY2)
   board_gates.py URL speed BODY                    one speculative greedy request: decode tok/s
+  board_gates.py URL together N [images]           requests one at a time, then N at a time (a server with
+                                                   --slots N): the same ids, greedy and seeded (with images: one
+                                                   more request holds a picture; the server needs --vision)
+  board_gates.py URL agents N                      an agent's subagents: N streamed requests at once with one long
+                                                   system prompt and tools, on a fresh server, then with new tasks:
+                                                   each one's time to its first token and reused tokens, and tok/s
+  board_gates.py TOKENIZER agents-dry N [DIR]      the agents gate's requests through the server's own checks and
+                                                   chat template, without a server: their prompt tokens (with DIR,
+                                                   each one's ids and its stable length and checkpoints, as files)
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
@@ -83,6 +92,161 @@ def sampled(url, bodies):
             print(f"{Path(p).stem} seed {seed}: {len(ids[True])} ids speculative, {len(ids[False])} one-token: "
                   f"{'equal' if ok else 'DIFFER'}", flush=True)
     sys.exit(1 if bad else 0)
+
+
+QUESTIONS = ["Write a Python function that checks whether a string is a palindrome, with a docstring.",
+             "Explain in three short paragraphs how a refrigerator works.",
+             "List ten capital cities of Europe with one fact about each.",
+             "Write a haiku about the sea, then explain its imagery.",
+             "What are the differences between TCP and UDP? Answer with a table.",
+             "Write a story of about 150 words about a lost key."]
+
+
+AGENT_TOOLS = [("read_file", "Read a file of the repository and return its text.", ("path",)),
+         ("write_file", "Replace the text of a file of the repository.", ("path", "text")),
+         ("list_directory", "List the files and directories under a path.", ("path",)),
+         ("search", "Search the repository's files for a regular expression and return the matching lines.",
+          ("pattern", "path")),
+         ("run_command", "Run a shell command in the repository and return its output.", ("command",)),
+         ("git_diff", "Show the uncommitted changes of a path.", ("path",)),
+         ("git_log", "Show the recent commits that touched a path.", ("path",)),
+         ("build", "Build a CMake target and return the compiler's messages.", ("target",)),
+         ("run_tests", "Run the tests whose names match a pattern and return their results.", ("pattern",)),
+         ("web_search", "Search the web and return the first results' titles and addresses.", ("query",))]
+AGENT_TASKS = ["Summarize design decision 7 in three sentences.",
+         "Which kernels does the document name for prefill? List them with one line each.",
+         "Explain how a verify window keeps each column bitwise equal to one-token decoding.",
+         "What does the memory budget reserve, and why?",
+         "Describe what happens when a routed expert is not resident.",
+         "How does a prompt's image become tokens?",
+         "What are the non-goals, and why might each be one?",
+         "Explain the session snapshot and when it is used."]
+
+
+def stream(url, body):
+    """A streamed request: the seconds to its first token and to its end, its tokens, its prompt and reused tokens."""
+    u = urlparse(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=1200)
+    start = time.monotonic()
+    c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    first, usage, torch = None, {}, {}
+    while line := r.readline():
+        if not line.startswith(b"data: {"):
+            continue
+        chunk = json.loads(line[6:])
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta", {})
+            if first is None and (delta.get("content") or delta.get("reasoning_content")):
+                first = time.monotonic() - start
+        usage, torch = chunk.get("usage", usage), chunk.get("torch", torch)
+    c.close()
+    return {"first": first or 0.0, "seconds": time.monotonic() - start, "tokens": usage.get("completion_tokens", 0),
+            "prompt": usage.get("prompt_tokens", 0), "cached": torch.get("cached_tokens", 0)}
+
+
+def agent_bodies(n):
+    """The agents gate's two rounds, (label, n request bodies): one system prompt and tools, a task each."""
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    system = ("You are a coding agent working in the Torch repository: use the tools to read and change its files. "
+              "Its architecture and its server guide, for reference:\n\n" + (docs / "architecture.md").read_text() +
+              "\n\n" + (docs / "server.md").read_text())
+    tools = [{"type": "function", "function": {"name": name, "description": text, "parameters": {
+        "type": "object", "properties": {a: {"type": "string", "description": f"The {a}."} for a in args},
+        "required": list(args)}}} for name, text, args in AGENT_TOOLS]
+    return [(label, [{"messages": [{"role": "system", "content": system}, {"role": "user", "content": task}],
+                      "tools": tools, "max_tokens": 256, "stream": True, "stream_options": {"include_usage": True}}
+                     for task in tasks])
+            for label, tasks in (("cold", AGENT_TASKS[:n]), ("warm", AGENT_TASKS[n:2 * n]))]
+
+
+def agents_dry(tokenizer, n, out=None):
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
+    from torch_server.chat import Chat
+    from torch_server.http import Handler
+
+    engine = SimpleNamespace(context=65536, vision_tokens=0, has_draft=True)
+    handler = SimpleNamespace(server=SimpleNamespace(chat=Chat(tokenizer), engine=engine, max_tokens_default=None),
+                              connection=None)
+    for label, bodies in agent_bodies(n):
+        for i, body in enumerate(bodies):
+            job, _, _ = Handler._prepare(handler, json.loads(json.dumps(body)))
+            print(f"agents-dry {label} {i}: {len(job.ids)} prompt tokens, stable {job.stable}, "
+                  f"checkpoints {job.params['checkpoints']}")
+            if out:  # for batch_test block: the ids, and the stable length then the block checkpoints
+                Path(out, f"{label}-{i}.tokens").write_text(",".join(map(str, job.ids)))
+                Path(out, f"{label}-{i}.meta").write_text(
+                    " ".join(map(str, [job.stable] + [at for at, _ in job.params["checkpoints"]])))
+
+
+def agents(url, n):
+    import threading
+
+    for label, bodies in agent_bodies(n):
+        results = [None] * n
+
+        def one(i, bodies=bodies, results=results):
+            results[i] = stream(url, bodies[i])
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.monotonic() - start
+        for i, r in enumerate(results):
+            print(f"agents {label} {i}: first token {r['first']:.1f} s, reused {r['cached']} of {r['prompt']} prompt "
+                  f"tokens, {r['tokens']} tokens in {r['seconds']:.1f} s", flush=True)
+        tokens = sum(r["tokens"] for r in results)
+        print(f"agents {label}: {n} at once, {tokens} tokens in {wall:.1f} s: {tokens / wall:.1f} tok/s together",
+              flush=True)
+
+
+def picture():
+    """A data URL of a 256 x 192 PNG with gradients and a few shapes (needs Pillow)."""
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (256, 192))
+    img.putdata([(x, y, (x + y) // 2) for y in range(192) for x in range(256)])
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((30, 30, 110, 110), fill=(250, 250, 40))
+    draw.rectangle((150, 60, 230, 160), fill=(20, 40, 200))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def together(url, n, images=False):
+    from concurrent.futures import ThreadPoolExecutor
+
+    questions = [[{"type": "text", "text": q}] for q in QUESTIONS]
+    if images:
+        questions.append([{"type": "image_url", "image_url": {"url": picture()}},
+                          {"type": "text", "text": "What shapes and colors are in the picture?"}])
+    bodies = []
+    for i, q in enumerate(questions):
+        base = {"messages": [{"role": "user", "content": q}], "max_tokens": 200, "reasoning_effort": "none",
+                "torch": {"token_ids": True}}
+        bodies += [base | {"temperature": 0}, base | {"temperature": 1.0, "seed": 100 + i}]
+
+    def ids(body):
+        return post(url, body)["torch"]["token_ids"]
+
+    alone = [ids(b) for b in bodies]
+    start = time.monotonic()
+    with ThreadPoolExecutor(n) as pool:
+        both = list(pool.map(ids, bodies))
+    seconds = time.monotonic() - start
+    same = sum(a == b for a, b in zip(alone, both))
+    print(f"together: {same} of {len(bodies)} requests equal one at a time; {sum(map(len, both))} tokens in "
+          f"{seconds:.1f} s, {n} at a time")
+    sys.exit(0 if same == len(bodies) else 1)
 
 
 def openai_client(url):
@@ -265,4 +429,6 @@ if __name__ == "__main__":
     else:
         {"sampled": lambda: sampled(a[0], a[2:]), "openai": lambda: openai_client(a[0]),
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
-         "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0])}[a[1]]()
+         "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
+         "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
+         "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]), a[3] if len(a) > 3 else None)}[a[1]]()

@@ -22,6 +22,10 @@ double ms_since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// While other slots decode, a prompt goes in chunks of at most this many tokens, so their windows wait for one such
+// chunk at most (the model shares the GPU's time between them: Model::prefill). Any chunk size gives the same state.
+constexpr int kSharedChunk = 512;
+
 // The ids that stand for an image's tokens in the sequence the generator matches and saves: negative, so never a
 // vocabulary id, and drawn from SHA-256 of the image's size and pixels and the token's place, so two prompts agree
 // at an image's positions only when the images are the same (a prefix is then shared up to the first that differs).
@@ -52,6 +56,12 @@ Generator::Generator(model::Model& model, model::Draft* draft, int variants, int
     }
 }
 
+Generator::Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns, Generator& first)
+    : m_(model), draft_(draft), variants_(draft ? variants : 0), prefill_columns_(prefill_columns) {
+    if (first.prefix_)
+        prefix_ = std::make_unique<PrefixCache>(*first.prefix_, model, draft);
+}
+
 void Generator::forget() {
     if (prefix_)
         prefix_->clear();
@@ -62,6 +72,15 @@ void Generator::forget() {
 Result Generator::generate(const Request& r, const Observer& o) {
     std::vector<int32_t>& sequence = sequence_;
     Result out;
+    struct Leave {  // however the request ends, the other slots stop waiting for this one: its windows, its blocks
+        model::Model& m;
+        PrefixCache* prefix;
+        ~Leave() {
+            if (prefix)
+                prefix->finish();
+            m.leave();
+        }
+    } const leave{m_, prefix_.get()};
     const auto request_start = Clock::now();
     const size_t prefilled = r.stable > 0 ? std::min(r.stable, r.prompt.size()) : r.prompt.size();
     // The prompt as it is matched and saved: each image's tokens hold its own ids (image_ids), which the model reads
@@ -112,7 +131,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
     Resume& resume = out.resume;
     resume.fed = static_cast<size_t>(m_.position());
     if (prefix_) {
-        resume.at = prefix_->resume(prompt, prefilled, out.prefix);
+        size_t block = 0;  // the end of the longest block it saves
+        for (const auto& [at, kind] : boundaries)
+            block = kind == PrefixKind::block ? std::max(block, at) : block;
+        resume.at = prefix_->resume(prompt, prefilled, out.prefix, block);
         resume.rewound = resume.at > 0;
         resume.reset = !resume.at && resume.fed > 0;
     } else {
@@ -188,8 +210,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
             break;
         }
         const bool chunked = prefill_columns_ > 0 && i < prefilled;
+        const int columns = chunked && m_.shared() ? std::min(prefill_columns_, kSharedChunk) : prefill_columns_;
         const size_t width = chunked
-                                 ? std::min<size_t>(static_cast<size_t>(prefill_columns_),
+                                 ? std::min<size_t>(static_cast<size_t>(columns),
                                                     (boundary != boundaries.end() ? boundary->first : prefilled) - i)
                              : i < prompt.size() ? std::min<size_t>(static_cast<size_t>(r.window), prompt.size() - i)
                                                  : 1;
@@ -206,6 +229,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 continue;
             if (encoded[k].empty()) {
                 encoded[k].resize(n * static_cast<size_t>(vision_->embd()));
+                const auto on = m_.stream_lock();
                 vision_->encode(im.rgb, im.width, im.height, encoded[k]);
             }
             rows.resize(width, nullptr);
@@ -348,12 +372,15 @@ Result Generator::generate(const Request& r, const Observer& o) {
         std::vector<int32_t> win, a(static_cast<size_t>(limit) + 1);
         std::vector<int32_t> copy;  // the next window's copied tokens: a copy, since `sequence` grows meanwhile
         // Wide checks (one chunk of the last token and up to copy_depth copied ones) start once a passage has given
-        // kCopyGate tokens in short windows, at kCopyFirst tokens, and double after each one that is right throughout.
-        // One that meets an edit keeps the tokens before it but costs the whole pass (~0.3 s at 64 columns, ~0.65 s at
-        // 256, on the Orin), so the gate doubles for the rest of the request when that was under half of the pass.
-        constexpr size_t kCopyGate = 48;
+        // kCopyGate tokens, at kCopyFirst tokens, and double after each one that is right throughout. A passage has
+        // given the tokens of the windows in a row that continue it, a draft window's too (one runs where earlier
+        // matches of the last eight tokens disagree), and ends before a stop id. A check that meets an edit keeps the
+        // tokens before it but costs the whole pass (~0.3 s at 64 columns, ~0.6 s at 256, on the Orin), so the gate
+        // doubles for the rest of the request when that was under half of the pass.
+        constexpr size_t kCopyGate = 24;
         constexpr int kCopyFirst = 63;
         size_t run = 0, gate = kCopyGate;  // `run`: tokens the current passage has given, window after window
+        size_t from = 0;                   // where in `sequence` the passage continues (0: none)
         int reach = kCopyFirst;
         // a copied continuation stops before an image's tokens, whose ids no window takes
         const auto text = [](std::span<const int32_t> s) {
@@ -372,17 +399,21 @@ Result Generator::generate(const Request& r, const Observer& o) {
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();
                 };
                 // a passage that ends sooner goes in short windows: a narrow chunk costs more a token
-                if (passage.size() >= static_cast<size_t>(kCopyFirst) &&
-                    std::none_of(passage.begin(), passage.end(), stop))
-                    return passage;
+                const auto end = std::find_if(passage.begin(), passage.end(), stop);
+                if (end - passage.begin() >= kCopyFirst)
+                    return passage.first(static_cast<size_t>(end - passage.begin()));
             }
             return short_copy;
         };
         while (sequence.size() < total && !(out.cancelled = cancel_now)) {
             const int p = m_.position();           // the window's first position, that of sequence.back()
             int use = static_cast<int>(d.size());  // drafts to verify
-            const bool used_copy = !copy.empty();
-            if (used_copy)
+            // other slots decode too: their windows share the columns, one each (batching phase 1)
+            const bool shared = m_.shared();
+            const bool used_copy = !copy.empty() && !shared;
+            if (shared)
+                use = 0;
+            else if (used_copy)
                 use = static_cast<int>(copy.size());
             else if (adaptive) {
                 for (size_t j = 0; j < d.size(); ++j)
@@ -436,7 +467,11 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     gate *= 2;
                 reach = n <= use ? kCopyFirst : std::min(2 * reach + 1, limit);
             }
-            run = used_copy && n == use + 1 ? run + static_cast<size_t>(n) : 0;
+            const bool continues =
+                from > 0 && from + static_cast<size_t>(n) <= sequence.size() &&
+                std::equal(a.begin(), a.begin() + n, sequence.begin() + static_cast<std::ptrdiff_t>(from));
+            run = continues ? run + static_cast<size_t>(n) : 0;
+            from = continues ? from + static_cast<size_t>(n) : 0;
             out.window_tokens += n;
             const size_t before = sequence.size();
             sequence.insert(sequence.end(), a.begin(), a.begin() + n);
@@ -455,16 +490,18 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 }
             }
             const auto extend_start = Clock::now();
-            const bool continuing = sequence.size() < total;
-            if (continuing && adaptive) {
+            const bool continuing = sequence.size() < total, alone = !m_.shared();
+            if (continuing && adaptive && alone) {
                 const auto next = next_copy();  // points into `sequence`: copied before it can grow
                 copy.assign(next.begin(), next.end());
+                if (!copy.empty())
+                    from = static_cast<size_t>(next.data() - sequence.data());
             }
             const int extend = wide ? static_cast<int>(std::min<size_t>(n, total - before)) : n;
             for (int g = 0; g < extend; g += model::kMaxColumns) {
                 const int count = std::min(extend - g, model::kMaxColumns);
                 const bool last = g + count == extend;
-                const int depth = continuing && last && copy.empty() ? r.spec : 0;
+                const int depth = continuing && last && copy.empty() && alone ? r.spec : 0;
                 if (wide)
                     m_.stage_residuals(g, count);
                 draft_->run(0, p + g, std::span(a).subspan(static_cast<size_t>(g), static_cast<size_t>(count)), depth,
@@ -475,7 +512,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 out.extended = p + n - 1;
             const double this_extend_ms = ms_since(extend_start);
             out.extend_ms += this_extend_ms;
-            if (adaptive && !used_copy && copy.empty())
+            if (adaptive && !used_copy && copy.empty() && !shared)
                 policy.observe(use, n - 1, this_verify_ms + this_extend_ms);
         }
         sequence.resize(std::min(sequence.size(), total));

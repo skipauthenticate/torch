@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <deque>
+#include <string>
 
 #include "../unit/check.h"
 #include "device.h"
@@ -194,6 +196,100 @@ void check_window(int first, int columns) {
                 same ? "ok" : "FAIL");
 }
 
+// Sequences in one window (batching), as Model runs a window of several slots: segment i is sequence i's columns at
+// positions p_i.., from column first_i of the window's buffers, with its own K/V cache; the attention scratch is the
+// window's, used by one segment after another. Outputs, the normed queries and keys, and every cache must be bitwise
+// each sequence's window run alone.
+void check_segments(const std::vector<std::pair<int, int>>& layout, uint32_t seed) {  // position, width
+    const int n_rot = 64;
+    const float base = 1e7f, eps = 1e-6f, scale = 1.0f / 16.0f;
+    const size_t qs = static_cast<size_t>(kHeads) * 2 * kD, row = kRowLen, os = static_cast<size_t>(kHeads) * kD;
+    const size_t cache = static_cast<size_t>(kMaxCtx) * kRowLen;
+    const std::vector<float> wq = test::random_floats(kD, 0.5f, 1.5f, seed),
+                             wk = test::random_floats(kD, 0.5f, 1.5f, seed + 1);
+    DeviceBuffer<float> dwq(wq), dwk(wk),
+        scratch(static_cast<size_t>(kernels::attention_scratch_floats(kHeads, kMaxCtx, 8)));
+    struct Sequence {
+        int p, width;
+        std::vector<float> q, k, v;
+        std::vector<uint16_t> kc, vc;
+    };
+    std::vector<Sequence> seqs;
+    for (const auto& [p, width] : layout) {
+        const uint32_t at = seed += 10;
+        const size_t n = static_cast<size_t>(width);
+        Sequence q{p,
+                   width,
+                   test::random_floats(qs * n, -2, 2, at),
+                   test::random_floats(row * n, -2, 2, at + 1),
+                   test::random_floats(row * n, -2, 2, at + 2),
+                   std::vector<uint16_t>(cache),
+                   std::vector<uint16_t>(cache)};
+        const std::vector<float> kh = test::random_floats(cache, -1, 1, at + 3),
+                                 vh = test::random_floats(cache, -1, 1, at + 4);
+        for (size_t i = 0; i < cache; ++i)
+            q.kc[i] = to_f16(kh[i]), q.vc[i] = to_f16(vh[i]);
+        seqs.push_back(std::move(q));
+    }
+    struct Result {
+        std::vector<float> out, q, k;
+        std::vector<uint16_t> kc, vc;
+    };
+    const auto run = [&](size_t a, size_t b) {  // sequences a .. b - 1 as one window
+        std::vector<float> q, k, v;
+        std::vector<int32_t> pos;
+        for (size_t i = a; i < b; ++i) {
+            q.insert(q.end(), seqs[i].q.begin(), seqs[i].q.end());
+            k.insert(k.end(), seqs[i].k.begin(), seqs[i].k.end());
+            v.insert(v.end(), seqs[i].v.begin(), seqs[i].v.end());
+            for (int t = 0; t < seqs[i].width; ++t)
+                pos.push_back(seqs[i].p + t);
+        }
+        DeviceBuffer<float> dq(q), dk(k), dv(v), out(os * pos.size());
+        DeviceBuffer<int32_t> dpos(pos);
+        std::deque<DeviceBuffer<uint16_t>> kc, vc;
+        size_t first = 0;
+        for (size_t i = a; i < b; ++i) {
+            const int w = seqs[i].width;
+            kc.emplace_back(seqs[i].kc), vc.emplace_back(seqs[i].vc);
+            float* qf = dq.get() + first * qs;
+            kernels::qk_norm_rope_store(qf, 2 * kD, dwq.get(), dk.get() + first * row, dwk.get(),
+                                        dv.get() + first * row, kc.back().get(), vc.back().get(), kHeads, kKvHeads,
+                                        n_rot, dpos.get() + first, base, eps, w, nullptr);
+            kernels::attention_decode(qf, qf + kD, 2 * kD, kc.back().get(), vc.back().get(), out.get() + first * os,
+                                      scratch.get(), dpos.get() + first, kHeads, kKvHeads, scale, kMaxCtx, w, nullptr);
+            first += static_cast<size_t>(w);
+        }
+        std::vector<Result> r;
+        const std::vector<float> o = out.download(), qd = dq.download(), kd = dk.download();
+        first = 0;
+        for (size_t i = a; i < b; ++i) {
+            const size_t n = static_cast<size_t>(seqs[i].width);
+            const auto part = [&](const std::vector<float>& x, size_t per) {
+                return std::vector<float>(x.begin() + static_cast<std::ptrdiff_t>(first * per),
+                                          x.begin() + static_cast<std::ptrdiff_t>((first + n) * per));
+            };
+            r.push_back({part(o, os), part(qd, qs), part(kd, row), kc[i - a].download(), vc[i - a].download()});
+            first += n;
+        }
+        return r;
+    };
+    const std::vector<Result> together = run(0, seqs.size());
+    bool ok = true;
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        const Result alone = run(i, i + 1)[0];
+        const Result& t = together[i];
+        ok = ok && t.out == alone.out && t.q == alone.q && t.k == alone.k && t.kc == alone.kc && t.vc == alone.vc;
+    }
+    CHECK(ok);
+    if (!ok) {
+        std::string name = "segments";
+        for (const auto& [p, width] : layout)
+            name += " " + std::to_string(width) + "@" + std::to_string(p);
+        std::printf("%-40s FAIL\n", name.c_str());
+    }
+}
+
 // Every check with kHeads query heads.
 void check_all() {
     for (int pos : {0, 11, 300})
@@ -217,6 +313,16 @@ void check_all() {
     // 127, 128, 129 and 255, 256, 257 straddle the 128-row chunks; 1920 starts the last one
     for (int pos : {0, 1, 63, 127, 128, 129, 255, 256, 257, 777, 1800, 1920, kMaxCtx - 1})
         check_attention(pos, kc, vc, qg);
+    // windows of sequences: every pair of widths, and some layouts of three and four
+    const int failed = test::failures;
+    uint32_t seed = 5000;
+    for (int a = 1; a < 8; ++a)
+        for (int b = 1; a + b <= 8; ++b)
+            check_segments({{127, a}, {1800 + a, b}}, seed += 97);
+    for (const auto& layout : std::vector<std::vector<std::pair<int, int>>>{
+             {{0, 1}, {5, 1}, {2000, 1}}, {{1, 1}, {128, 1}, {2040, 1}, {300, 1}}, {{0, 2}, {255, 3}, {1027, 3}}})
+        check_segments(layout, seed += 97);
+    std::printf("%-40s %s\n", "windows of 2 to 4 sequences bitwise", test::failures == failed ? "ok" : "FAIL");
 }
 
 }  // namespace

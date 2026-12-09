@@ -184,15 +184,23 @@ class Chat:
         out += ids[at[-1] + 1 if at else 0:]
         return out, stable + shift, starts
 
+    def system_boundaries(self, ids, stable):
+        """The token after each rendered system block at the prompt's start, while its full delimiter is stable: one
+        block of the system message and the tools, or (Qwen4-35B-A3B's template) the tools and then the message."""
+        ends, at, width = [], 0, len(self.system_end)
+        while ids[at:at + len(self.system_start)] == self.system_start:
+            end = next((i + width for i in range(at + len(self.system_start), stable - width + 1)
+                        if ids[i] == self.system_end[0] and ids[i:i + width] == self.system_end), 0)
+            if not end:
+                break
+            ends.append(end)
+            at = end
+        return ends
+
     def system_boundary(self, ids, stable):
-        """The token after the rendered system and tool block, if the full delimiter is stable."""
-        if ids[:len(self.system_start)] != self.system_start:
-            return 0
-        width = len(self.system_end)
-        for i in range(len(self.system_start), stable - width + 1):
-            if ids[i] == self.system_end[0] and ids[i:i + width] == self.system_end:
-                return i + width
-        return 0
+        """The token after the first rendered system block, if its full delimiter is stable."""
+        ends = self.system_boundaries(ids, stable)
+        return ends[0] if ends else 0
 
     def decode(self, ids):
         return b"".join(self.bytes[i] if 0 <= i < len(self.bytes) else b"" for i in ids).decode("utf-8", "replace")

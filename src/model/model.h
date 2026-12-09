@@ -1,4 +1,4 @@
-// The model on the GPU: weights, the state of one sequence, and the one-token forward pass (milestone M2).
+// The model on the GPU: weights, the state of its sequences (one per slot), and the forward pass (milestone M2).
 //
 // decode() runs a token as one replayed CUDA graph (or kernel by kernel) and waits once, at the end. After each layer's
 // router a gate kernel places the routed experts on the GPU; an expert that is not resident is read by the expert
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -80,6 +81,9 @@ struct Options {
     // Prompts may hold images (set_images, prefill's rows): the rotary kernels then read each token's M-RoPE
     // position from device memory (kernels/attention/mrope.h). Off, they compute the position as before.
     bool images = false;
+    // Sequences the model holds at once, 1 to kMaxColumns, each with a KV cache of `context` tokens: the first
+    // Model is slot 0, Model(first, slot) the others (docs/architecture.md, batching).
+    int slots = 1;
 };
 
 // An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
@@ -116,8 +120,11 @@ struct DecodeTimes {
 class Model {
 public:
     // Plans the memory budget, then loads the weights. Throws Error when a file is missing or not the supported
-    // model, or when memory is short.
+    // model, or when memory is short. This Model is the sequence of slot 0.
     explicit Model(const Options& options);
+    // The sequence of slot `slot` (1 to Options::slots - 1) of `first`'s model: its own state, the same weights and
+    // buffers. Every call below is about this slot's sequence, except where it says otherwise.
+    Model(Model& first, int slot);
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     ~Model();
@@ -222,9 +229,27 @@ public:
     void cancel() noexcept;
     bool cancelled() const noexcept;  // the last verify() or decode() was cancelled
 
+    // Batching (Options::slots; docs/architecture.md): the slots' threads call these at once. verify() is a meeting
+    // point: the windows of the slots that wait in it run together, one segment of columns each (at most kMaxColumns in
+    // all, first come first), once every slot of the last window has called verify(), prefill() or leave() again (its
+    // columns of the shared buffers are read until then: logits(), sample(), accept(), residual()). A prefill()
+    // waits while another slot's prompt holds the chunk (until that slot's next verify() or leave()), and while other
+    // slots decode, until their windows have had as much time as the chunks before it took. Each call's results are
+    // its slot's, as if it ran alone.
+    // The request on this slot is over: its last window is kept whole (as the next verify() would), and the other
+    // slots' windows stop waiting for it.
+    void leave() noexcept;
+    // Another slot takes part in windows (from its first verify() to its leave()).
+    bool shared() const;
+    int slot() const noexcept { return slot_; }
+    // The stream's lock, which the calls above take themselves: work on stream() outside them (the draft layer, the
+    // vision encoder) holds it.
+    std::unique_lock<std::mutex> stream_lock() const;
+
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;  // shared by the slots' Models
+    int slot_ = 0;
 };
 
 }  // namespace torch::model

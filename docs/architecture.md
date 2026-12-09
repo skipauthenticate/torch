@@ -25,8 +25,9 @@ Numbers marked **[file]** were read from the GGUF headers at revision `ed59f920`
    that computes cache misses with a different kernel changes its answer when free memory changes.)
 5. **Clean, documented, tested code** that a new contributor can read in an afternoon.
 
-Non-goals: other GPUs, other models, multi-GPU, batching many users for throughput, training, video and audio input
-(the models have video tokens; the engine takes text and, for Qwen4-35B-A3B, images: decision 15), Windows.
+Non-goals: other GPUs, other models, multi-GPU, training, video and audio input (the models have video tokens; the
+engine takes text and, for Qwen4-35B-A3B, images: decision 15), Windows. Several requests at once share the GPU's
+passes (decision 16), but each one's speed alone comes first.
 
 ## The device
 
@@ -279,14 +280,15 @@ ms. The host's work per token is the embedding row, the PLE rows, one graph laun
   Torch can propose the next seven tokens from that passage. Each match must have the same continuation. The target
   checks each proposed token: a greedy request against its argmax, a sampled one against its own draw, so the tokens
   are the same either way. An agent's edits copy the files it read, often many turns earlier.
-  Once a passage has given 48 tokens this way, the next check is one prefill chunk of 64 positions, then 128, then
-  256 while every token is right, scored (or drawn, for a sampled request) at every position. Streamed, sampled and
+  Once a passage has given 24 tokens in windows in a row (a draft window counts when its tokens continue the
+  passage), the next check is one prefill chunk of 64 positions, then 128, then 256 while every token is right,
+  scored (or drawn, for a sampled request) at every position, up to the passage's first stop id. Streamed, sampled and
   tool-call requests take these chunks too; a request with penalties keeps the short checks, since their counts follow
   one window's columns. The engine saves the state in unused prompt memory before the chunk and keeps every DeltaNet
   layer's inputs and every attention layer's raw indexer keys (0.24 GiB). A wrong token restores that state and runs
   the convolutions and recurrences again over the columns before it, so the tokens before an edit stay, with bitwise
   the state a chunk of just those tokens leaves (`copy_window_test`). A chunk that keeps under half of its positions
-  doubles the 48 for the rest of the request.
+  doubles the 24 for the rest of the request.
 - **Draft precision**: the draft layer's routed experts are 4-bit. On the review prompts they took the same number
   of windows as the 8-bit file on two prompts, and one more (81 against 80) on the third [M4]. Drafts are verified
   exactly, so draft precision affects speed only, never the output.
@@ -529,6 +531,35 @@ the same logits, bit for bit (measured on a 4,107-token prompt at a 262,144-toke
   0.3%), so two correct implementations can differ there (development.md, "Model parity with images").
 - **Memory.** The encoder's weights (861 MiB) and the activations for the largest image (about 200 MB at 1,024 tokens)
   are a line of the budget (decision 1), allocated once at start.
+
+### 16. Several requests at once
+
+An agent client often runs several requests at once. With `Options::slots` (the C API's `slots`, `torch_server
+--slots N`, 1 to 8) the model holds that many sequences, each in a slot of its own: its K/V rows and indexer keys for
+`context` tokens, its DeltaNet, convolution and PLE states, its token history, its session snapshot, its sampler
+counts and its draft layer's K/V rings (`Model(first, slot)`, `Draft(first, model)`). A slot's tokens are the ones its
+request gets alone, bit for bit.
+
+- **One pass, several windows.** A pass holds one run of columns (a segment) per waiting sequence, at most 8 columns
+  in all. Every operation on columns runs once over all of them: the matrix products, the mixers, the router and the
+  experts (each column sums its own experts in its own order: decision 2), the shared expert and the head. The
+  operations on a sequence's state run once per segment, on its slot: RoPE and the K/V rows, the indexer and
+  attention, the convolutions and the DeltaNet recurrence, the PLE convolution, the commit and the sampler. A graph is
+  recorded per layout (each segment's slot, width and DeltaNet state parity).
+- **A meeting point.** Each request runs its generator on its own thread. `Model::verify()` waits until the slots of
+  the last pass have all come back (to `verify()`, `prefill()` or the end of their request), so the pass's shared
+  buffers hold each slot's results until it has read them (sample, accept, the draft layer's residuals); then the
+  slots waiting run together, first come first. Every use of the CUDA stream holds one lock.
+- **One column each.** While other requests decode, a request verifies one column a window, without drafts or copied
+  passages; its draft layer still writes its K/V rows, so drafting resumes at full strength when it is alone again.
+- **Prompts.** One prompt at a time holds the prefill chunk. While others decode, a prompt goes in chunks of at most
+  512 tokens, and a chunk waits until the windows since the last one have had as much GPU time: prompts take about
+  half of it at most.
+- **Saved prefixes** are the slots' together: a slot restores a prefix from memory or disk, or copies its rows from
+  another slot whose KV cache still holds them.
+
+Several slots need every expert resident: a miss would stall every request of the pass. `--slots 4 --context 65536`
+takes about the memory of one 262,144-token slot.
 
 ## Numerics and determinism
 

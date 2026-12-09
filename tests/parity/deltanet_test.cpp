@@ -3,6 +3,8 @@
 #include "kernels/deltanet/deltanet.h"
 
 #include <algorithm>
+#include <deque>
+#include <string>
 
 #include "../unit/check.h"
 #include "device.h"
@@ -229,6 +231,91 @@ void check_window(int columns, int accepted) {
                     replay, history);
 }
 
+// Sequences in one window (batching): segment i is sequence i's `width` columns from column first_i of the window's
+// buffers, each with its own convolution history and state, as Model runs a window of several slots; then each keeps
+// `accepted` of its columns (the replay from its state before the window, its output into column 0 of the window's,
+// and conv_commit). Every output, state and history must be bitwise that sequence's window run alone.
+void check_segments(const std::vector<std::pair<int, int>>& layout, uint32_t seed) {
+    constexpr int kD = 128, kKeyHeads = 16, kValueHeads = 48;
+    const int normed = kKeyHeads * kD * 2, channels = normed + kValueHeads * kD, qk = kKeyHeads * kD;
+    const size_t cs = static_cast<size_t>(channels), hv = kValueHeads, os = hv * kD, state_floats = os * kD;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kD)), eps = 1e-6f;
+    const std::vector<float> w = test::random_floats(4 * cs, -1, 1, seed),
+                             dt = test::random_floats(hv, -1, 0, seed + 1),
+                             a = test::random_floats(hv, -1, -0.1f, seed + 2);
+    DeviceBuffer<float> dw(w), ddt(dt), da(a);
+    size_t total = 0;
+    for (const auto& [width, accepted] : layout)
+        total += static_cast<size_t>(width);
+    const std::vector<float> x = test::random_floats(cs * total, -2, 2, seed + 3),
+                             alpha = test::random_floats(hv * total, -1, 0, seed + 4),
+                             beta = test::random_floats(hv * total, -2, 2, seed + 5);
+    DeviceBuffer<float> dx(x), dalpha(alpha), dbeta(beta), conv(cs * total), out(os * total);
+    std::deque<DeviceBuffer<float>> history, before, after;  // per sequence, in the window
+    std::vector<std::vector<float>> history0, state0;
+    size_t first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const int width = layout[i].first;
+        history0.push_back(test::random_floats(3 * cs, -1, 1, seed + 10 + static_cast<uint32_t>(i)));
+        state0.push_back(test::random_floats(state_floats, -0.5f, 0.5f, seed + 20 + static_cast<uint32_t>(i)));
+        history.emplace_back(history0[i]), before.emplace_back(state0[i]), after.emplace_back(state_floats);
+        kernels::conv_silu_l2_window(history[i].get(), dx.get() + first * cs, dw.get(), conv.get() + first * cs,
+                                     channels, normed, eps, width, nullptr);
+        kernels::gdn_window(before[i].get(), after[i].get(), conv.get() + first * cs, conv.get() + first * cs + qk,
+                            conv.get() + first * cs + 2 * qk, channels, dalpha.get() + first * hv,
+                            dbeta.get() + first * hv, ddt.get(), da.get(), nullptr, out.get() + first * os, kKeyHeads,
+                            kValueHeads, scale, width, nullptr);
+        first += static_cast<size_t>(width);
+    }
+    const std::vector<float> conv_got = conv.download(), out_got = out.download();
+    std::vector<std::vector<float>> after_got;
+    for (const auto& b : after)
+        after_got.push_back(b.download());
+    first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {  // the commits, one sequence after another
+        const auto [width, accepted] = layout[i];
+        if (accepted < width)
+            kernels::gdn_window(before[i].get(), after[i].get(), conv.get() + first * cs, conv.get() + first * cs + qk,
+                                conv.get() + first * cs + 2 * qk, channels, dalpha.get() + first * hv,
+                                dbeta.get() + first * hv, ddt.get(), da.get(), nullptr, out.get(), kKeyHeads,
+                                kValueHeads, scale, accepted, nullptr);
+        kernels::conv_commit(history[i].get(), dx.get() + first * cs, channels, accepted, nullptr);
+        first += static_cast<size_t>(width);
+    }
+    bool ok = true;
+    first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {  // each sequence alone
+        const auto [width, accepted] = layout[i];
+        const size_t n = static_cast<size_t>(width);
+        const auto slice = [&](const std::vector<float>& v, size_t per) {
+            return std::vector<float>(v.begin() + static_cast<std::ptrdiff_t>(first * per),
+                                      v.begin() + static_cast<std::ptrdiff_t>((first + n) * per));
+        };
+        DeviceBuffer<float> h(history0[i]), sa(state0[i]), sb(state_floats), x1(slice(x, cs)), a1(slice(alpha, hv)),
+            b1(slice(beta, hv)), c1(cs * n), o1(os * n);
+        kernels::conv_silu_l2_window(h.get(), x1.get(), dw.get(), c1.get(), channels, normed, eps, width, nullptr);
+        kernels::gdn_window(sa.get(), sb.get(), c1.get(), c1.get() + qk, c1.get() + 2 * qk, channels, a1.get(),
+                            b1.get(), ddt.get(), da.get(), nullptr, o1.get(), kKeyHeads, kValueHeads, scale, width,
+                            nullptr);
+        ok = ok && c1.download() == slice(conv_got, cs) && o1.download() == slice(out_got, os) &&
+             sb.download() == after_got[i];
+        if (accepted < width)
+            kernels::gdn_window(sa.get(), sb.get(), c1.get(), c1.get() + qk, c1.get() + 2 * qk, channels, a1.get(),
+                                b1.get(), ddt.get(), da.get(), nullptr, o1.get(), kKeyHeads, kValueHeads, scale,
+                                accepted, nullptr);
+        kernels::conv_commit(h.get(), x1.get(), channels, accepted, nullptr);
+        ok = ok && sb.download() == after[i].download() && h.download() == history[i].download();
+        first += n;
+    }
+    CHECK(ok);
+    if (!ok) {
+        std::string name = "segments";
+        for (const auto& [width, accepted] : layout)
+            name += " " + std::to_string(width) + "/" + std::to_string(accepted);
+        std::printf("%-40s FAIL\n", name.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +338,20 @@ int main() {
                                               {300, 299},
                                               {1024, 1024}})  // the last three: prefill chunks
             check_window(columns, accepted);
+        // windows of sequences: every width and cut of two, and some of three and four
+        uint32_t seed = 5000;
+        for (int a = 1; a < 8; ++a)
+            for (int b = 1; a + b <= 8; ++b)
+                for (int ka = 1; ka <= a; ++ka)
+                    for (int kb = 1; kb <= b; ++kb)
+                        check_segments({{a, ka}, {b, kb}}, seed += 31);
+        for (const auto& layout : std::vector<std::vector<std::pair<int, int>>>{{{1, 1}, {1, 1}, {1, 1}},
+                                                                                {{1, 1}, {1, 1}, {1, 1}, {1, 1}},
+                                                                                {{2, 1}, {3, 3}, {3, 2}},
+                                                                                {{1, 1}, {4, 2}, {1, 1}, {2, 2}},
+                                                                                {{2, 2}, {2, 1}, {2, 2}, {2, 1}}})
+            check_segments(layout, seed += 31);
+        std::printf("%-40s %s\n", "windows of 2 to 4 sequences bitwise", test::failures == 0 ? "ok" : "FAIL");
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "deltanet_test: %s\n", e.what());

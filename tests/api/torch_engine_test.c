@@ -242,7 +242,7 @@ int main(int argc, const char** argv) {
           "then the same request = an uncancelled run");
     /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
      * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
-     * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 48 copied tokens, then 63 still to
+     * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 24 copied tokens, then 63 still to
      * generate); a repetition prompt shows the ABI 3 contrast. */
     torch_engine_params on = params(0, 0, 1), old2 = params(0, 0, TORCH_ENGINE_SPECULATIVE_BUFFERED), new2 = old2;
     on.max_tokens = old2.max_tokens = new2.max_tokens = 256;

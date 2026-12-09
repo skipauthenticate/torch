@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -157,18 +158,16 @@ struct Draft::Impl {
     const Weights& tw;  // the trunk's: the token embedding and the output head
     cudaStream_t stream;
     int context;
-    gguf::File file;
-    runtime::DirectFile direct;
-    std::unique_ptr<DraftWeights> w;
+    std::shared_ptr<DraftWeights> w;  // the slots' drafts share it, and the head rows
     std::vector<DraftVariant> variants;
     std::vector<int32_t> vocab;  // head row -> token id, for variants with head_rows > 0
     Matrix head;                 // those rows of the output head, gathered at load
     bool planar = false;         // head re-laid for gemv_q6k_planar (Q6_K rows)
+    std::shared_ptr<uint8_t> head_data;
     Buffers b;
     Host hb{};
     uint8_t* device = nullptr;
     uint8_t* host = nullptr;
-    uint8_t* head_data = nullptr;
     // The passes run as CUDA graphs recorded at first use: per variant, the extends of 1 to kMaxColumns positions
     // (KV-only, and KV-only but a full last pass) and the depth step. TORCH_EAGER=1 launches kernel by kernel instead
     // (the same result, bit for bit).
@@ -182,8 +181,6 @@ struct Draft::Impl {
           tw(m.weights()),
           stream(m.stream()),
           context(ctx),
-          file(gguf::File::open(path)),
-          direct(path),
           variants(std::move(vs)),
           vocab(std::move(ids)) {
         if (variants.empty())
@@ -201,9 +198,52 @@ struct Draft::Impl {
                             "; " + std::to_string(id) + " is out of range or repeated.");
             seen[static_cast<size_t>(id)] = true;
         }
-        runtime::ReadPool pool(kReadThreads);
-        w = std::make_unique<DraftWeights>(cfg, file, direct, pool);
+        {
+            const gguf::File file = gguf::File::open(path);
+            const runtime::DirectFile direct(path);
+            runtime::ReadPool pool(kReadThreads);
+            w = std::make_shared<DraftWeights>(cfg, file, direct, pool);
+        }
+        allocate();
+        if (rows > 0) {  // the output head's rows of the listed ids, in that order
+            const Matrix& out = tw.output;
+            const uint64_t rb = out.row_bytes();
+            void* hd = nullptr;
+            TORCH_CUDA_CHECK(cudaHostAlloc(&hd, rb * static_cast<uint64_t>(rows), cudaHostAllocMapped));
+            head_data.reset(static_cast<uint8_t*>(hd), [](uint8_t* p) { cudaFreeHost(p); });
+            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols);
+            for (int i = 0; i < rows; ++i) {
+                const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
+                if (planar)
+                    kernels::q6k_planar(row, out.cols, i, rows, head_data.get());
+                else
+                    std::memcpy(head_data.get() + rb * static_cast<uint64_t>(i), row, rb);
+            }
+            head = {out.type, rows, out.cols, head_data.get()};
+        }
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
 
+    // Another slot's (Options::slots): first's weights and head rows, its own caches and activations.
+    Impl(const Impl& first, const Model& m)
+        : trunk(m),
+          cfg(m.config()),
+          tw(m.weights()),
+          stream(m.stream()),
+          context(first.context),
+          w(first.w),
+          variants(first.variants),
+          vocab(first.vocab),
+          head(first.head),
+          planar(first.planar),
+          head_data(first.head_data) {
+        allocate();
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // The K/V caches (zeroed) and activations on the GPU, the pinned host slots, and the fused expert launches' one
+    // column tables.
+    void allocate() {
         void* d = nullptr;
         const uint64_t bytes = device_bytes(cfg, context, variants.size());
         TORCH_CUDA_CHECK(cudaMalloc(&d, bytes));
@@ -215,34 +255,15 @@ struct Draft::Impl {
         TORCH_CUDA_CHECK(cudaHostAlloc(&h, Host::bytes(cfg), cudaHostAllocDefault));
         host = static_cast<uint8_t*>(h);
         hb.lay_out(host, cfg);
-        {
-            const int K = cfg.n_expert_used;
-            const std::vector<uint8_t> columns(static_cast<size_t>(K), 1);
-            std::vector<int8_t> rank(static_cast<size_t>(K) * kMaxColumns, -1);
-            for (int u = 0; u < K; ++u)
-                rank[static_cast<size_t>(u) * kMaxColumns] = static_cast<int8_t>(u);
-            TORCH_CUDA_CHECK(
-                cudaMemcpyAsync(b.columns, columns.data(), columns.size(), cudaMemcpyHostToDevice, stream));
-            TORCH_CUDA_CHECK(cudaMemcpyAsync(b.rank, rank.data(), rank.size(), cudaMemcpyHostToDevice, stream));
-            TORCH_CUDA_CHECK(cudaMemcpyAsync(b.count, &K, sizeof K, cudaMemcpyHostToDevice, stream));
-        }
-        if (rows > 0) {  // the output head's rows of the listed ids, in that order
-            const Matrix& out = tw.output;
-            const uint64_t rb = out.row_bytes();
-            void* hd = nullptr;
-            TORCH_CUDA_CHECK(cudaHostAlloc(&hd, rb * static_cast<uint64_t>(rows), cudaHostAllocMapped));
-            head_data = static_cast<uint8_t*>(hd);
-            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols);
-            for (int i = 0; i < rows; ++i) {
-                const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
-                if (planar)
-                    kernels::q6k_planar(row, out.cols, i, rows, head_data);
-                else
-                    std::memcpy(head_data + rb * static_cast<uint64_t>(i), row, rb);
-            }
-            head = {out.type, rows, out.cols, head_data};
-        }
-        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int K = cfg.n_expert_used;
+        const std::vector<uint8_t> columns(static_cast<size_t>(K), 1);
+        std::vector<int8_t> rank(static_cast<size_t>(K) * kMaxColumns, -1);
+        for (int u = 0; u < K; ++u)
+            rank[static_cast<size_t>(u) * kMaxColumns] = static_cast<int8_t>(u);
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(b.columns, columns.data(), columns.size(), cudaMemcpyHostToDevice, stream));
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(b.rank, rank.data(), rank.size(), cudaMemcpyHostToDevice, stream));
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(b.count, &K, sizeof K, cudaMemcpyHostToDevice, stream));
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));  // `columns` and `rank` are read before they go
     }
 
     ~Impl() {
@@ -254,8 +275,6 @@ struct Draft::Impl {
             cudaFree(device);
         if (host)
             cudaFreeHost(host);
-        if (head_data)
-            cudaFreeHost(head_data);
     }
 
     // y = m . x for `columns` vectors x (back to back, as are their results), the weights read once: BF16 weights take
@@ -495,6 +514,7 @@ struct Draft::Impl {
 
     void run(int variant, int t, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
              const std::function<bool(int, float)>& more) {
+        const auto on = trunk.stream_lock();
         const int n = static_cast<int>(next.size());
         if (variant < 0 || variant >= static_cast<int>(variants.size()) || depth < 0 || depth > kMaxDepth || n < 1 ||
             n > kMaxColumns)
@@ -540,6 +560,7 @@ struct Draft::Impl {
     }
 
     int first_kv_difference(int a, int b2, int rows, int first) const {
+        const auto on = trunk.stream_lock();
         const size_t row = static_cast<size_t>(cfg.n_head_kv * cfg.head_dim), n = row * static_cast<size_t>(rows);
         std::vector<uint16_t> ka(n), kb(n), va(n), vb(n);
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -566,21 +587,24 @@ struct Draft::Impl {
 };
 
 Reservation Draft::reservation(const std::filesystem::path& model, const std::filesystem::path& file,
-                               const std::vector<DraftVariant>& variants, int context) {
+                               const std::vector<DraftVariant>& variants, int context, int slots) {
     const gguf::File main = gguf::File::open_model(model, true), draft = gguf::File::open(file);
     const Config c = Config::read(main);
     const gguf::TensorInfo* out = main.tensor("output.weight");
     const uint64_t row = out ? torch::row_bytes(*type_info(out->type), static_cast<uint64_t>(c.n_embd)) : 0;
     const int rows = max_head_rows(variants);
     return {"draft layer, all experts resident, " + std::to_string(rows) + " head rows and " +
-                std::to_string(variants.size()) + " K/V rings of " + std::to_string(ring_rows(context)) + " rows",
+                std::to_string(static_cast<size_t>(slots) * variants.size()) + " K/V rings of " +
+                std::to_string(ring_rows(context)) + " rows",
             DraftWeights::bytes(c, draft) + static_cast<uint64_t>(rows) * row +
-                device_bytes(c, context, variants.size()) + Host::bytes(c)};
+                static_cast<uint64_t>(slots) * (device_bytes(c, context, variants.size()) + Host::bytes(c))};
 }
 
 Draft::Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
              std::vector<int32_t> vocab, int context)
     : impl_(std::make_unique<Impl>(trunk, file, std::move(variants), std::move(vocab), context)) {}
+
+Draft::Draft(const Draft& first, const Model& trunk) : impl_(std::make_unique<Impl>(*first.impl_, trunk)) {}
 
 Draft::~Draft() = default;
 
