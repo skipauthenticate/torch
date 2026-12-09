@@ -618,6 +618,44 @@ shuffles to keep the sums' order, and read the activations four units apart (gat
 rows 1-2% faster); three and four rows a lane group (gate and up 303 and 219 us at T = 3: register spills), and two at
 T = 2 (173 against 155 us).
 
+### Several requests at once
+
+`--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08.
+
+Decoding, slots of 65,536 tokens (`tests/model/batch_test speed`): each slot takes a race prompt (review-1, prose-1,
+repetition-1, review-2) and one token, then every slot decodes 256 more at once, with the server's request settings:
+
+| Slots | Together, tok/s | Each, tok/s | Free memory after loading |
+| --- | ---: | --- | ---: |
+| 1 | 63.5 | 63.5 | 23.6 GiB |
+| 2 | 61.1 | 31.1, 30.6 | 21.9 GiB |
+| 4 | 82.1 | 21.5, 20.5, 20.8, 20.7 | 18.8 GiB |
+
+With four slots a pass of four columns takes 48.8 ms, 44.6 of them on the GPU. One request alone drafts and verifies
+up to six columns a window; with others it verifies one, so two requests together decode about as fast as one alone,
+and four 1.3 times as fast.
+
+An agent's subagents (`board_gates.py agents 4`, a loopback server with `--context 65536 --prefix-memory-gib 2`): four
+streamed requests at once, sampled as agents send them, 256 tokens at most. Their 21,564-token prompts differ only in
+the task at the end (a 20,700-token system message and ten tools come first). First tokens, in seconds, and the four
+answers' tokens per second together:
+
+| | Nothing saved yet | The prompt saved |
+| --- | --- | --- |
+| `--slots 4` | 26.4, 26.5, 27.0, 27.4; 22.6 tok/s | 0.9, 1.3, 1.5, 1.8; 62.8 tok/s |
+| `--slots 1` | 26.0, 28.9, 33.0, 38.0; 19.7 tok/s | 0.6, 5.5, 8.0, 12.5; 54.4 tok/s |
+
+With nothing saved, the first request reads the whole prompt and the three that start with it wait for its system
+blocks, then copy their rows from its slot. The prompt's system blocks are saved prefixes in both rows: the tools'
+(821 tokens) and the system message's (21,544). Before this, the server saved the first only, and every new
+conversation read the 20,700-token system message again (about 22 s).
+
+Every request's tokens are its tokens alone. Four slots of 8,192 or 65,536 tokens, requests started 0.4 s apart,
+greedy and sampled (one with a repetition penalty): 672 tokens equal to each run alone, and the 65,536-token slots'
+equal to one 262,144-token slot's. 32 one-token windows of four slots together: every logit byte equal to each alone.
+Through the server with four slots, 14 requests (one with a picture) four at a time: the ids of one at a time. A saved
+prefix restored from another slot's rows: the tokens of a run without it.
+
 ## Measured so far
 
 On the development Orin (JetPack 7, MAXN, GPU at 1.3 GHz), 2026-11-03 and 2026-11-04 [M2]:

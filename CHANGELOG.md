@@ -5,6 +5,23 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Several requests at once: `torch_server --slots N` (the C API's `slots`, ABI 5) runs up to 8 requests together,
+  each in a slot with its own KV cache of `--context` tokens and the same tokens it gets alone, bit for bit; their
+  windows share the GPU's passes over the weights. Four slots of 65,536 tokens decode 82.1 tok/s together (one request
+  alone: 63.5). Four agent requests that share a 21,500-token system prompt and tools get their first tokens after
+  0.9 to 1.8 s once it is saved (one slot: 0.6 to 12.5 s), and the three that start with the first wait for its system
+  prompt instead of reading it again. Saved prefixes serve every slot; while others decode, a prompt is read in
+  chunks of 512 tokens that take at most about half of the GPU's time
+  ([performance](docs/performance.md#several-requests-at-once)).
+
+### Fixed
+
+- The server saved only the first system block of a prompt as a reusable prefix. Qwen4-35B-A3B's chat template
+  renders the tools and the system message as two blocks, so a new conversation with the same system prompt read it
+  again (20,700 tokens: about 22 s); every leading system block is now saved.
+
 ## [0.8.6] - 2026-12-08
 
 ### Changed
