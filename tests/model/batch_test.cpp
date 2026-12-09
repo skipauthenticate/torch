@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -57,6 +58,14 @@ std::vector<int32_t> read_tokens(const char* path) {
         ids.push_back(static_cast<int32_t>(std::stol(item)));
     expect(!ids.empty(), std::string("no token ids in ") + path);
     return ids;
+}
+
+const auto started = std::chrono::steady_clock::now();
+
+// A line on stderr with the seconds since the start, to see where a run spends its time (or stops).
+void progress(const std::string& what) {
+    std::fprintf(stderr, "%7.1f s %s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), what.c_str());
 }
 
 // The model with a slot per prompt; options as the C API sets them, apart from `logits`.
@@ -110,7 +119,9 @@ int windows(int argc, char** argv) {
         for (size_t at = 0; at < p.size(); at += 4096)
             expect(m.prefill(std::span(p).subspan(at, std::min<size_t>(4096, p.size() - at))), m.error());
         first[static_cast<size_t>(i)] = m.argmax(0);
+        m.leave();  // the prefill chunk is the next slot's
     }
+    progress("prompts in");
     // a slot's windows from its prompt's end: the SHA-256 of each window's logits, and its tokens
     const auto run = [&](int i, std::vector<std::string>& digests) {
         model::Model& m = *s.models[static_cast<size_t>(i)];
@@ -130,6 +141,7 @@ int windows(int argc, char** argv) {
     std::vector<std::vector<std::string>> alone(static_cast<size_t>(n)), together(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i)
         run(i, alone[static_cast<size_t>(i)]);
+    progress("alone done");
     at_once(n, 0, [&](int i) { run(i, together[static_cast<size_t>(i)]); });
     for (int i = 0; i < n; ++i)
         for (int t = 0; t < steps; ++t)
@@ -202,6 +214,7 @@ int prefix(char** argv) {
         forget();
         fresh.push_back(run(slot, *prompt).sequence);
     }
+    progress("prefix: fresh runs");
     forget();
     const size_t want[] = {0, kBlock, 0, kBlock};  // the tokens each request reuses
     for (size_t i = 0; i < plan.size(); ++i) {
@@ -220,12 +233,14 @@ int speed(int argc, char** argv) {
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[7 + i]));
     Engine e(argv[2], context, argv[4], argv[5], n);
+    progress("loaded");
     const Budget& budget = e.s->models[0]->budget();
     std::printf("memory: %d of %d experts resident, %.2f GiB available after loading\n", budget.resident + budget.added,
                 budget.experts, static_cast<double>(budget.available_after_load) / static_cast<double>(kGiB));
     for (int i = 0; i < n; ++i)  // the prompt and one token; the next request rewinds to the prompt's end
         prompts[static_cast<size_t>(i)] =
             e.generators[static_cast<size_t>(i)]->generate(e.request(prompts[static_cast<size_t>(i)], 1)).sequence;
+    progress("speed: prompts in");
     std::vector<double> seconds(static_cast<size_t>(n));
     std::vector<size_t> made(static_cast<size_t>(n));
     const model::DecodeTimes before = e.s->models[0]->decode_times();
@@ -294,6 +309,7 @@ int requests(int argc, char** argv) {
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[6 + i]));
     Engine e(argv[2], context, argv[4], argv[5], n);
+    progress("loaded");
     auto& generators = e.generators;
     for (const bool sampled : {false, true}) {
         const auto request = [&](int i) {
@@ -305,6 +321,7 @@ int requests(int argc, char** argv) {
         std::vector<std::vector<int32_t>> alone(static_cast<size_t>(n)), together(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i)
             alone[static_cast<size_t>(i)] = request(i);
+        progress(std::string(sampled ? "sampled" : "greedy") + " requests alone");
         const auto start = std::chrono::steady_clock::now();
         at_once(n, 400, [&](int i) { together[static_cast<size_t>(i)] = request(i); });
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -327,6 +344,14 @@ int requests(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    // A run that has not ended after this many seconds (BATCH_TEST_SECONDS, default 300) waits on itself: it stops,
+    // so a check under a time limit reports the hang instead of losing the rest.
+    const int limit = std::getenv("BATCH_TEST_SECONDS") ? std::atoi(std::getenv("BATCH_TEST_SECONDS")) : 300;
+    std::thread([limit] {
+        std::this_thread::sleep_for(std::chrono::seconds(limit));
+        progress("no end after " + std::to_string(limit) + " s: stopped (a deadlock?)");
+        std::_Exit(3);
+    }).detach();
     if (argc >= 6 && std::strcmp(argv[1], "windows") == 0)
         return windows(argc, argv);
     if (argc >= 7 && std::strcmp(argv[1], "requests") == 0)

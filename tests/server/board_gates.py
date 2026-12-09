@@ -9,6 +9,9 @@
   board_gates.py URL speed BODY                    one speculative greedy request: decode tok/s
   board_gates.py URL together N                    requests one at a time, then N at a time (a server with
                                                    --slots N): the same ids, greedy and seeded
+  board_gates.py URL agents N                      an agent's subagents: N streamed requests at once with one long
+                                                   system prompt and tools, on a fresh server, then with new tasks:
+                                                   each one's time to its first token and reused tokens, and tok/s
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
@@ -93,6 +96,83 @@ QUESTIONS = ["Write a Python function that checks whether a string is a palindro
              "Write a haiku about the sea, then explain its imagery.",
              "What are the differences between TCP and UDP? Answer with a table.",
              "Write a story of about 150 words about a lost key."]
+
+
+TOOLS = [("read_file", "Read a file of the repository and return its text.", ("path",)),
+         ("write_file", "Replace the text of a file of the repository.", ("path", "text")),
+         ("list_directory", "List the files and directories under a path.", ("path",)),
+         ("search", "Search the repository's files for a regular expression and return the matching lines.",
+          ("pattern", "path")),
+         ("run_command", "Run a shell command in the repository and return its output.", ("command",)),
+         ("git_diff", "Show the uncommitted changes of a path.", ("path",)),
+         ("git_log", "Show the recent commits that touched a path.", ("path",)),
+         ("build", "Build a CMake target and return the compiler's messages.", ("target",)),
+         ("run_tests", "Run the tests whose names match a pattern and return their results.", ("pattern",)),
+         ("web_search", "Search the web and return the first results' titles and addresses.", ("query",))]
+TASKS = ["Summarize design decision 7 in three sentences.",
+         "Which kernels does the document name for prefill? List them with one line each.",
+         "Explain how a verify window keeps each column bitwise equal to one-token decoding.",
+         "What does the memory budget reserve, and why?",
+         "Describe what happens when a routed expert is not resident.",
+         "How does a prompt's image become tokens?",
+         "What are the non-goals, and why might each be one?",
+         "Explain the session snapshot and when it is used."]
+
+
+def stream(url, body):
+    """A streamed request: the seconds to its first token and to its end, its tokens, its prompt and reused tokens."""
+    u = urlparse(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=1200)
+    start = time.monotonic()
+    c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    first, usage, torch = None, {}, {}
+    while line := r.readline():
+        if not line.startswith(b"data: {"):
+            continue
+        chunk = json.loads(line[6:])
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta", {})
+            if first is None and (delta.get("content") or delta.get("reasoning_content")):
+                first = time.monotonic() - start
+        usage, torch = chunk.get("usage", usage), chunk.get("torch", torch)
+    c.close()
+    return {"first": first or 0.0, "seconds": time.monotonic() - start, "tokens": usage.get("completion_tokens", 0),
+            "prompt": usage.get("prompt_tokens", 0), "cached": torch.get("cached_tokens", 0)}
+
+
+def agents(url, n):
+    import threading
+
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    system = ("You are a coding agent working in the Torch repository: use the tools to read and change its files. "
+              "Its architecture and its server guide, for reference:\n\n" + (docs / "architecture.md").read_text() +
+              "\n\n" + (docs / "server.md").read_text())
+    tools = [{"type": "function", "function": {"name": name, "description": text, "parameters": {
+        "type": "object", "properties": {a: {"type": "string", "description": f"The {a}."} for a in args},
+        "required": list(args)}}} for name, text, args in TOOLS]
+    for label, tasks in (("cold", TASKS[:n]), ("warm", TASKS[n:2 * n])):
+        results = [None] * n
+
+        def one(i, tasks=tasks, results=results):
+            results[i] = stream(url, {"messages": [{"role": "system", "content": system},
+                                                   {"role": "user", "content": tasks[i]}],
+                                      "tools": tools, "max_tokens": 256, "stream": True,
+                                      "stream_options": {"include_usage": True}})
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.monotonic() - start
+        for i, r in enumerate(results):
+            print(f"agents {label} {i}: first token {r['first']:.1f} s, reused {r['cached']} of {r['prompt']} prompt "
+                  f"tokens, {r['tokens']} tokens in {r['seconds']:.1f} s", flush=True)
+        tokens = sum(r["tokens"] for r in results)
+        print(f"agents {label}: {n} at once, {tokens} tokens in {wall:.1f} s: {tokens / wall:.1f} tok/s together",
+              flush=True)
 
 
 def together(url, n):
@@ -299,4 +379,4 @@ if __name__ == "__main__":
         {"sampled": lambda: sampled(a[0], a[2:]), "openai": lambda: openai_client(a[0]),
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
-         "together": lambda: together(a[0], int(a[2]))}[a[1]]()
+         "together": lambda: together(a[0], int(a[2])), "agents": lambda: agents(a[0], int(a[2]))}[a[1]]()
