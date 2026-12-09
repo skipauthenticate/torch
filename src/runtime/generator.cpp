@@ -372,12 +372,15 @@ Result Generator::generate(const Request& r, const Observer& o) {
         std::vector<int32_t> win, a(static_cast<size_t>(limit) + 1);
         std::vector<int32_t> copy;  // the next window's copied tokens: a copy, since `sequence` grows meanwhile
         // Wide checks (one chunk of the last token and up to copy_depth copied ones) start once a passage has given
-        // kCopyGate tokens in short windows, at kCopyFirst tokens, and double after each one that is right throughout.
-        // One that meets an edit keeps the tokens before it but costs the whole pass (~0.3 s at 64 columns, ~0.65 s at
-        // 256, on the Orin), so the gate doubles for the rest of the request when that was under half of the pass.
-        constexpr size_t kCopyGate = 48;
+        // kCopyGate tokens, at kCopyFirst tokens, and double after each one that is right throughout. A passage has
+        // given the tokens of the windows in a row that continue it, a draft window's too (one runs where earlier
+        // matches of the last eight tokens disagree), and ends before a stop id. A check that meets an edit keeps the
+        // tokens before it but costs the whole pass (~0.3 s at 64 columns, ~0.6 s at 256, on the Orin), so the gate
+        // doubles for the rest of the request when that was under half of the pass.
+        constexpr size_t kCopyGate = 24;
         constexpr int kCopyFirst = 63;
         size_t run = 0, gate = kCopyGate;  // `run`: tokens the current passage has given, window after window
+        size_t from = 0;                   // where in `sequence` the passage continues (0: none)
         int reach = kCopyFirst;
         // a copied continuation stops before an image's tokens, whose ids no window takes
         const auto text = [](std::span<const int32_t> s) {
@@ -396,9 +399,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();
                 };
                 // a passage that ends sooner goes in short windows: a narrow chunk costs more a token
-                if (passage.size() >= static_cast<size_t>(kCopyFirst) &&
-                    std::none_of(passage.begin(), passage.end(), stop))
-                    return passage;
+                const auto end = std::find_if(passage.begin(), passage.end(), stop);
+                if (end - passage.begin() >= kCopyFirst)
+                    return passage.first(static_cast<size_t>(end - passage.begin()));
             }
             return short_copy;
         };
@@ -464,7 +467,11 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     gate *= 2;
                 reach = n <= use ? kCopyFirst : std::min(2 * reach + 1, limit);
             }
-            run = used_copy && n == use + 1 ? run + static_cast<size_t>(n) : 0;
+            const bool continues =
+                from > 0 && from + static_cast<size_t>(n) <= sequence.size() &&
+                std::equal(a.begin(), a.begin() + n, sequence.begin() + static_cast<std::ptrdiff_t>(from));
+            run = continues ? run + static_cast<size_t>(n) : 0;
+            from = continues ? from + static_cast<size_t>(n) : 0;
             out.window_tokens += n;
             const size_t before = sequence.size();
             sequence.insert(sequence.end(), a.begin(), a.begin() + n);
@@ -487,6 +494,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
             if (continuing && adaptive && alone) {
                 const auto next = next_copy();  // points into `sequence`: copied before it can grow
                 copy.assign(next.begin(), next.end());
+                if (!copy.empty())
+                    from = static_cast<size_t>(next.data() - sequence.data());
             }
             const int extend = wide ? static_cast<int>(std::min<size_t>(n, total - before)) : n;
             for (int g = 0; g < extend; g += model::kMaxColumns) {
