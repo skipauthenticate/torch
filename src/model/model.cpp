@@ -1412,7 +1412,8 @@ struct Model::Impl {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
         const bool q8_down = !prefilling && down.type == Type::Q8_0;
-        BlockQ8* const xq = q8_down ? q8_of(c.xn) : nullptr;  // xn's Q8 blocks for a Q8_0 down projection
+        // xn's Q8 blocks for a Q8_0 down projection, or a chunk's quantized one (the products then skip quantize_q8)
+        BlockQ8* const xq = q8_down || (prefilling && combine && down.type != Type::BF16) ? q8_of(c.xn) : nullptr;
         if (combine)
             kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq);
         else
@@ -1450,13 +1451,13 @@ struct Model::Impl {
                                    stream);
         } else {
             if (together)
-                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, false, columns);
+                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, xq != nullptr, columns);
             else
-                matvec(down, c.xn, c.lo, false, columns);
+                matvec(down, c.xn, c.lo, xq != nullptr, columns);
             kernels::silu_scale(c.lo, cfg.hc_rank, scale, stream, columns);
         }
         if (inject && !paired && !together)
-            matvec(*inject, c.xn, c.inject, false, columns);
+            matvec(*inject, c.xn, c.inject, xq != nullptr && inject->type != Type::BF16, columns);
         // A window's up projection and collapse share one launch, bitwise the two (gemv_bf16_collapse).
         if (!prefilling && up.type == Type::Q8_0 && (up.cols == 320 || up.cols == 256) && cfg.hc == 4 && E % 32 == 0)
             kernels::mixer_up_q8(up.data, E, up.cols, c.lo, c.xn, c.mixed, c.q8, columns, stream);
