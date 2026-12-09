@@ -664,6 +664,11 @@ Slots of different sizes (0.8.9, `--contexts 262144,65536,65536,65536`): four re
 (25.4, 25.6, 30.4, 25.2) and 15.67 GiB stays free after loading; through the server with vision, 12 of 12 requests
 four at a time give the ids of one at a time.
 
+Paged KV (0.8.10, `--slots 4 --context 262144 --kv-tokens 131072`): four requests decode 100.8 tok/s together (26.3,
+25.7, 28.2, 25.2) and 18.48 GiB stays free after loading, as with four unpaged slots of 65,536. Four requests in
+slots of 262,144 sharing a 24,576-position pool, so that their pages interleave: 672 greedy and 672 sampled tokens
+equal to each alone unpaged.
+
 An agent's subagents (`board_gates.py agents 4`, a loopback server with `--context 65536 --prefix-memory-gib 2`): four
 streamed requests at once, sampled as agents send them, 256 tokens at most. Their 21,564-token prompts differ only in
 the task at the end (a 20,700-token system message and ten tools come first). First tokens, in seconds, and the four
