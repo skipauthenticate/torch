@@ -10,6 +10,10 @@
 //       checks): greedy, then sampled with a seed (the last prompt also with penalties). Each request alone, one after
 //       another, then all of them at once, each on a thread of its own started 0.4 s after the one before and
 //       generating a different number of tokens: every request's tokens must equal its tokens alone.
+//   batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...
+//       The requests mode's requests on one slot, one after another, printing their tokens as the requests mode
+//       does: run it at another context to compare (for example the requests at 65,536 tokens a slot, alone at
+//       262,144).
 //   batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens
 //       Two slots sharing a prefix cache, a block checkpoint at 3,000 tokens: A on slot 0; A's first 3,000 tokens and
 //       1,000 of B's on slot 1, which copies the block's rows from slot 0's KV cache; B on slot 0, which shares no
@@ -249,6 +253,38 @@ int speed(int argc, char** argv) {
     return 0;
 }
 
+// Request i of n of the requests mode: 96 + 48 i tokens; sampled with the seed 1000 + i, the last with a repetition
+// penalty.
+runtime::Request numbered(const Engine& e, const std::vector<int32_t>& prompt, int i, int n, bool sampled) {
+    runtime::Request r = e.request(prompt, 96 + 48 * i);
+    if ((r.sample = sampled)) {
+        r.sampling.temperature = 1.0f, r.sampling.top_k = 20, r.sampling.top_p = 0.95f;
+        r.sampling.repetition_penalty = i == n - 1 ? 1.1f : 1.0f;
+        r.seed = 1000 + static_cast<uint64_t>(i);
+    }
+    return r;
+}
+
+void print_ids(bool sampled, int i, const std::vector<int32_t>& sequence, size_t prompt) {
+    std::printf("%s %d generated tokens:", sampled ? "sampled" : "greedy", i);
+    for (size_t t = prompt; t < sequence.size(); ++t)
+        std::printf("%s%d", t == prompt ? " " : ",", sequence[t]);
+    std::printf("\n");
+}
+
+int alone(int argc, char** argv) {
+    const int context = std::stoi(argv[3]), n = argc - 6;
+    Engine e(argv[2], context, argv[4], argv[5], 1);
+    for (const bool sampled : {false, true})
+        for (int i = 0; i < n; ++i) {
+            const std::vector<int32_t> prompt = read_tokens(argv[6 + i]);
+            e.generators[0]->forget();
+            print_ids(sampled, i, e.generators[0]->generate(numbered(e, prompt, i, n, sampled)).sequence,
+                      prompt.size());
+        }
+    return 0;
+}
+
 int requests(int argc, char** argv) {
     const int context = std::stoi(argv[3]), n = argc - 6;
     std::vector<std::vector<int32_t>> prompts;
@@ -258,14 +294,10 @@ int requests(int argc, char** argv) {
     auto& generators = e.generators;
     for (const bool sampled : {false, true}) {
         const auto request = [&](int i) {
-            runtime::Request r = e.request(prompts[static_cast<size_t>(i)], 96 + 48 * i);
-            if ((r.sample = sampled)) {
-                r.sampling.temperature = 1.0f, r.sampling.top_k = 20, r.sampling.top_p = 0.95f;
-                r.sampling.repetition_penalty = i == n - 1 ? 1.1f : 1.0f;
-                r.seed = 1000 + static_cast<uint64_t>(i);
-            }
             generators[static_cast<size_t>(i)]->forget();
-            return generators[static_cast<size_t>(i)]->generate(r).sequence;
+            return generators[static_cast<size_t>(i)]
+                ->generate(numbered(e, prompts[static_cast<size_t>(i)], i, n, sampled))
+                .sequence;
         };
         std::vector<std::vector<int32_t>> alone(static_cast<size_t>(n)), together(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i)
@@ -283,13 +315,8 @@ int requests(int argc, char** argv) {
         }
         std::printf("requests %s: %d at once, %zu tokens equal to each alone (%.1f s together)\n",
                     sampled ? "sampled" : "greedy", n, generated, seconds);
-        for (int i = 0; i < n; ++i) {  // for comparisons with other runs (torch run --quiet prints the same line)
-            const auto& a = together[static_cast<size_t>(i)];
-            std::printf("%s %d generated tokens:", sampled ? "sampled" : "greedy", i);
-            for (size_t t = prompts[static_cast<size_t>(i)].size(); t < a.size(); ++t)
-                std::printf("%s%d", t == prompts[static_cast<size_t>(i)].size() ? " " : ",", a[t]);
-            std::printf("\n");
-        }
+        for (int i = 0; i < n; ++i)  // for comparisons with other runs (the alone mode)
+            print_ids(sampled, i, together[static_cast<size_t>(i)], prompts[static_cast<size_t>(i)].size());
     }
     return 0;
 }
@@ -305,11 +332,14 @@ int main(int argc, char** argv) try {
         return speed(argc, argv);
     if (argc == 8 && std::strcmp(argv[1], "prefix") == 0)
         return prefix(argv);
+    if (argc >= 7 && std::strcmp(argv[1], "alone") == 0)
+        return alone(argc, argv);
     std::fprintf(stderr,
                  "usage: batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...\n"
                  "       batch_test requests MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
                  "       batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...\n"
-                 "       batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens\n");
+                 "       batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens\n"
+                 "       batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n");
     return 2;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "batch_test: %s\n", e.what());

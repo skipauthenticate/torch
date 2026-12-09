@@ -2059,11 +2059,12 @@ struct Model::Impl {
         const Slot& lead = *segs[0].slot;  // swaps and KV lending follow one sequence (Options::slots 1)
         window_stamp.store(static_cast<uint32_t>(lead.window_start) + 1, std::memory_order_release);
         hs[1] += ms(Clock::now() - t_embed);
-        // All of a sequence's PLE rows in one batch of reads (rows are E floats a column, hb.ple's layout).
+        // All of the window's PLE rows in one batch of reads (rows are E floats a column, hb.ple's layout).
         const auto ple_start = Clock::now();
+        std::vector<runtime::PleRows::Part> parts;
         for (const Segment& g : segs)
-            ple->read_window(g.slot->history, g.slot->window_start, g.width,
-                             hb.ple + static_cast<size_t>(g.first) * static_cast<size_t>(E));
+            parts.push_back({g.slot->history, g.slot->window_start, g.width});
+        ple->read_windows(parts, hb.ple);
         const double ple_ms = ms(Clock::now() - ple_start);
         times.ple += ple_ms;
         times.ple_max = std::max(times.ple_max, ple_ms);

@@ -38,7 +38,18 @@ public:
 
     // Writes the rows of history[first] .. history[first + count - 1] to out, one token after another (ple_heads x
     // ple_dim floats each), issuing all count x ple_heads reads at once. count is at most the constructor's columns.
-    void read_window(std::span<const int32_t> history, size_t first, int count, float* out);
+    void read_window(std::span<const int32_t> history, size_t first, int count, float* out) {
+        const Part part{history, first, count};
+        read_windows(std::span(&part, 1), out);
+    }
+    // read_window for the windows of several sequences at once (a window of several slots), one after the other in
+    // out, all of their reads at once. Their counts add up to at most the constructor's columns.
+    struct Part {
+        std::span<const int32_t> history;
+        size_t first;
+        int count;
+    };
+    void read_windows(std::span<const Part> parts, float* out);
 
     // read_window for any count (a prefill chunk): each distinct row is read and dequantized once, however many
     // tokens and heads share it (a code prompt's n-grams repeat: review-1 has 6,968 distinct rows in 65,536), at most

@@ -70,17 +70,20 @@ std::vector<uint64_t> PleRows::row_ids(const model::Config& c, std::span<const i
     return rows;
 }
 
-void PleRows::read_window(std::span<const int32_t> history, size_t first, int count, float* out) {
+void PleRows::read_windows(std::span<const Part> parts, float* out) {
+    int count = 0;
+    for (const Part& p : parts)
+        count += p.count;
     if (count < 1 || count > columns_)
         throw Error("A PLE read of " + std::to_string(count) + " tokens exceeds its " + std::to_string(columns_) +
                     " columns; this is a bug in the engine.");
     const size_t heads = static_cast<size_t>(config_.ple_heads()), n = heads * static_cast<size_t>(count);
-    std::vector<HedgedReads::Request> requests(n);
-    for (int t = 0; t < count; ++t) {
-        const std::vector<uint64_t> rows = row_ids(config_, history, first + static_cast<size_t>(t));
-        for (size_t h = 0; h < heads; ++h)
-            requests[static_cast<size_t>(t) * heads + h] = {0, table_offset_ + rows[h] * row_bytes_, row_bytes_};
-    }
+    std::vector<HedgedReads::Request> requests;
+    requests.reserve(n);
+    for (const Part& p : parts)
+        for (int t = 0; t < p.count; ++t)
+            for (const uint64_t row : row_ids(config_, p.history, p.first + static_cast<size_t>(t)))
+                requests.push_back({0, table_offset_ + row * row_bytes_, row_bytes_});
     std::vector<const uint8_t*> data(n);
     reads_->read_all(requests, data);
     for (size_t r = 0; r < n; ++r) {
