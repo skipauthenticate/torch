@@ -385,6 +385,12 @@ void PrefixCache::save(std::span<const int32_t> ids, PrefixKind kind) {
     const std::lock_guard lock(impl_->mutex);
     impl_->save({model_, draft_, slot_}, ids, kind);
 }
+void PrefixCache::evict() {
+    const std::lock_guard lock(impl_->mutex);
+    PrefixStats stats;
+    const auto on = model_.stream_lock();
+    impl_->park_others({model_, draft_, slot_}, 0, stats);
+}
 void PrefixCache::counts(PrefixStats& stats) const {
     const std::lock_guard lock(impl_->mutex);
     for (const auto& [_, s] : impl_->saved) {

@@ -3,7 +3,7 @@
 // query's own block, window columns at every offset, and attention over cell lists (bitwise the dense kernel when
 // every position is a cell). A prefill chunk in batches equals the same tokens fed in windows of 8, bit for bit, with
 // both models' grouped-query layouts (24 or 16 query heads, 2 KV heads; with 16, a batch wider than a window takes
-// whole columns per block).
+// whole columns per block), and so do both through a page table that reverses the K/V pages (paged KV).
 #include "kernels/indexer/indexer.h"
 
 #include <algorithm>
@@ -410,9 +410,25 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
         std::vector<uint16_t> kc, vc, pooled, ring;
         std::vector<int32_t> blocks, info;  // per column: the list's selected blocks, then nsel, tail, cells
     };
-    const auto run = [&](bool chunk) {
+    // Paged: logical page j of the K/V rows is cache page n - 1 - j (kKvPageRows rows each).
+    const int n_pages = rows / kKvPageRows;
+    std::vector<int32_t> page_list(static_cast<size_t>(n_pages));
+    for (int j = 0; j < n_pages; ++j)
+        page_list[static_cast<size_t>(j)] = n_pages - 1 - j;
+    const auto permute = [&](const std::vector<uint16_t>& a) {  // an involution: the same call maps back
+        std::vector<uint16_t> out(a.size());
+        const size_t page = static_cast<size_t>(kKvPageRows) * kRow;
+        for (int j = 0; j < n_pages; ++j)
+            std::copy_n(a.begin() + static_cast<int64_t>(j * page), page,
+                        out.begin() + static_cast<int64_t>(page_list[static_cast<size_t>(j)] * page));
+        return out;
+    };
+    DeviceBuffer<int32_t> dpages(page_list);
+    const auto run = [&](bool chunk, bool paged) {
         DeviceBuffer<float> dq(q), dk(k), dout(static_cast<size_t>(nn) * kOut), dqi(static_cast<size_t>(nn) * 512);
-        DeviceBuffer<uint16_t> dkc(kc), dvc(vc), dpooled(pooled), dring(ring), draw(static_cast<size_t>(nn) * 128);
+        DeviceBuffer<uint16_t> dkc(paged ? permute(kc) : kc), dvc(paged ? permute(vc) : vc), dpooled(pooled),
+            dring(ring), draw(static_cast<size_t>(nn) * 128);
+        const int32_t* pages = paged ? dpages.get() : nullptr;
         const int width = chunk ? b : kMaxColumns;
         DeviceBuffer<float> dscores(static_cast<size_t>(index_score_floats(rows, width))),
             dscratch(static_cast<size_t>(attention_cells_scratch_floats(kHeads, kKv, width)));
@@ -427,7 +443,7 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
             index_select(dscores.get(), cells, p, max_blocks, w, nullptr);
             float* qc = dq.get() + int64_t{c0} * kQ;
             attention_decode_cells(qc, qc + kD, 2 * kD, dkc.get(), dvc.get(), dout.get() + int64_t{c0} * kOut,
-                                   dscratch.get(), p, kHeads, kKv, scale, cells, w, nullptr);
+                                   dscratch.get(), p, kHeads, kKv, scale, cells, w, nullptr, pages);
             const std::vector<int32_t> bl = blocks.download(), in = info.download();
             for (int t = 0; t < w; ++t) {
                 const int nsel = in[static_cast<size_t>(t) * 4];
@@ -437,7 +453,7 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
         };
         if (chunk) {
             qk_norm_rope_store(dq.get(), 2 * kD, dqw.get(), dk.get(), dkw.get(), dv.get(), dkc.get(), dvc.get(), kHeads,
-                               kKv, 64, dpos.get(), base, eps, nn, nullptr);
+                               kKv, 64, dpos.get(), base, eps, nn, nullptr, nullptr, nullptr, pages);
             index_prepare_chunk(diq.get(), dik.get(), dqn.get(), dqi.get(), draw.get(), dpos.get(), 64, base, eps, nn,
                                 nullptr);
             index_pool_chunk(dring.get(), draw.get(), dkn.get(), dpooled.get(), dpos.get(), 64, base, eps, nn, nullptr);
@@ -449,7 +465,7 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
                 const int32_t* p = dpos.get() + c0;
                 qk_norm_rope_store(dq.get() + int64_t{c0} * kQ, 2 * kD, dqw.get(), dk.get() + int64_t{c0} * kRow,
                                    dkw.get(), dv.get() + int64_t{c0} * kRow, dkc.get(), dvc.get(), kHeads, kKv, 64, p,
-                                   base, eps, w, nullptr);
+                                   base, eps, w, nullptr, nullptr, nullptr, pages);
                 index_prepare(diq.get() + int64_t{c0} * 512, dik.get() + int64_t{c0} * 128, dqn.get(),
                               dqi.get() + int64_t{c0} * 512, dring.get(), p, 64, base, eps, w, nullptr);
                 index_pool(dring.get(), dkn.get(), dpooled.get(), p, 64, base, eps, w, nullptr);
@@ -458,11 +474,18 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
         }
         r.out = dout.download(), r.kc = dkc.download(), r.vc = dvc.download(), r.pooled = dpooled.download();
         r.ring = dring.download();
+        if (paged)
+            r.kc = permute(r.kc), r.vc = permute(r.vc);
         return r;
     };
-    const Result w = run(false), c = run(true);
-    const bool same = w.out == c.out && w.kc == c.kc && w.vc == c.vc && w.pooled == c.pooled && w.ring == c.ring &&
-                      w.blocks == c.blocks && w.info == c.info;
+    const auto equal = [](const Result& a, const Result& b2) {
+        return a.out == b2.out && a.kc == b2.kc && a.vc == b2.vc && a.pooled == b2.pooled && a.ring == b2.ring &&
+               a.blocks == b2.blocks && a.info == b2.info;
+    };
+    const Result w = run(false, false), c = run(true, false);
+    const bool same = equal(w, c);
+    const bool paged = equal(w, run(false, true)) && equal(w, run(true, true));
+    CHECK(paged);
     CHECK(same);
     if (!same) {  // which part differs, and the first column or row
         const auto first = [](const auto& a, const auto& b2, size_t per) {
@@ -480,9 +503,9 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
     }
     std::printf("%-62s %s\n",
                 (std::to_string(heads) + " heads, chunk of " + std::to_string(nn) + " at " + std::to_string(s) +
-                 ", batches of " + std::to_string(b) + ": bitwise windows of 8")
+                 ", batches of " + std::to_string(b) + ": bitwise windows of 8, paged too")
                     .c_str(),
-                same ? "ok" : "FAIL");
+                same && paged ? "ok" : "FAIL");
 }
 
 // Sequences in one window (batching), as Model runs a window of several slots: segment i is sequence i's columns at

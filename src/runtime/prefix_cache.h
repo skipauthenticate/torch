@@ -44,6 +44,9 @@ public:
     // The request is over: other slots stop waiting for the blocks it was going to save.
     void finish();
     void counts(PrefixStats& stats) const;
+    // Before the slot's KV rows are given away (paged KV): the prefixes only its cache holds are parked (or dropped
+    // when there is no room). Only while the slot runs no request.
+    void evict();
     void clear();
 
 private:

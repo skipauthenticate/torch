@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 6
+ABI_VERSION = 7
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -19,7 +19,8 @@ class Options(Structure):
                 ("prefill_columns", c_int32), ("lend_kv", c_int32), ("swaps_per_window", c_int32),
                 ("fast_prefill", c_int32), ("prefix_memory_bytes", c_uint64), ("prefix_disk_dir", c_char_p),
                 ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32),
-                ("slots", c_int64), ("slot_contexts", POINTER(c_int32))]
+                ("slots", c_int64), ("slot_contexts", POINTER(c_int32)),
+                ("kv_tokens", c_int64)]
 
 
 class Image(Structure):
@@ -62,7 +63,7 @@ class Engine:
     def __init__(self, library, model, draft=None, draft_vocab=None, draft_head_rows=0, placement=None,
                  context=16384, prefill_columns=4096, lend_kv=False, swaps_per_window=0, fast_prefill=False,
                  prefix_memory_bytes=0, prefix_disk_dir=None, prefix_disk_bytes=0, vision=None, vision_max_tokens=0,
-                 slots=1, contexts=None):
+                 slots=1, contexts=None, kv_tokens=0):
         lib = ctypes.CDLL(str(library))
         lib.torch_engine_abi_version.restype = c_uint32
         if lib.torch_engine_abi_version() != ABI_VERSION:
@@ -90,7 +91,7 @@ class Engine:
         o = Options(ctypes.sizeof(Options), self._keep[0], self._keep[1], self._keep[2], draft_head_rows, self._keep[3],
                     self.context, prefill_columns, int(lend_kv), swaps_per_window, int(fast_prefill), prefix_memory_bytes, self._keep[4],
                     prefix_disk_bytes, self._keep[5], self.vision_tokens, self.slots,
-                    ctypes.cast(self._contexts, POINTER(c_int32)) if contexts else None)
+                    ctypes.cast(self._contexts, POINTER(c_int32)) if contexts else None, kv_tokens)
         handle, error = c_void_p(), ctypes.create_string_buffer(1024)
         status = lib.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error))
         if status != OK or not handle.value:

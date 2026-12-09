@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -80,6 +81,24 @@ int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t to
     return best;
 }
 
+// Paged KV: makes `slot` hold positions [0, n), taking the pages of idle slots, least recently used first, when too
+// few are free (Generator::release parks their prefixes); false when the busy slots hold too many. Holds e.mutex.
+bool take_rows(torch_engine& e, size_t slot, int n) {
+    while (!e.models[slot]->hold(n)) {
+        size_t victim = slot;
+        for (size_t i = 0; i < e.busy.size(); ++i)
+            if (i != slot && !e.busy[i] && e.models[i]->rows() > 0 && (victim == slot || e.used[i] < e.used[victim]))
+                victim = i;
+        if (victim == slot)
+            return false;
+        e.generators[victim]->release();
+    }
+    return true;
+}
+
+// Each ABI's struct size differs from the next one's, padding included: the size tells them apart.
+static_assert(sizeof(torch_engine_options) != offsetof(torch_engine_options, kv_tokens));
+
 constexpr int kSpecDrafts = 5;
 constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
 constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
@@ -120,8 +139,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const bool abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
     const bool abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
     const bool abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
+    const bool abi6 = o && o->struct_size == offsetof(torch_engine_options, kv_tokens);
     if (!o || !engine ||
-        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5) || !o->model) {
+        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6) ||
+        !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
         return TORCH_ENGINE_INVALID;
@@ -145,6 +166,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
             opt.contexts.assign(o->slot_contexts, o->slot_contexts + opt.slots);
             opt.context = *std::max_element(opt.contexts.begin(), opt.contexts.end());  // the draft's reservation
         }
+        if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6)
+            opt.kv_tokens = static_cast<int>(std::clamp<int64_t>(o->kv_tokens, 0, INT32_MAX));
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");
@@ -267,10 +290,17 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             fail(e, "The prompt of " + std::to_string(n_ids) + " tokens leaves no room in any slot's context.");
             return TORCH_ENGINE_INVALID;
         }
-        while ((slot = pick_slot(*e, prompt, p->max_tokens)) < 0) {
+        if (e->options.kv_tokens > 0 && n_ids > e->options.kv_tokens) {
+            lock.unlock();
+            fail(e, "The prompt of " + std::to_string(n_ids) + " tokens is longer than the KV pool.");
+            return TORCH_ENGINE_INVALID;
+        }
+        // a free slot that holds the prompt and, paged, its pages (idle slots give theirs up); else wait for a busy one
+        while ((slot = pick_slot(*e, prompt, p->max_tokens)) < 0 ||
+               !take_rows(*e, static_cast<size_t>(slot), static_cast<int>(n_ids))) {
             if (std::all_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
                 return TORCH_ENGINE_BUSY;
-            e->freed.wait(lock);  // only a busy slot holds this prompt
+            e->freed.wait(lock);
         }
         e->busy[static_cast<size_t>(slot)] = 1;
     }
@@ -281,6 +311,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             {
                 const std::lock_guard lock(e->mutex);
                 e->busy[slot] = 0, e->used[slot] = ++e->clock;
+                // paged KV: positions past the sequence only held rejected drafts
+                e->models[slot]->release(e->models[slot]->position());
             }
             e->freed.notify_all();
         }
@@ -332,6 +364,13 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             return e->cancels.load() == cancels &&
                    !(on_progress && on_progress(user, static_cast<int32_t>(fed), static_cast<int32_t>(prompt)) != 0);
         };
+        if (model.paged())
+            o.on_rows = [&](int rows) {
+                if (rows <= model.rows())
+                    return true;
+                const std::lock_guard lock(e->mutex);
+                return take_rows(*e, static_cast<size_t>(slot), rows);
+            };
         const runtime::Result res = e->generators[static_cast<size_t>(slot)]->generate(r, o);
         const model::ExpertStats x = model.expert_stats();
         torch_engine_stats s{};

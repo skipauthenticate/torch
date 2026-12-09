@@ -85,11 +85,13 @@ def look(url, text="What is in the picture?"):
 
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
-                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None):
+                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
+                 kv_tokens=0):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
-                               vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts)
+                               vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
+                               kv_tokens=kv_tokens)
         self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
                              slots=self.engine.slots)
         self.port = self.server.server_address[1]
@@ -317,6 +319,12 @@ class Prefixes(unittest.TestCase):
         options = E.Options(E.Options.prefix_memory_bytes.offset, str(ANSWER).encode(), None, None, 0, None,
                             4096, 512, 0, 0, 1)
         handle, error = ctypes.c_void_p(), ctypes.create_string_buffer(256)
+        self.assertEqual(lib.torch_engine_open(ctypes.byref(options), ctypes.byref(handle), error, len(error)), E.OK)
+        lib.torch_engine_close(handle)
+        # ABI 6 (0.8.9) ends at slot_contexts, 128 bytes; ABI 7's kv_tokens makes the struct longer
+        self.assertEqual(E.Options.kv_tokens.offset, 128)
+        self.assertNotEqual(ctypes.sizeof(E.Options), 128)
+        options = E.Options(E.Options.kv_tokens.offset, str(ANSWER).encode(), None, None, 0, None, 4096, 512, 0, 0, 1)
         self.assertEqual(lib.torch_engine_open(ctypes.byref(options), ctypes.byref(handle), error, len(error)), E.OK)
         lib.torch_engine_close(handle)
 
@@ -566,6 +574,12 @@ class Limits(unittest.TestCase):
         s = Running(contexts=[4096, 2048, 2048])
         try:
             self.assertEqual((s.engine.slots, s.engine.context), (3, 4096))
+            self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
+        finally:
+            s.close()
+        # paged KV: the pool's size reaches the engine with the options of ABI 7
+        s = Running(contexts=[4096, 4096], kv_tokens=4096)
+        try:
             self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
         finally:
             s.close()

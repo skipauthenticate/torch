@@ -105,6 +105,8 @@ struct Slots {
         o.logits = logits;
         o.slots = n;
         o.reserve = reserve;
+        if (const char* pool = std::getenv("BATCH_KV_TOKENS"))  // paged KV, as torch_server --kv-tokens
+            o.kv_tokens = std::atoi(pool);
         models.push_back(std::make_unique<model::Model>(o));
         for (int i = 1; i < n; ++i)
             models.push_back(std::make_unique<model::Model>(*models[0], i));
@@ -216,6 +218,17 @@ struct Engine {
                        : std::make_unique<runtime::Generator>(m, drafts.back().get(), 1, 4096, *generators[0]));
         }
     }
+    // Runs a request on slot i; paged, its pages are taken as it grows and the ones past its sequence given back after,
+    // as the C API does (without taking idle slots' pages: the pool must hold every slot's requests).
+    runtime::Result generate(int i, const runtime::Request& r) {
+        model::Model& m = *s->models[static_cast<size_t>(i)];
+        runtime::Observer o;
+        if (m.paged())
+            o.on_rows = [&m](int rows) { return m.hold(rows); };
+        runtime::Result out = generators[static_cast<size_t>(i)]->generate(r, o);
+        m.release(m.position());
+        return out;
+    }
     // A request as the C API makes it (speculative, wide copy checks, sessions).
     runtime::Request request(const std::vector<int32_t>& prompt, int tokens) const {
         runtime::Request r;
@@ -326,8 +339,7 @@ int speed(int argc, char** argv) {
     std::printf("memory: %d of %d experts resident, %.2f GiB available after loading\n", budget.resident + budget.added,
                 budget.experts, static_cast<double>(budget.available_after_load) / static_cast<double>(kGiB));
     for (int i = 0; i < n; ++i)  // the prompt and one token; the next request rewinds to the prompt's end
-        prompts[static_cast<size_t>(i)] =
-            e.generators[static_cast<size_t>(i)]->generate(e.request(prompts[static_cast<size_t>(i)], 1)).sequence;
+        prompts[static_cast<size_t>(i)] = e.generate(i, e.request(prompts[static_cast<size_t>(i)], 1)).sequence;
     progress("speed: prompts in");
     std::vector<double> seconds(static_cast<size_t>(n));
     std::vector<size_t> made(static_cast<size_t>(n));
@@ -337,7 +349,7 @@ int speed(int argc, char** argv) {
     at_once(n, 0, [&](int i) {
         const auto& p = prompts[static_cast<size_t>(i)];
         const auto began = std::chrono::steady_clock::now();
-        results[static_cast<size_t>(i)] = e.generators[static_cast<size_t>(i)]->generate(e.request(p, tokens));
+        results[static_cast<size_t>(i)] = e.generate(i, e.request(p, tokens));
         made[static_cast<size_t>(i)] = results[static_cast<size_t>(i)].sequence.size() - p.size();
         seconds[static_cast<size_t>(i)] =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
@@ -394,8 +406,7 @@ int alone(int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             const std::vector<int32_t> prompt = read_tokens(argv[6 + i]);
             e.generators[0]->forget();
-            print_ids(sampled, i, e.generators[0]->generate(numbered(e, prompt, i, n, sampled)).sequence,
-                      prompt.size());
+            print_ids(sampled, i, e.generate(0, numbered(e, prompt, i, n, sampled)).sequence, prompt.size());
         }
     return 0;
 }
@@ -412,9 +423,7 @@ int requests(int argc, char** argv) {
     for (const bool sampled : {false, true}) {
         const auto request = [&](int i) {
             generators[static_cast<size_t>(i)]->forget();
-            return generators[static_cast<size_t>(i)]
-                ->generate(numbered(e, prompts[static_cast<size_t>(i)], i, n, sampled))
-                .sequence;
+            return e.generate(i, numbered(e, prompts[static_cast<size_t>(i)], i, n, sampled)).sequence;
         };
         std::vector<std::vector<int32_t>> alone(static_cast<size_t>(n)), together(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i)

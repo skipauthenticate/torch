@@ -2,7 +2,10 @@
 // first 64 dimensions of each head, and an F16 KV cache. Positions come from device memory (`pos`) so a captured CUDA
 // graph can replay them.
 //
-// The KV cache is [max_ctx][kv_heads * 256] F16 for keys and again for values; row p holds position p.
+// The KV cache is [max_ctx][kv_heads * 256] F16 for keys and again for values; row p holds position p. With a page
+// table (paged KV, `pages`: device memory, one entry per kKvPageRows positions) position p is in cache row
+// pages[p / kKvPageRows] * kKvPageRows + p % kKvPageRows instead: the same values in the same order, so results are
+// bitwise the unpaged ones.
 //
 // Parity test: tests/parity/attention_test.cpp. Bytes moved by attention_decode: the K and V rows 0..*pos once
 // (2 * (pos + 1) * kv_heads * 256 * 2 bytes; the 8 or 12 query heads of a KV head share one read), plus the scratch the
@@ -16,6 +19,8 @@
 #include "kernels/attention/mrope.h"
 #include "kernels/indexer/indexer.h"
 namespace torch::kernels {
+
+inline constexpr int kKvPageRows = 256;  // positions per page of a paged KV cache
 
 // NeoX-style rotary embedding. Head h is x + h * head_stride; pairs (i, i + n_rot / 2) for
 // i < n_rot / 2 rotate by theta = (float)*pos * powf(powf(base, -2.0f / n_rot), (float)i). Dimensions >= n_rot are
@@ -35,11 +40,13 @@ void store_kv(const float* k, const float* v, uint16_t* k_cache, uint16_t* v_cac
 // store_kv of rows *pos + t from the normed, rotated k and from v (columns * kv_heads * 256 floats). Heads have 256
 // dimensions. q and k are updated in place. Column t is bitwise equal to rms_norm, rope_neox and store_kv run in
 // sequence on that column (tests/parity/attention_test.cpp). With cache_row, the K/V rows written are *cache_row + t
-// instead (a ring of rows); the rotary embedding still uses *pos + t. With mrope, as rope_neox's.
+// instead (a ring of rows); the rotary embedding still uses *pos + t. With mrope, as rope_neox's. With pages (not with
+// cache_row), the rows go where the page table puts them.
 void qk_norm_rope_store(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                         const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
                         const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
-                        const int32_t* cache_row = nullptr, const Mrope* mrope = nullptr);
+                        const int32_t* cache_row = nullptr, const Mrope* mrope = nullptr,
+                        const int32_t* pages = nullptr);
 
 // Floats of scratch attention_decode needs for a cache of max_ctx rows and a window of `columns` tokens.
 int64_t attention_scratch_floats(int heads, int max_ctx, int columns);
@@ -67,10 +74,12 @@ void attention_decode(const float* q, const float* gate, int64_t q_stride, const
 // cells of its list, as attention_decode does to rows 0..*pos + t, in chunks of 128 cells merged in ascending order.
 // For a list that is every position in order the result is bitwise attention_decode's. A window splits each column's
 // chunks over blocks and merges them through scratch (attention_cells_scratch_floats floats, per column); more columns
-// than a window with 8 query heads per KV head take a whole column per block and need none.
+// than a window with 8 query heads per KV head take a whole column per block and need none. With pages, the rows are
+// read where the page table puts them.
 int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns);
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,
-                            int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream);
+                            int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream,
+                            const int32_t* pages = nullptr);
 
 }  // namespace torch::kernels

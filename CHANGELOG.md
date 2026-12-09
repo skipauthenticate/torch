@@ -3,6 +3,15 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.10] - 2026-12-09
+
+### Added
+
+- Paged KV: `torch_server --kv-tokens N` (the C API's `kv_tokens`, ABI 7) gives the slots' K/V rows from one pool of N
+  positions, a page of 256 at a time, so `--slots 4 --context 262144 --kv-tokens 131072` leaves 18.5 GiB free after
+  loading, as four unpaged slots of 65,536 do, and decodes four requests at 100.8 tok/s together. An idle slot's pages
+  go to another request when it needs them, its saved prefixes parked first. Tokens are the same as unpaged.
+
 ## [0.8.9] - 2026-12-09
 
 ### Added

@@ -125,6 +125,10 @@ struct Observer {
     // After each window and prefill chunk: the positions fed so far and the prompt's length; false cancels the request
     // before its next window.
     std::function<bool(size_t fed, size_t prompt)> on_progress;
+    // Paged KV (Model::paged): before each window or chunk, the positions the model must hold (Model::rows) for it;
+    // false when they cannot be had: the request ends there, as at max_tokens (a prompt's chunk throws Error). Null:
+    // the model holds them already.
+    std::function<bool(int rows)> on_rows;
 };
 
 class Generator {
@@ -136,6 +140,9 @@ public:
     // Another slot's generator (model::Options::slots), sharing first's prefix cache when it has one.
     Generator(model::Model& model, model::Draft* draft, int variants, int prefill_columns, Generator& first);
     void forget();
+    // Paged KV: gives the slot's pages back to the pool, its prefixes parked first (PrefixCache::evict). Only while it
+    // runs no request.
+    void release();
     // The vision encoder for requests with images (null: none); it runs on the model's stream.
     void set_vision(model::Vision* vision) noexcept { vision_ = vision; }
 
