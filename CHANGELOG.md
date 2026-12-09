@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [0.8.8] - 2026-12-09
 
+### Added
+
+- Slots of different sizes: `torch_server --contexts 262144,65536,65536,65536` (the C API's `slot_contexts`, ABI 6)
+  gives one long slot and three shorter ones; each request takes a free slot that holds it, the smaller first, with
+  the same tokens it gets alone.
+
 ### Changed
 
 - Several requests at once speculate: while others decode, each request drafts and the pass verifies the drafts most

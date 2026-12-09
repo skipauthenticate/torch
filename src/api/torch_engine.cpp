@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -31,9 +32,10 @@ struct torch_engine {
     std::unique_ptr<model::Vision> vision;
     std::vector<std::unique_ptr<runtime::Generator>> generators;
     int swaps = 0;
-    mutable std::mutex mutex;    // the fields below
-    std::vector<char> busy;      // the slots running a request
-    std::vector<uint64_t> used;  // when each slot last took a request
+    mutable std::mutex mutex;       // the fields below
+    std::condition_variable freed;  // a slot finished its request
+    std::vector<char> busy;         // the slots running a request
+    std::vector<uint64_t> used;     // when each slot last took a request
     uint64_t clock = 0;
     std::atomic<uint64_t> cancels{0};  // torch_engine_cancel()s: a request reads it after each window and chunk
     std::map<std::thread::id, std::string> errors;  // the last failure of each thread's calls
@@ -49,14 +51,18 @@ void fail(torch_engine* e, std::string message) {
 }
 
 // The free slot whose sequence the prompt resumes furthest (the end of its last prefill, when the prompt starts with
-// its tokens up to there: Generator::generate), else the one least recently used; -1 when every slot runs a request.
-// Holds e->mutex.
-int pick_slot(const torch_engine& e, std::span<const int32_t> prompt) {
+// its tokens up to there: Generator::generate), else the one least recently used; -1 when no free slot holds the
+// prompt. With slots of different contexts, those that also hold `tokens` more come first, and at equal reach the
+// smaller. Holds e->mutex.
+int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t tokens) {
     int best = -1;
     size_t reach = 0;
+    bool room = false;
     for (size_t i = 0; i < e.busy.size(); ++i) {
-        if (e.busy[i])
+        const int64_t context = e.models[i]->context(), n = static_cast<int64_t>(prompt.size());
+        if (e.busy[i] || n >= context)
             continue;
+        const bool fits = n + tokens <= context;
         const std::vector<int32_t>& seq = e.generators[i]->sequence();
         const int end = e.models[i]->prefill_end();
         const size_t at = end > 0 && static_cast<size_t>(end) <= seq.size() &&
@@ -64,8 +70,12 @@ int pick_slot(const torch_engine& e, std::span<const int32_t> prompt) {
                                   std::equal(seq.begin(), seq.begin() + end, prompt.begin())
                               ? static_cast<size_t>(end)
                               : 0;
-        if (best < 0 || at > reach || (at == reach && e.used[i] < e.used[static_cast<size_t>(best)]))
-            best = static_cast<int>(i), reach = at;
+        const size_t b = static_cast<size_t>(best);
+        if (best < 0 || fits > room ||
+            (fits == room &&
+             (at > reach || (at == reach && (context < e.models[b]->context() ||
+                                             (context == e.models[b]->context() && e.used[i] < e.used[b]))))))
+            best = static_cast<int>(i), reach = at, room = fits;
     }
     return best;
 }
@@ -109,8 +119,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const bool abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
     const bool abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
     const bool abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4) ||
-        !o->model) {
+    const bool abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
+    if (!o || !engine ||
+        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5) || !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
         return TORCH_ENGINE_INVALID;
@@ -130,6 +141,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         opt.context = o->context;
         opt.slots =
             abi1 || abi2 || abi3 || abi4 ? 1 : static_cast<int>(std::clamp<int64_t>(o->slots, 1, 9));  // 9: refused
+        if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && o->slot_contexts && opt.slots <= 8) {
+            opt.contexts.assign(o->slot_contexts, o->slot_contexts + opt.slots);
+            opt.context = *std::max_element(opt.contexts.begin(), opt.contexts.end());  // the draft's reservation
+        }
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");
@@ -164,8 +179,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
             e->models.push_back(std::make_unique<model::Model>(*e->models[0], i));
         for (int i = 0; o->draft && i < opt.slots; ++i)
             e->drafts.push_back(
-                i == 0 ? std::make_unique<model::Draft>(*e->models[0], o->draft, variants, vocab, opt.context)
-                       : std::make_unique<model::Draft>(*e->drafts[0], *e->models[static_cast<size_t>(i)]));
+                i == 0
+                    ? std::make_unique<model::Draft>(*e->models[0], o->draft, variants, vocab, e->models[0]->context())
+                    : std::make_unique<model::Draft>(*e->drafts[0], *e->models[static_cast<size_t>(i)]));
         if (vision)
             e->vision = std::make_unique<model::Vision>(vision, e->models[0]->config().n_embd, vision_tokens,
                                                         e->models[0]->stream());
@@ -244,17 +260,29 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     int slot = -1;
     {
-        const std::lock_guard lock(e->mutex);
-        if ((slot = pick_slot(*e, std::span(ids, static_cast<size_t>(n_ids)))) < 0)
-            return TORCH_ENGINE_BUSY;
+        std::unique_lock lock(e->mutex);
+        const auto prompt = std::span(ids, static_cast<size_t>(n_ids));
+        if (std::none_of(e->models.begin(), e->models.end(), [&](const auto& m) { return n_ids < m->context(); })) {
+            lock.unlock();
+            fail(e, "The prompt of " + std::to_string(n_ids) + " tokens leaves no room in any slot's context.");
+            return TORCH_ENGINE_INVALID;
+        }
+        while ((slot = pick_slot(*e, prompt, p->max_tokens)) < 0) {
+            if (std::all_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
+                return TORCH_ENGINE_BUSY;
+            e->freed.wait(lock);  // only a busy slot holds this prompt
+        }
         e->busy[static_cast<size_t>(slot)] = 1;
     }
     struct Free {  // the slot takes the next request once this one returns, however it ends
         torch_engine* e;
         size_t slot;
         ~Free() {
-            const std::lock_guard lock(e->mutex);
-            e->busy[slot] = 0, e->used[slot] = ++e->clock;
+            {
+                const std::lock_guard lock(e->mutex);
+                e->busy[slot] = 0, e->used[slot] = ++e->clock;
+            }
+            e->freed.notify_all();
         }
     } const free_slot{e, static_cast<size_t>(slot)};
     model::Model& model = *e->models[static_cast<size_t>(slot)];
@@ -266,7 +294,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             const torch_engine_image& im = p->images[i];
             r.images.push_back({im.rgb, im.width, im.height, static_cast<size_t>(im.start)});
         }
-        r.max_tokens = p->max_tokens;
+        r.max_tokens = std::min(p->max_tokens, model.context() - n_ids);  // a smaller slot's room (pick_slot)
         if (p->n_stop_ids > 0)
             r.stop_ids.assign(p->stop_ids, p->stop_ids + p->n_stop_ids);
         if (extended)

@@ -1,5 +1,6 @@
 // Batching (Options::slots) on the real model: sequences in slots of one model, their windows run together, give
-// each the very results it gets alone.
+// each the very results it gets alone. CONTEXT is every slot's size, or one per slot separated by commas (slots of
+// different sizes: model::Options::contexts).
 //
 //   batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...
 //       One slot per prompt, each prompt prefilled alone. Then STEPS windows of every slot at once, each slot on a
@@ -30,6 +31,7 @@
 //       One slot per prompt: each takes its prompt and one token (one after another), then every slot decodes TOKENS
 //       more at once from there (greedy, the server's speculation): the tokens per second of all slots together, and
 //       of each.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +40,7 @@
 #include <fstream>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -75,13 +78,29 @@ void progress(const std::string& what) {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), what.c_str());
 }
 
+// CONTEXT: one size for every slot, or one per slot separated by commas (Options::contexts); the largest.
+std::vector<int> contexts_of(const char* text) {
+    std::vector<int> out;
+    std::string item;
+    for (std::istringstream in(text); std::getline(in, item, ',');)
+        out.push_back(std::stoi(item));
+    expect(!out.empty(), "no context");
+    return out;
+}
+int largest(const char* text) {
+    const std::vector<int> c = contexts_of(text);
+    return *std::max_element(c.begin(), c.end());
+}
+
 // The model with a slot per prompt; options as the C API sets them, apart from `logits`.
 struct Slots {
     std::vector<std::unique_ptr<model::Model>> models;
-    Slots(const char* path, int context, int n, bool logits, const std::vector<Reservation>& reserve = {}) {
+    Slots(const char* path, const char* context, int n, bool logits, const std::vector<Reservation>& reserve = {}) {
         model::Options o;
         o.model = path;
-        o.context = context;
+        o.context = largest(context);
+        if (const std::vector<int> each = contexts_of(context); each.size() > 1)
+            o.contexts = each;
         o.prefill_columns = 4096;
         o.logits = logits;
         o.slots = n;
@@ -113,7 +132,8 @@ void at_once(int n, int stagger, F&& f) {
 }
 
 int windows(int argc, char** argv) {
-    const int context = std::stoi(argv[3]), steps = std::stoi(argv[4]), n = argc - 5;
+    const char* context = argv[3];
+    const int steps = std::stoi(argv[4]), n = argc - 5;
     std::vector<std::vector<int32_t>> prompts;
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[5 + i]));
@@ -178,18 +198,18 @@ struct Engine {
     std::unique_ptr<Slots> s;
     std::vector<std::unique_ptr<model::Draft>> drafts;
     std::vector<std::unique_ptr<runtime::Generator>> generators;
-    Engine(const char* path, int context, const char* draft_file, const char* vocab_file, int n,
+    Engine(const char* path, const char* context, const char* draft_file, const char* vocab_file, int n,
            const runtime::PrefixOptions& prefix = {}) {
         std::ifstream in(vocab_file);
         for (long id; in >> id;)
             vocab.push_back(static_cast<int32_t>(id));
         variants[0].head_rows = std::min<int>(81920, static_cast<int>(vocab.size()));
-        std::vector reserve{model::Draft::reservation(path, draft_file, variants, context, n)};
+        std::vector reserve{model::Draft::reservation(path, draft_file, variants, largest(context), n)};
         prefix.reserve(reserve);
         s = std::make_unique<Slots>(path, context, n, false, reserve);
         for (int i = 0; i < n; ++i) {
             model::Model& m = *s->models[static_cast<size_t>(i)];
-            drafts.push_back(i == 0 ? std::make_unique<model::Draft>(m, draft_file, variants, vocab, context)
+            drafts.push_back(i == 0 ? std::make_unique<model::Draft>(m, draft_file, variants, vocab, m.context())
                                     : std::make_unique<model::Draft>(*drafts[0], m));
             generators.push_back(
                 i == 0 ? std::make_unique<runtime::Generator>(m, drafts.back().get(), 1, 4096, prefix)
@@ -209,7 +229,7 @@ struct Engine {
 
 int prefix(char** argv) {
     constexpr size_t kBlock = 3000;
-    const int context = std::stoi(argv[3]);
+    const char* context = argv[3];
     const std::vector<int32_t> a = read_tokens(argv[6]), other = read_tokens(argv[7]);
     expect(a.size() > kBlock + 100 && other.size() > 1100, "the prompts are too short");
     std::vector<int32_t> b(a.begin(), a.begin() + kBlock);
@@ -262,7 +282,7 @@ int block(char** argv) {
     }
     runtime::PrefixOptions cache;
     cache.memory_bytes = uint64_t{2} << 30;
-    Engine e(argv[2], std::stoi(argv[3]), argv[4], argv[5], 1, cache);
+    Engine e(argv[2], argv[3], argv[4], argv[5], 1, cache);
     const auto run = [&](const Prompt& q, bool sampled) {
         runtime::Request r = e.request(q.ids, 128);
         r.stable = q.stable, r.checkpoints = q.blocks;
@@ -295,7 +315,8 @@ int block(char** argv) {
 }
 
 int speed(int argc, char** argv) {
-    const int context = std::stoi(argv[3]), tokens = std::stoi(argv[6]), n = argc - 7;
+    const char* context = argv[3];
+    const int tokens = std::stoi(argv[6]), n = argc - 7;
     std::vector<std::vector<int32_t>> prompts;
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[7 + i]));
@@ -366,7 +387,8 @@ void print_ids(bool sampled, int i, const std::vector<int32_t>& sequence, size_t
 }
 
 int alone(int argc, char** argv) {
-    const int context = std::stoi(argv[3]), n = argc - 6;
+    const char* context = argv[3];
+    const int n = argc - 6;
     Engine e(argv[2], context, argv[4], argv[5], 1);
     for (const bool sampled : {false, true})
         for (int i = 0; i < n; ++i) {
@@ -379,7 +401,8 @@ int alone(int argc, char** argv) {
 }
 
 int requests(int argc, char** argv) {
-    const int context = std::stoi(argv[3]), n = argc - 6;
+    const char* context = argv[3];
+    const int n = argc - 6;
     std::vector<std::vector<int32_t>> prompts;
     for (int i = 0; i < n; ++i)
         prompts.push_back(read_tokens(argv[6 + i]));

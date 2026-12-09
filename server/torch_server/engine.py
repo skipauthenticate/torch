@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -19,7 +19,7 @@ class Options(Structure):
                 ("prefill_columns", c_int32), ("lend_kv", c_int32), ("swaps_per_window", c_int32),
                 ("fast_prefill", c_int32), ("prefix_memory_bytes", c_uint64), ("prefix_disk_dir", c_char_p),
                 ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32),
-                ("slots", c_int64)]
+                ("slots", c_int64), ("slot_contexts", POINTER(c_int32))]
 
 
 class Image(Structure):
@@ -62,7 +62,7 @@ class Engine:
     def __init__(self, library, model, draft=None, draft_vocab=None, draft_head_rows=0, placement=None,
                  context=16384, prefill_columns=4096, lend_kv=False, swaps_per_window=0, fast_prefill=False,
                  prefix_memory_bytes=0, prefix_disk_dir=None, prefix_disk_bytes=0, vision=None, vision_max_tokens=0,
-                 slots=1):
+                 slots=1, contexts=None):
         lib = ctypes.CDLL(str(library))
         lib.torch_engine_abi_version.restype = c_uint32
         if lib.torch_engine_abi_version() != ABI_VERSION:
@@ -81,13 +81,16 @@ class Engine:
         lib.torch_engine_close.restype = None
         self._lib = lib
         self.has_draft = draft is not None
-        self.context, self.slots = context, slots
+        # with contexts (one per slot), `context` is the largest: the most a request may hold
+        self.context, self.slots = (max(contexts), len(contexts)) if contexts else (context, slots)
+        self._contexts = (c_int32 * len(contexts))(*contexts) if contexts else None
         # the largest image in tokens, 0 without a vision encoder (the engine's default is 1,024)
         self.vision_tokens = (vision_max_tokens or 1024) if vision is not None else 0
         self._keep = [_bytes(path) for path in (model, draft, draft_vocab, placement, prefix_disk_dir, vision)]
         o = Options(ctypes.sizeof(Options), self._keep[0], self._keep[1], self._keep[2], draft_head_rows, self._keep[3],
-                    context, prefill_columns, int(lend_kv), swaps_per_window, int(fast_prefill), prefix_memory_bytes, self._keep[4],
-                    prefix_disk_bytes, self._keep[5], self.vision_tokens, slots)
+                    self.context, prefill_columns, int(lend_kv), swaps_per_window, int(fast_prefill), prefix_memory_bytes, self._keep[4],
+                    prefix_disk_bytes, self._keep[5], self.vision_tokens, self.slots,
+                    ctypes.cast(self._contexts, POINTER(c_int32)) if contexts else None)
         handle, error = c_void_p(), ctypes.create_string_buffer(1024)
         status = lib.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error))
         if status != OK or not handle.value:

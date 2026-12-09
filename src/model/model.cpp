@@ -358,6 +358,8 @@ struct Model::Impl {
     // and the draft layer read them there.
     struct Slot {
         int index = 0;
+        int context = 0;          // tokens its KV cache holds
+        size_t state_offset = 0;  // where st starts in `states`
         State st;
         std::vector<int32_t> history;
         size_t window_start = 0;    // the last window's first position, its width, and its first column in the window
@@ -414,10 +416,10 @@ struct Model::Impl {
     gguf::File file;             // every shard's tensors (gguf::File::open_model)
     runtime::DirectFile direct;  // reads them where file's offsets say
     Config cfg;
-    int context;  // of each slot
+    int context;  // the largest slot's: the shared buffers' size, and dense or sparse attention for all
     std::vector<std::unique_ptr<Slot>> slots;
-    uint8_t* states = nullptr;                   // the slots' State, one after the other, state_stride bytes apart
-    uint64_t state_stride = 0, state_bytes = 0;  // and the bytes of each that reset() clears (State::state_bytes)
+    uint8_t* states = nullptr;  // the slots' State, one after the other (Slot::state_offset)
+    uint64_t state_bytes = 0;   // and the bytes of each that reset() clears (State::state_bytes)
     Slot& at(int slot) const { return *slots[static_cast<size_t>(slot)]; }
     // Several slots' threads share the stream: every call that uses it holds `gpu` (no capture may take in another's
     // work). The batch: a slot's verify() waits until a window that holds its tokens has run. A window runs once no
@@ -673,32 +675,56 @@ struct Model::Impl {
     explicit Impl(const Options& o)
         : file(gguf::File::open_model(o.model)), direct(file), cfg(Config::read(file)), context(o.context) {
         want_logits = o.logits;
-        if (context < 1 || context > kMaxContext)
-            throw Error("The context must be between 1 and " + std::to_string(kMaxContext) + " tokens.");
         if (o.slots < 1 || o.slots > kMaxColumns)
             throw Error("A model holds 1 to " + std::to_string(kMaxColumns) + " sequences (slots).");
+        std::vector<int> contexts =
+            o.contexts.empty() ? std::vector<int>(static_cast<size_t>(o.slots), o.context) : o.contexts;
+        if (contexts.size() != static_cast<size_t>(o.slots))
+            throw Error("Give one context per slot.");
+        context = *std::max_element(contexts.begin(), contexts.end());
+        for (const int n : contexts) {
+            if (n < 1 || n > kMaxContext)
+                throw Error("The context must be between 1 and " + std::to_string(kMaxContext) + " tokens.");
+            // the attention kind follows the largest slot (the shared buffers): bitwise each slot's own only if alike
+            if (sparse_attention(cfg, n) != sparse_attention(cfg, context))
+                throw Error("Slots of different contexts must all be above " + std::to_string(cfg.indexer_top_k) +
+                            " tokens, or none.");
+        }
         if (o.slots > 1 && o.lend_from > 0)
             throw Error("Lending the KV cache's tail to experts needs a single slot.");
         const size_t n_slots = static_cast<size_t>(o.slots);
 
         // MemAvailable is read before the CUDA context exists; the budget reserves room for it.
-        DeviceLayout dry(nullptr), state_dry(nullptr);
+        DeviceLayout dry(nullptr);
         b.lay_out(dry, cfg, context);
-        State st;
-        st.lay_out(state_dry, cfg, context, n_slots > 1);
-        state_stride = state_dry.used(), state_bytes = st.state_bytes;
-        const uint64_t KV = static_cast<uint64_t>(cfg.n_head_kv * cfg.head_dim), N = static_cast<uint64_t>(context);
-        const uint64_t pooled = sparse_attention(cfg, context) ? kernels::kIndexRing + N / kernels::kIndexPool : 0;
-        uint64_t kv_bytes = 0;  // per attention layer: F16 K and V rows and indexer keys, all allocated up front
-        for (int il = 0; il < cfg.n_layer; ++il)
-            kv_bytes += cfg.recurrent(il) ? 0 : 2 * (2 * N * KV + pooled * kernels::kIndexDim);
+        std::vector<size_t> offsets;  // each slot's state in `states`
+        uint64_t all_states = 0, all_kv = 0;
+        for (const int n : contexts) {
+            DeviceLayout state_dry(nullptr);
+            State st;
+            st.lay_out(state_dry, cfg, n, n_slots > 1);
+            offsets.push_back(all_states);
+            all_states += state_dry.used(), state_bytes = st.state_bytes;
+            const uint64_t KV = static_cast<uint64_t>(cfg.n_head_kv * cfg.head_dim), N = static_cast<uint64_t>(n);
+            const uint64_t pooled = sparse_attention(cfg, n) ? kernels::kIndexRing + N / kernels::kIndexPool : 0;
+            for (int il = 0; il < cfg.n_layer; ++il)  // F16 K and V rows and indexer keys, all allocated up front
+                all_kv += cfg.recurrent(il) ? 0 : 2 * (2 * N * KV + pooled * kernels::kIndexDim);
+        }
         const uint64_t slot_host = HostBuffers::result_bytes(cfg, want_logits) + HostBuffers::sampling_bytes(cfg);
+        const bool mixed = std::any_of(contexts.begin(), contexts.end(), [&](int n) { return n != context; });
+        std::string sizes = std::to_string(context) + " tokens" + (n_slots > 1 ? " x " + std::to_string(n_slots) : "");
+        if (mixed) {
+            sizes.clear();
+            for (const int n : contexts)
+                sizes += (sizes.empty() ? "" : " + ") + std::to_string(n);
+            sizes += " tokens";
+        }
         const std::string each = n_slots > 1 ? " x " + std::to_string(n_slots) + " slots" : "";
         std::vector<Reservation> reservations = {
             {"weights other than routed experts", Weights::base_bytes(cfg, file)},
-            {"KV cache and indexer keys (" + std::to_string(context) + " tokens" + each + ")", n_slots * kv_bytes},
+            {"KV cache and indexer keys (" + sizes + (n_slots > 1 && !mixed ? " slots" : "") + ")", all_kv},
             {"DeltaNet state and its window copy, activations",
-             n_slots * (state_stride - kv_bytes + slot_host) + dry.used() + HostBuffers::bytes(cfg)},
+             all_states - all_kv + n_slots * slot_host + dry.used() + HostBuffers::bytes(cfg)},
             {"expert staging (" + std::to_string(runtime::kGateSlots) + " slots), map and tables",
              runtime::ExpertStore::fixed_bytes(cfg, file)},
             {"CUDA context and allocator slack", kCudaContext},
@@ -733,9 +759,9 @@ struct Model::Impl {
         device = static_cast<uint8_t*>(d);
         // Every page now, so the top-up's MemAvailable reading does not depend on when the driver backs them.
         TORCH_CUDA_CHECK(cudaMemset(d, 0, dry.used()));
-        TORCH_CUDA_CHECK(cudaMalloc(&d, n_slots * state_stride));
+        TORCH_CUDA_CHECK(cudaMalloc(&d, all_states));
         states = static_cast<uint8_t*>(d);
-        TORCH_CUDA_CHECK(cudaMemset(d, 0, n_slots * state_stride));
+        TORCH_CUDA_CHECK(cudaMemset(d, 0, all_states));
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());  // before anything on the model's non-blocking stream writes them
         if (o.images && cfg.image_token < 0)
             throw Error("This model file has no image token (ple.image_token_id): it cannot take images.");
@@ -752,8 +778,9 @@ struct Model::Impl {
         for (size_t i = 0; i < n_slots; ++i) {
             Slot& s = *slots.emplace_back(std::make_unique<Slot>());
             s.index = static_cast<int>(i);
-            DeviceLayout layout(states + i * state_stride);
-            s.st.lay_out(layout, cfg, context, n_slots > 1);
+            s.context = contexts[i], s.state_offset = offsets[i];
+            DeviceLayout layout(states + s.state_offset);
+            s.st.lay_out(layout, cfg, s.context, n_slots > 1);
             s.residual = n_slots > 1 ? s.st.residual : cols[0].res;
             TORCH_CUDA_CHECK(cudaHostAlloc(&h, HostBuffers::result_bytes(cfg, want_logits), cudaHostAllocDefault));
             s.results = static_cast<uint8_t*>(h);
@@ -1155,8 +1182,7 @@ struct Model::Impl {
         s.snapshot_at = -1;
         s.parity = 0;  // the state before the first window is in ssm_state, which the memset below clears
         s.window_open = false;
-        TORCH_CUDA_CHECK(
-            cudaMemsetAsync(states + static_cast<size_t>(s.index) * state_stride, 0, s.st.state_bytes, stream));
+        TORCH_CUDA_CHECK(cudaMemsetAsync(states + s.state_offset, 0, s.st.state_bytes, stream));
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         store->before_window();  // swaps still queued land first
         store->clear_stamps();
@@ -1948,8 +1974,8 @@ struct Model::Impl {
             if (token < 0 || token >= cfg.n_vocab)
                 throw Error("Token id " + std::to_string(token) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
-        if (s.history.size() + tokens.size() > static_cast<size_t>(context))
-            throw Error("The context of " + std::to_string(context) + " tokens is full; start a new sequence.");
+        if (s.history.size() + tokens.size() > static_cast<size_t>(s.context))
+            throw Error("The context of " + std::to_string(s.context) + " tokens is full; start a new sequence.");
         if (!gains.empty() && gains.size() + 1 != tokens.size())
             throw Error("A window's gains are one per token after the first.");
         std::unique_lock lock(batch);
@@ -2254,8 +2280,8 @@ struct Model::Impl {
             if (!image(t) && (tokens[t] < 0 || tokens[t] >= cfg.n_vocab))
                 throw Error("Token id " + std::to_string(tokens[t]) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
-        if (s.history.size() + tokens.size() > static_cast<size_t>(context))
-            throw Error("The context of " + std::to_string(context) + " tokens is full; start a new sequence.");
+        if (s.history.size() + tokens.size() > static_cast<size_t>(s.context))
+            throw Error("The context of " + std::to_string(s.context) + " tokens is full; start a new sequence.");
         const bool checking = !predictions.empty();
         if (checking && (predictions.size() != tokens.size() || n > copy_window_limit()))
             throw Error("The copy window exceeds the prompt workspace.");
@@ -2389,7 +2415,7 @@ struct Model::Impl {
         int64_t delta = 0, end = 0;
         for (const ImageSpan& im : images) {
             const int64_t n = int64_t{im.rows} * im.cols;
-            if (im.rows < 1 || im.cols < 1 || im.start < end || im.start + n > context)
+            if (im.rows < 1 || im.cols < 1 || im.start < end || im.start + n > s.context)
                 throw Error("Images are in sequence order, apart and inside the context, with at least one token.");
             m.images[m.count++] = {im.start, im.rows, im.cols, static_cast<int32_t>(delta)};
             delta += std::max(im.rows, im.cols) - n;
@@ -2428,7 +2454,7 @@ struct Model::Impl {
     // ssm_state's place, so a restored state is the one before the next window at parity 0.
     void copy_snapshot(const Slot& s, bool to, uint8_t* storage) {
         const State& w = s.st;
-        uint8_t* base = states + static_cast<size_t>(s.index) * state_stride;
+        uint8_t* base = states + s.state_offset;
         const auto copy = [&](void* snap, void* live, size_t n) {
             TORCH_CUDA_CHECK(cudaMemcpyAsync(to ? snap : live, to ? live : snap, n, cudaMemcpyDeviceToDevice, stream));
         };
@@ -2876,7 +2902,11 @@ void Model::rewind() {
 }
 
 int Model::checkpoint_limit() const noexcept {
-    return impl_->lend_step > 0 ? impl_->lend_step : impl_->context;
+    return impl_->lend_step > 0 ? impl_->lend_step : impl_->at(slot_).context;
+}
+
+int Model::context() const noexcept {
+    return impl_->at(slot_).context;
 }
 
 std::span<uint8_t> Model::checkpoint_state() const noexcept {

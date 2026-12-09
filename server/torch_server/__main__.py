@@ -48,6 +48,8 @@ def main(argv=None):
     p.add_argument("--slots", type=int, default=1,
                    help="requests that run at once (1 to 8), each with --context tokens; more than one needs every "
                         "expert resident")
+    p.add_argument("--contexts", help="each slot's context instead, comma-separated (for example "
+                                      "262144,65536,65536,65536: one long slot, three shorter ones); sets --slots")
     p.add_argument("--prefill", type=int, default=4096, help="the widest prefill chunk (1 to 4,096)")
     p.add_argument("--lend-kv", action="store_true", help="the KV cache's unused tail holds experts until needed")
     p.add_argument("--fast-prefill", action="store_true",
@@ -81,6 +83,15 @@ def main(argv=None):
     disk_bytes = int((a.prefix_disk_gib or 8) * 2**30) if a.prefix_disk else 0
     if not 64 <= a.vision_max_tokens <= 16384:
         p.error("--vision-max-tokens takes 64 to 16,384.")
+    contexts = None
+    if a.contexts:
+        try:
+            contexts = [int(x) for x in a.contexts.split(",")]
+        except ValueError:
+            p.error("--contexts takes token counts separated by commas.")
+        if not all(1 <= c <= 262144 for c in contexts):
+            p.error("--contexts takes 1 to 262,144 tokens a slot.")
+        a.slots, a.context = len(contexts), max(contexts)
     if not 1 <= a.slots <= 8:
         p.error("--slots takes 1 to 8.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -113,12 +124,13 @@ def main(argv=None):
         try:
             engine = Engine(a.library, a.model, a.draft, a.draft_vocab, a.draft_head_rows, a.placement, a.context,
                             a.prefill, a.lend_kv, a.swaps, a.fast_prefill, int(a.prefix_memory_gib * 2**30),
-                            a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens, a.slots)
+                            a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens, a.slots, contexts)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
         server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
-        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %d, speculative %s, placement %s, draft "
-                     "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots, a.context,
+        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s, speculative %s, placement %s, draft "
+                     "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
+                     a.contexts or a.context,
                      "on" if engine.has_draft else "off", a.placement or "none",
                      f"{a.draft_vocab} ({a.draft_head_rows} rows)" if a.draft_vocab else "all",
                      f"up to {engine.vision_tokens} tokens" if engine.vision_tokens else "off")
