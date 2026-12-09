@@ -91,6 +91,9 @@ machine unless you give it an API key.
 With `--prefix-memory-gib 2` it also keeps saved prompts, so conversations that share a system prompt start faster
 and a conversation resumes its last turn after a client's title request. [Server guide](docs/server.md)
 
+For local voice chat, run a speech service beside Torch. Start Torch with `--voice-port 8091` to serve chat,
+transcription and speech at one address. [Voice setup](docs/server.md#voice)
+
 With Qwen4-35B-A3B the server also reads images: send them in a user message as `image_url` parts with a base64 data
 URL (PNG, JPEG, WebP, GIF or BMP), as the OpenAI chat API does. Each image is resized to at most 1,024 tokens of
 32 x 32 pixels (`--vision-max-tokens`); a photo of 640 x 488 pixels gets its first answer token in about a second.

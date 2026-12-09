@@ -71,6 +71,7 @@ def main(argv=None):
                         "(default %(default)s, about a megapixel)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--voice-port", type=int, help="enable the audio API with a speech service on this loopback port")
     p.add_argument("--api-key", default=os.environ.get("TORCH_SERVER_API_KEY"),
                    help="require 'Authorization: Bearer KEY' (default: $TORCH_SERVER_API_KEY)")
     p.add_argument("--model-name", help="the model id the API reports (default: from --model's file name)")
@@ -79,6 +80,8 @@ def main(argv=None):
                    help="the most tokens a request that gives no max_tokens may generate (default: what the context "
                         "has left)")
     a = p.parse_args(argv)
+    if a.voice_port is not None and (not 1 <= a.voice_port <= 65535 or a.voice_port == a.port):
+        p.error("--voice-port needs a port from 1 to 65535 that differs from --port.")
     if not math.isfinite(a.prefix_memory_gib) or not 0 <= a.prefix_memory_gib < 2**32:
         p.error("--prefix-memory-gib must be a finite nonnegative size.")
     if a.prefix_disk_gib is not None and (a.prefix_disk is None or not math.isfinite(a.prefix_disk_gib)
@@ -132,7 +135,8 @@ def main(argv=None):
                             a.kv_tokens)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
-        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
+        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots,
+                        voice_port=a.voice_port)
         logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
                      a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",

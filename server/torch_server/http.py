@@ -6,6 +6,7 @@ windows and prefill chunks (the C API's progress callback) and cancels when the 
 do not stream.
 """
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -23,6 +24,9 @@ from . import engine as E
 from .chat import END_IDS, NAME, ChatError, Output
 
 log = logging.getLogger("torch_server")
+
+AUDIO_POSTS = {"/v1/audio/transcriptions": ("audio/wav", "audio/x-wav", "audio/wave", "multipart/form-data"),
+               "/v1/audio/speech": ("application/json",)}
 
 DEFAULTS = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}  # the model file's recommended sampling
 UNSUPPORTED = {
@@ -235,10 +239,12 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, chat, engine, model_name, api_key=None, queue_depth=4, max_tokens_default=None,
-                 max_body=16 << 20, slots=1):
+                 max_body=16 << 20, slots=1, voice_port=None):
         super().__init__(address, Handler)
         self.chat, self.engine, self.model_name, self.api_key = chat, engine, model_name, api_key
         self.max_tokens_default, self.max_body = max_tokens_default, max_body
+        self.voice_port = voice_port
+        self.audio_slots = threading.BoundedSemaphore(4)
         self.created = int(time.time())
         host = address[0]
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
@@ -299,15 +305,22 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError(401, "Pass the server's API key as 'Authorization: Bearer KEY'.",
                                    code="invalid_api_key", kind="authentication_error")
         if post:
+            allowed = AUDIO_POSTS.get(self.path, ("application/json",)) if s.voice_port else ("application/json",)
             kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if kind != "application/json":
-                raise RequestError(415, "Send the request body as JSON with 'Content-Type: application/json'.")
+            if kind not in allowed:
+                raise RequestError(415, f"Send the request with Content-Type {' or '.join(allowed)}.")
+            # Browsers can send a multipart form across origins without a preflight request.
+            if self.path in AUDIO_POSTS and self.headers.get("Origin") not in (
+                    None, f"http://{self.headers.get('Host')}", f"https://{self.headers.get('Host')}"):
+                raise RequestError(403, "Send audio from the same origin as the server.", code="origin_not_allowed")
 
     def do_GET(self):  # noqa: N802 - the http.server name
         try:
             self._check(False)
             if self.path in ("/health", "/v1/health"):
                 return self._json(200, {"status": "ok", "queued": self.server.jobs.qsize()})
+            if self.server.voice_port and self.path == "/v1/audio/health":
+                return self._audio("/health", None)
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [
                     {"id": self.server.model_name, "object": "model", "created": self.server.created,
@@ -319,13 +332,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         try:
             self._check(True)
-            if self.path != "/v1/chat/completions":
+            audio = self.server.voice_port and self.path in AUDIO_POSTS
+            if not audio and self.path != "/v1/chat/completions":
                 raise RequestError(404, f"There is no POST {self.path}; the server has /v1/chat/completions.")
             length = self.headers.get("Content-Length")
-            if length is None or not length.isdigit():
+            if (not length or not length.isascii() or not length.isdigit() or self.headers.get("Transfer-Encoding")
+                    or len(self.headers.get_all("Content-Length")) != 1):
                 raise RequestError(411, "Send a Content-Length header with the request body.")
-            if int(length) > self.server.max_body:
+            if len(length) > 20 or int(length) > self.server.max_body:
                 raise RequestError(413, f"The request body is over {self.server.max_body >> 20} MiB.")
+            if audio:
+                return self._audio(self.path, int(length))
             try:
                 body = json.loads(self.rfile.read(int(length)))
             except (ValueError, UnicodeDecodeError, RecursionError):
@@ -346,6 +363,63 @@ class Handler(BaseHTTPRequestHandler):
             self._complete(job)
 
     # ---- the request
+
+    def _audio(self, path, length):
+        """Relay only the speech API to a service on this machine. Keep it out of the text engine's queue."""
+        if not self.server.audio_slots.acquire(blocking=False):
+            raise RequestError(429, "The speech service is busy. Try again shortly.", code="busy",
+                               kind="rate_limit_error")
+        upstream = http.client.HTTPConnection("127.0.0.1", self.server.voice_port, timeout=self.timeout)
+        started = False
+        try:
+            body, headers = None, {}
+            if length is not None:
+                try:
+                    body = self.rfile.read(length)
+                except TimeoutError:
+                    raise RequestError(408, "The audio upload timed out.") from None
+                if len(body) != length:
+                    raise RequestError(400, "The audio request body is incomplete.")
+                headers["Content-Type"] = self.headers["Content-Type"]
+            upstream.request(self.command, path, body, headers)
+            # Inference can take longer than the user wants to wait. Close our side of the request if the
+            # client leaves while the speech service is preparing its first byte.
+            ready, _, _ = select.select([upstream.sock, self.connection], [], [], self.timeout)
+            if not ready:
+                raise TimeoutError
+            if self.connection in ready and not self.connection.recv(1, socket.MSG_PEEK):
+                self.close_connection = True
+                return
+            with upstream.getresponse() as response:
+                media = response.headers.get_content_type()
+                if media not in ("application/json", "audio/wav", "audio/x-wav", "audio/wave", "audio/pcm", "text/plain"):
+                    media = "application/octet-stream"
+                self.send_response(response.status)
+                self.send_header("Content-Type", media)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if response.length is None:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                else:
+                    self.send_header("Content-Length", str(response.length))
+                if response.status == 429:
+                    self.send_header("Retry-After", "1")
+                started = True
+                self.end_headers()
+                while chunk := response.read1(64 << 10):
+                    self.wfile.write(chunk)
+                if response.length:
+                    self.close_connection = True  # the service ended before the stated length
+        except (OSError, http.client.HTTPException) as e:
+            self.close_connection = True
+            if not started:
+                if isinstance(e, TimeoutError):
+                    raise RequestError(504, "The speech request timed out.", kind="server_error") from None
+                raise RequestError(502, "Cannot reach the local speech service.", kind="server_error") from None
+        finally:
+            upstream.close()
+            self.server.audio_slots.release()
 
     def _prepare(self, body):
         s = self.server

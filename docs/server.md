@@ -59,8 +59,47 @@ on where no option reaches (C API callers set `fast_prefill`, ABI 2).
 | `POST /v1/chat/completions` | Streamed (server-sent events) or not |
 | `GET /v1/models` | The one model, by the id `--model-name` gives (default: from the file name), with `context_length` (`--context`) |
 | `GET /health` | `{"status": "ok", "queued": N}` |
+| `GET /v1/audio/health` | Speech service status and model names when you set `--voice-port` |
+| `POST /v1/audio/transcriptions` | Send a WAV recording or a multipart file to the speech service |
+| `POST /v1/audio/speech` | Send text to the speech service and receive audio |
 
 There is no `/v1/completions`.
+
+## Voice
+
+Torch runs the chat model on the Jetson. A second process runs speech recognition and speech synthesis.
+The processes can use separate Python environments. Existing chat clients can continue to use the same address.
+
+1. Start a speech service on `127.0.0.1:8091`. Atlas includes a local service with these routes.
+   [Atlas voice setup](https://github.com/skipauthenticate/atlas#install)
+2. Start Torch with the port of that service.
+
+   ```sh
+   ~/.local/bin/torch-server --context 16384 --voice-port 8091
+   ```
+
+3. Check which speech models the service loaded. Then send a recording or create speech.
+
+   ```sh
+   curl --fail http://127.0.0.1:8080/v1/audio/health
+   curl --fail -H 'Content-Type: audio/wav' --data-binary @question.wav \
+     http://127.0.0.1:8080/v1/audio/transcriptions
+   curl --fail -H 'Content-Type: application/json' -d '{"input":"Ready.","response_format":"wav"}' \
+     http://127.0.0.1:8080/v1/audio/speech -o reply.wav
+   ```
+
+Atlas Voice with Phonon can return audio while it generates the rest of the reply. Set `response_format` to `pcm`
+for raw mono audio at 24 kHz. Each sample is a signed, little-endian 16-bit integer. Read the response as a stream.
+
+With a Torch API key, send the same bearer token that you use for chat. Torch checks the key before it reads
+audio. It sends only the content type and request body to the service. Audio requests use a separate limit of four
+concurrent requests. Torch returns HTTP 429 when all four are in use. An unavailable service returns HTTP 502.
+Chat stays available.
+
+For separate services, send chat to `http://127.0.0.1:8080/v1/chat/completions` and audio directly to port 8091.
+Use `GET /health` on the speech service for its status. If both services run on the Jetson, load the speech models
+first. Torch uses the available memory at startup to decide how much of the chat model to keep in memory.
+You can also run speech on the machine that hosts Atlas.
 
 ## Requests
 
