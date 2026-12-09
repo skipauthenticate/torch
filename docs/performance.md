@@ -660,6 +660,10 @@ accepted across the requests while each pays for its column, up to eight. The re
 the draft head is read once. Two requests verify 2.3 to 2.7 tokens a window each, four 1.7 to 1.95. In 0.8.7 each
 request verified one column while others decoded.
 
+Slots of different sizes (0.8.9, `--contexts 262144,65536,65536,65536`): four requests decode 100.6 tok/s together
+(25.4, 25.6, 30.4, 25.2) and 15.67 GiB stays free after loading; through the server with vision, 12 of 12 requests
+four at a time give the ids of one at a time.
+
 An agent's subagents (`board_gates.py agents 4`, a loopback server with `--context 65536 --prefix-memory-gib 2`): four
 streamed requests at once, sampled as agents send them, 256 tokens at most. Their 21,564-token prompts differ only in
 the task at the end (a 20,700-token system message and ten tools come first). First tokens, in seconds, and the four
