@@ -7,8 +7,9 @@
   board_gates.py URL session                       turn 2's cached_tokens == turn 1's stable_tokens
   board_gates.py URL disconnect BODY BODY2         close a stream mid-answer (BODY), and a request mid-prompt (BODY2)
   board_gates.py URL speed BODY                    one speculative greedy request: decode tok/s
-  board_gates.py URL together N                    requests one at a time, then N at a time (a server with
-                                                   --slots N): the same ids, greedy and seeded
+  board_gates.py URL together N [images]           requests one at a time, then N at a time (a server with
+                                                   --slots N): the same ids, greedy and seeded (with images: one
+                                                   more request holds a picture; the server needs --vision)
   board_gates.py URL agents N                      an agent's subagents: N streamed requests at once with one long
                                                    system prompt and tools, on a fresh server, then with new tasks:
                                                    each one's time to its first token and reused tokens, and tok/s
@@ -175,11 +176,32 @@ def agents(url, n):
               flush=True)
 
 
-def together(url, n):
+def picture():
+    """A data URL of a 256 x 192 PNG with gradients and a few shapes (needs Pillow)."""
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (256, 192))
+    img.putdata([(x, y, (x + y) // 2) for y in range(192) for x in range(256)])
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((30, 30, 110, 110), fill=(250, 250, 40))
+    draw.rectangle((150, 60, 230, 160), fill=(20, 40, 200))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def together(url, n, images=False):
     from concurrent.futures import ThreadPoolExecutor
 
+    questions = [[{"type": "text", "text": q}] for q in QUESTIONS]
+    if images:
+        questions.append([{"type": "image_url", "image_url": {"url": picture()}},
+                          {"type": "text", "text": "What shapes and colors are in the picture?"}])
     bodies = []
-    for i, q in enumerate(QUESTIONS):
+    for i, q in enumerate(questions):
         base = {"messages": [{"role": "user", "content": q}], "max_tokens": 200, "reasoning_effort": "none",
                 "torch": {"token_ids": True}}
         bodies += [base | {"temperature": 0}, base | {"temperature": 1.0, "seed": 100 + i}]
@@ -379,4 +401,5 @@ if __name__ == "__main__":
         {"sampled": lambda: sampled(a[0], a[2:]), "openai": lambda: openai_client(a[0]),
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
-         "together": lambda: together(a[0], int(a[2])), "agents": lambda: agents(a[0], int(a[2]))}[a[1]]()
+         "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
+         "agents": lambda: agents(a[0], int(a[2]))}[a[1]]()
