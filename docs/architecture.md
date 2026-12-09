@@ -570,6 +570,18 @@ own size, the windows' shared buffers the largest's, and slots that differ must 
 request takes a free slot that holds its prompt and max_tokens, the smaller first; else one that holds its prompt,
 with max_tokens cut to the slot's room; it waits when only a busy slot holds its prompt.
 
+Paged KV (`Options::kv_tokens`, `torch_server --kv-tokens`) lets slots be larger than their share of memory: the
+slots' K and V rows come from one pool, a page of 256 positions at a time, and each slot keeps a page table (on the
+host, and on the GPU for the kernels). The attention kernels and the K/V store look a position's row up in the table,
+so they read the same values in the same order and the results are bitwise the unpaged ones (indexer_test runs both
+with the pages reversed). A request takes its prompt's pages when it starts and one more page as its windows pass a
+page's end (Observer::on_rows); at its end the pages past its sequence go back. A slot that runs no request keeps its
+pages, its session, until a request finds too few free: the least recently used idle slot then gives all of its pages
+up, its prefixes parked first like any slot's (PrefixCache::evict), and its next request restores or prefills them. A
+request waits while busy slots hold the pages its prompt needs; one whose window finds no page ends there, as at
+max_tokens. The pooled indexer keys stay each slot's own, a 32nd of its K/V bytes. Paged slots must use sparse
+attention: the dense kernel reads rows in order.
+
 ## Numerics and determinism
 
 - Weights exactly as stored (an F32 matrix holding BF16 values is narrowed to BF16 at load, which changes no value).

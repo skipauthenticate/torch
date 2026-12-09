@@ -28,6 +28,11 @@ __host__ __device__ constexpr int64_t heads_scratch_offset(int heads, int chunks
     return int64_t{heads} * chunks * kHeadDim;
 }
 
+// The cache row of position p: its page's row with a page table, else p.
+__device__ __forceinline__ int kv_row(const int32_t* pages, int p) {
+    return pages ? pages[p / kKvPageRows] * kKvPageRows + p % kKvPageRows : p;
+}
+
 // Block h, thread i < n_rot / 2.
 // kMrope: positions from the sequence's M-RoPE struct; without it the kernel is the plain rotation's, unchanged.
 template <bool kMrope>
@@ -65,7 +70,7 @@ __global__ void __launch_bounds__(kThreads)
     qk_norm_rope_store_kernel(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                               const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
                               const int32_t* pos, float base, float eps, int columns, const int32_t* cache_row,
-                              const Mrope* mrope) {
+                              const Mrope* mrope, const int32_t* pages) {
     constexpr int kRuns = kHeadDim / kWarp;
     __shared__ float rotated[kNormHeads][kHeadDim];
     const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
@@ -108,7 +113,8 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncwarp();
     const int kv = b - heads;
-    const int64_t at = int64_t{cache_row ? *cache_row + column : row} * kv_heads * kHeadDim + kv * kHeadDim;
+    const int64_t at =
+        int64_t{cache_row ? *cache_row + column : kv_row(pages, row)} * kv_heads * kHeadDim + kv * kHeadDim;
 #pragma unroll
     for (int j = 0; j < kRuns; ++j) {
         const int i = j * kWarp + lane;
@@ -322,7 +328,7 @@ template <int kG>
 __global__ void __launch_bounds__(kChunkThreads, 2)
     attention_cells_kernel(const float* q, int64_t q_stride, const uint16_t* k_cache, const uint16_t* v_cache,
                            float* scratch, const int32_t* pos, int kv_heads, float scale, int chunks, int columns,
-                           IndexCells cells) {
+                           IndexCells cells, const int32_t* pages) {
     // Columns are blockIdx.y so the blocks of one chunk index run together: neighbouring columns mostly select the
     // same cells, which they then read from the L2.
     const int kv = blockIdx.x, chunk = blockIdx.z;
@@ -336,9 +342,10 @@ __global__ void __launch_bounds__(kChunkThreads, 2)
     __shared__ int cell_row[kChunk];  // the cache row of each cell of the chunk
     for (int i = threadIdx.x; i < n_all; i += kChunkThreads) {
         const int cell = first + i;
-        cell_row[i] = cell < kIndexPool * nsel
-                          ? cells.blocks[t0 * kIndexTopBlocks + cell / kIndexPool] * kIndexPool + cell % kIndexPool
-                          : tail + (cell - kIndexPool * nsel);
+        cell_row[i] =
+            kv_row(pages, cell < kIndexPool * nsel
+                              ? cells.blocks[t0 * kIndexTopBlocks + cell / kIndexPool] * kIndexPool + cell % kIndexPool
+                              : tail + (cell - kIndexPool * nsel));
     }
     __syncthreads();
     // Dynamic shared memory: the query of one column (later the sums of row groups 2 and 3), then every column's
@@ -557,7 +564,8 @@ __device__ __forceinline__ void halves_to_floats(const uint4& raw, float* f) {
 
 __global__ void __launch_bounds__(kColumnThreads, 2)
     attention_columns_kernel(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
-                             const uint16_t* v_cache, float* out, int kv_heads, float scale, IndexCells cells) {
+                             const uint16_t* v_cache, float* out, int kv_heads, float scale, IndexCells cells,
+                             const int32_t* pages) {
     constexpr int kG = kColumnHeads, kHalf = kG / 2, kQuarter = kG / 4, kRing = kColumnRing, kAhead = kColumnAhead;
     const int kv = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid % kWarp, warp = tid / kWarp;
     const int heads = kv_heads * kG;
@@ -589,7 +597,7 @@ __global__ void __launch_bounds__(kColumnThreads, 2)
         const int first = g < nsel ? block * kIndexPool : tail + kIndexPool * (g - nsel);
 #pragma unroll
         for (int r = 0; r < kIndexPool; ++r)
-            rows[r] = cache + static_cast<uint32_t>(min(first + r, last_row)) * row_len;
+            rows[r] = cache + static_cast<uint32_t>(kv_row(pages, min(first + r, last_row))) * row_len;
     };
 
     // Scores and softmax of every chunk. The quad reads each of its cells' K rows together (64 contiguous bytes per
@@ -947,11 +955,11 @@ void store_kv(const float* k, const float* v, uint16_t* k_cache, uint16_t* v_cac
 void qk_norm_rope_store(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                         const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
                         const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
-                        const int32_t* cache_row, const Mrope* mrope) {
+                        const int32_t* cache_row, const Mrope* mrope, const int32_t* pages) {
     const auto kernel = mrope ? qk_norm_rope_store_kernel<true> : qk_norm_rope_store_kernel<false>;
     const int blocks = static_cast<int>((int64_t{columns} * (heads + kv_heads) + kNormHeads - 1) / kNormHeads);
     kernel<<<blocks, kThreads, 0, stream>>>(q, q_stride, q_weight, k, k_weight, v, k_cache, v_cache, heads, kv_heads,
-                                            n_rot, pos, base, eps, columns, cache_row, mrope);
+                                            n_rot, pos, base, eps, columns, cache_row, mrope, pages);
 }
 
 int64_t attention_scratch_floats(int heads, int max_ctx, int columns) {
@@ -966,20 +974,21 @@ int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns) {
 
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,
-                            int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream) {
+                            int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream,
+                            const int32_t* pages) {
     if (columns < 1 || columns > 65535)
         throw Error("attention_decode_cells takes 1 to 65,535 columns.");
     if (columns > kMaxColumns && heads == kv_heads * kColumnHeads) {  // a whole column per block (prefill batches)
         TORCH_CUDA_CHECK(cudaFuncSetAttribute(attention_columns_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                               static_cast<int>(kColumnShared)));
         attention_columns_kernel<<<dim3(kv_heads, columns), kColumnThreads, kColumnShared, stream>>>(
-            q, gate, q_stride, k_cache, v_cache, out, kv_heads, scale, cells);
+            q, gate, q_stride, k_cache, v_cache, out, kv_heads, scale, cells, pages);
         return;
     }
     with_group(heads, kv_heads, "attention_decode_cells", [&]<int kG>() {
         constexpr size_t kShared = (2 * kG * kHeadDim + kG * kChunk) * sizeof(float);
         attention_cells_kernel<kG><<<dim3(kv_heads, columns, kCellChunks), kChunkThreads, kShared, stream>>>(
-            q, q_stride, k_cache, v_cache, scratch, pos, kv_heads, scale, kCellChunks, columns, cells);
+            q, q_stride, k_cache, v_cache, scratch, pos, kv_heads, scale, kCellChunks, columns, cells, pages);
     });
     attention_cells_combine_kernel<<<dim3(heads, columns), kThreads, 0, stream>>>(gate, q_stride, scratch, out, heads,
                                                                                   kCellChunks, columns, cells);

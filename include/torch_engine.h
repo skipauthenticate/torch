@@ -75,6 +75,11 @@ typedef struct torch_engine_options {
     const int32_t* slot_contexts; /* ABI 6: each slot's context instead of `context` (`slots` values, or NULL), for
                                    * example one long slot and three shorter ones; sizes that differ must all be above
                                    * 2,048 tokens. A request takes a slot its prompt fits in. */
+    int64_t kv_tokens; /* ABI 6: paged KV (0: off): the slots' K/V rows come from one pool of this many positions (a
+                        * multiple of 256; contexts multiples of 256 and above 2,048), a page of 256 positions at a time
+                        * as requests grow. A slot that runs no request keeps its pages until another slot needs them;
+                        * its saved prefixes are parked first. A request whose window finds no free page ends there,
+                        * as at max_tokens. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
  * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the
@@ -145,7 +150,9 @@ TORCH_ENGINE_API torch_engine_status torch_engine_open(const torch_engine_option
  * slot: the one whose last prompt this one continues furthest, else the one least recently used; BUSY when there is
  * none. With slots of different contexts (slot_contexts), the free slots that hold the prompt and max_tokens come
  * first, then those that hold the prompt (max_tokens is then cut to the slot's room), the smaller first at equal
- * reach; when only a busy slot holds the prompt, the call waits for it; INVALID when no slot does. */
+ * reach; when only a busy slot holds the prompt, the call waits for it; INVALID when no slot does. With paged KV
+ * (kv_tokens), the prompt's pages are taken first, from idle slots when too few are free; the call waits while busy
+ * slots hold them, and INVALID when the pool is smaller than the prompt. */
 TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine, const int32_t* ids, int32_t n_ids,
                                                            int32_t stable, const torch_engine_params* params,
                                                            torch_engine_on_tokens on_tokens,

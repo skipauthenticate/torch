@@ -88,6 +88,11 @@ struct Options {
     // Each slot's context instead (`slots` values, each 1 to kMaxContext; empty: `context` each), for example one long
     // slot and three shorter ones. Slots of different sizes must all be above the indexer's top-k (Config) or none.
     std::vector<int> contexts;
+    // Paged KV: the slots' K and V rows come from one pool of this many positions (a multiple of 256), a page of 256
+    // positions at a time, as hold() gives them; 0: each slot's rows are its own, allocated whole. Needs contexts that
+    // are multiples of 256 and above the indexer's top-k, and no lend_from. Each slot's pooled indexer keys stay its
+    // own (a 32nd of its K/V bytes).
+    int kv_tokens = 0;
 };
 
 // An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
@@ -140,6 +145,16 @@ public:
     RouteCounts route_counts() const;  // how often each (layer, expert) was routed so far (waits for the GPU)
     int position() const noexcept;     // tokens in the sequence so far
     int context() const noexcept;      // tokens this slot's KV cache holds (Options::context or contexts)
+    // Paged KV (Options::kv_tokens). paged(): whether the model's slots use it. rows(): the positions this slot's pages
+    // hold, from 0 (its context without paging). hold(n): makes them at least min(n, context()), taking free pages;
+    // false, taking none, when too few are free. release(n): gives back the pages past position n (rounded up to a
+    // page). free_rows(): the pool's free positions. A window or chunk must not write past rows(). hold and release
+    // only while the slot runs no window, chunk or checkpoint copy.
+    bool paged() const noexcept;
+    int rows() const noexcept;
+    bool hold(int n);
+    void release(int n);
+    int free_rows() const noexcept;
 
     // Appends `token` to the sequence and runs it through the model. The decode loop does not throw
     // (CONTRIBUTING.md): when the token is out of range, the context is full, or the GPU or a read fails, it returns

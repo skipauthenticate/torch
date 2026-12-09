@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/cuda_check.h"
@@ -115,8 +116,11 @@ struct State {
     // flips with every window (Impl::Slot::parity).
     std::vector<float*> ssm_other;  // the second state buffer per DeltaNet layer
     float* residual = nullptr;      // with several slots, [kMaxColumns][hc x n_embd] (Impl::Slot::residual)
+    // Paged KV (Options::kv_tokens): k_cache and v_cache are the pool's, and position p is in the pool row of page
+    // pages[p / kKvPageRows] (kernels/attention/attention.h); null without paging.
+    int32_t* pages = nullptr;
 
-    void lay_out(DeviceLayout& d, const Config& c, int context, bool residuals) {
+    void lay_out(DeviceLayout& d, const Config& c, int context, bool residuals, bool paged = false) {
         const size_t CC = static_cast<size_t>(c.conv_channels()), KV = static_cast<size_t>(c.n_head_kv * c.head_dim);
         const size_t E = static_cast<size_t>(c.n_embd), HCD = static_cast<size_t>(c.hc) * E;
         const size_t HV = static_cast<size_t>(c.ssm_v_heads), DS = static_cast<size_t>(c.ssm_head_dim);
@@ -132,7 +136,7 @@ struct State {
         ple_history = d.take<float>(9 * HCD);
         state_bytes = d.used();
         // K/V rows are written before they are read, so the reset leaves them (and the experts lent their tail) alone
-        for (int il = 0; il < c.n_layer; ++il)
+        for (int il = 0; il < c.n_layer && !paged; ++il)
             if (!c.recurrent(il)) {
                 k_cache[static_cast<size_t>(il)] = d.take<uint16_t>(static_cast<size_t>(context) * KV);
                 v_cache[static_cast<size_t>(il)] = d.take<uint16_t>(static_cast<size_t>(context) * KV);
@@ -152,6 +156,7 @@ struct State {
             if (c.recurrent(il))
                 ssm_other[static_cast<size_t>(il)] = d.take<float>(HV * DS * DS);
         residual = residuals ? d.take<float>(kMaxColumns * HCD) : nullptr;
+        pages = paged ? d.take<int32_t>(static_cast<size_t>(context / kernels::kKvPageRows)) : nullptr;
     }
 };
 
@@ -361,6 +366,10 @@ struct Model::Impl {
         int context = 0;          // tokens its KV cache holds
         size_t state_offset = 0;  // where st starts in `states`
         State st;
+        // Paged KV: the pool pages that hold its positions, page j positions j * kKvPageRows on (the first `held` are
+        // its; st.pages has a copy); written under Impl::pages_mutex, by the slot's own thread or while it is idle.
+        std::vector<int32_t> pages;
+        std::atomic<int> held{0};
         std::vector<int32_t> history;
         size_t window_start = 0;    // the last window's first position, its width, and its first column in the window
         int window = 0, first = 0;  // buffers (another slot's columns may come before it)
@@ -420,6 +429,13 @@ struct Model::Impl {
     std::vector<std::unique_ptr<Slot>> slots;
     uint8_t* states = nullptr;  // the slots' State, one after the other (Slot::state_offset)
     uint64_t state_bytes = 0;   // and the bytes of each that reset() clears (State::state_bytes)
+    // Paged KV (Options::kv_tokens): the pool's positions and its K and V rows, every attention layer's; the free
+    // pages; and a stream for the page tables' uploads, which never wait for a window.
+    int kv_rows = 0;
+    uint8_t* kv_pool = nullptr;
+    std::vector<int32_t> free_pages;
+    mutable std::mutex pages_mutex;
+    cudaStream_t page_stream = nullptr;
     Slot& at(int slot) const { return *slots[static_cast<size_t>(slot)]; }
     // Several slots' threads share the stream: every call that uses it holds `gpu` (no capture may take in another's
     // work). The batch: a slot's verify() waits until a window that holds its tokens has run. A window runs once no
@@ -693,6 +709,21 @@ struct Model::Impl {
         if (o.slots > 1 && o.lend_from > 0)
             throw Error("Lending the KV cache's tail to experts needs a single slot.");
         const size_t n_slots = static_cast<size_t>(o.slots);
+        kv_rows = o.kv_tokens;
+        const bool paged = kv_rows > 0;
+        if (paged) {
+            const uint64_t row_halves = static_cast<uint64_t>(cfg.n_head_kv * cfg.head_dim);
+            if (kv_rows % kernels::kKvPageRows != 0 || static_cast<uint64_t>(kv_rows) * row_halves >= (1ull << 31))
+                throw Error("The paged KV pool takes a multiple of " + std::to_string(kernels::kKvPageRows) +
+                            " positions, under 2^31 halves per layer.");
+            if (o.lend_from > 0)
+                throw Error("Paged KV cannot lend the KV cache's tail to experts.");
+            for (const int n : contexts)
+                if (n % kernels::kKvPageRows != 0 || !sparse_attention(cfg, n))
+                    throw Error("Paged KV needs contexts that are multiples of " +
+                                std::to_string(kernels::kKvPageRows) + " and above " +
+                                std::to_string(cfg.indexer_top_k) + " tokens.");
+        }
 
         // MemAvailable is read before the CUDA context exists; the budget reserves room for it.
         DeviceLayout dry(nullptr);
@@ -702,14 +733,19 @@ struct Model::Impl {
         for (const int n : contexts) {
             DeviceLayout state_dry(nullptr);
             State st;
-            st.lay_out(state_dry, cfg, n, n_slots > 1);
+            st.lay_out(state_dry, cfg, n, n_slots > 1, paged);
             offsets.push_back(all_states);
             all_states += state_dry.used(), state_bytes = st.state_bytes;
             const uint64_t KV = static_cast<uint64_t>(cfg.n_head_kv * cfg.head_dim), N = static_cast<uint64_t>(n);
             const uint64_t pooled = sparse_attention(cfg, n) ? kernels::kIndexRing + N / kernels::kIndexPool : 0;
             for (int il = 0; il < cfg.n_layer; ++il)  // F16 K and V rows and indexer keys, all allocated up front
-                all_kv += cfg.recurrent(il) ? 0 : 2 * (2 * N * KV + pooled * kernels::kIndexDim);
+                all_kv += cfg.recurrent(il) ? 0 : 2 * ((paged ? 0 : 2 * N * KV) + pooled * kernels::kIndexDim);
         }
+        uint64_t pool_bytes = 0;  // paged: every attention layer's K and V rows of the pool
+        for (int il = 0; il < cfg.n_layer && paged; ++il)
+            pool_bytes += cfg.recurrent(il) ? 0
+                                            : 2 * 2 * static_cast<uint64_t>(kv_rows) *
+                                                  static_cast<uint64_t>(cfg.n_head_kv * cfg.head_dim);
         const uint64_t slot_host = HostBuffers::result_bytes(cfg, want_logits) + HostBuffers::sampling_bytes(cfg);
         const bool mixed = std::any_of(contexts.begin(), contexts.end(), [&](int n) { return n != context; });
         std::string sizes = std::to_string(context) + " tokens" + (n_slots > 1 ? " x " + std::to_string(n_slots) : "");
@@ -722,7 +758,9 @@ struct Model::Impl {
         const std::string each = n_slots > 1 ? " x " + std::to_string(n_slots) + " slots" : "";
         std::vector<Reservation> reservations = {
             {"weights other than routed experts", Weights::base_bytes(cfg, file)},
-            {"KV cache and indexer keys (" + sizes + (n_slots > 1 && !mixed ? " slots" : "") + ")", all_kv},
+            {"KV cache and indexer keys (" + sizes + (n_slots > 1 && !mixed ? " slots" : "") +
+                 (paged ? ", K/V paged from " + std::to_string(kv_rows) + " positions" : "") + ")",
+             all_kv + pool_bytes},
             {"DeltaNet state and its window copy, activations",
              all_states - all_kv + n_slots * slot_host + dry.used() + HostBuffers::bytes(cfg)},
             {"expert staging (" + std::to_string(runtime::kGateSlots) + " slots), map and tables",
@@ -762,6 +800,14 @@ struct Model::Impl {
         TORCH_CUDA_CHECK(cudaMalloc(&d, all_states));
         states = static_cast<uint8_t*>(d);
         TORCH_CUDA_CHECK(cudaMemset(d, 0, all_states));
+        if (paged) {
+            TORCH_CUDA_CHECK(cudaMalloc(&d, pool_bytes));
+            kv_pool = static_cast<uint8_t*>(d);
+            TORCH_CUDA_CHECK(cudaMemset(d, 0, pool_bytes));
+            TORCH_CUDA_CHECK(cudaStreamCreateWithFlags(&page_stream, cudaStreamNonBlocking));
+            for (int p = kv_rows / kernels::kKvPageRows; p-- > 0;)
+                free_pages.push_back(p);  // page 0 is taken first
+        }
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());  // before anything on the model's non-blocking stream writes them
         if (o.images && cfg.image_token < 0)
             throw Error("This model file has no image token (ple.image_token_id): it cannot take images.");
@@ -780,7 +826,19 @@ struct Model::Impl {
             s.index = static_cast<int>(i);
             s.context = contexts[i], s.state_offset = offsets[i];
             DeviceLayout layout(states + s.state_offset);
-            s.st.lay_out(layout, cfg, s.context, n_slots > 1);
+            s.st.lay_out(layout, cfg, s.context, n_slots > 1, paged);
+            if (paged) {  // every slot's K and V caches are the pool's
+                const size_t rows_bytes = static_cast<size_t>(kv_rows) * static_cast<size_t>(cfg.n_head_kv) *
+                                          static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+                uint8_t* at = kv_pool;
+                for (int il = 0; il < cfg.n_layer; ++il)
+                    if (!cfg.recurrent(il)) {
+                        s.st.k_cache[static_cast<size_t>(il)] = reinterpret_cast<uint16_t*>(at);
+                        s.st.v_cache[static_cast<size_t>(il)] = reinterpret_cast<uint16_t*>(at + rows_bytes);
+                        at += 2 * rows_bytes;
+                    }
+                s.pages.assign(static_cast<size_t>(s.context / kernels::kKvPageRows), -1);
+            }
             s.residual = n_slots > 1 ? s.st.residual : cols[0].res;
             TORCH_CUDA_CHECK(cudaHostAlloc(&h, HostBuffers::result_bytes(cfg, want_logits), cudaHostAllocDefault));
             s.results = static_cast<uint8_t*>(h);
@@ -1119,6 +1177,10 @@ struct Model::Impl {
             cudaFree(device);
         if (states)
             cudaFree(states);
+        if (kv_pool)
+            cudaFree(kv_pool);
+        if (page_stream)
+            cudaStreamDestroy(page_stream);
         if (host)
             cudaFreeHost(host);
         for (const auto& s : slots) {
@@ -1175,6 +1237,43 @@ struct Model::Impl {
         }
         std::fprintf(stderr, "dump pos %zu layer %2d %-16s n %6d sum %14.6g mean|x| %12.6g non-finite %d [%g %g %g]\n",
                      at, layer, stage, n, sum, abs / n, bad, h[0], n > 1 ? h[1] : 0.0f, n > 2 ? h[2] : 0.0f);
+    }
+
+    // Before a window or chunk of n tokens: Error when they pass the slot's context or, paged, the pages it holds.
+    static void full_check(const Slot& s, size_t n) {
+        if (s.history.size() + n > static_cast<size_t>(s.context))
+            throw Error("The context of " + std::to_string(s.context) + " tokens is full; start a new sequence.");
+        if (!s.pages.empty() && s.history.size() + n > static_cast<size_t>(s.held) * kernels::kKvPageRows)
+            throw Error("The slot holds KV pages for " + std::to_string(s.held * kernels::kKvPageRows) +
+                        " positions, fewer than its window needs (Model::hold).");
+    }
+
+    // Paged KV (Model::hold, Model::release).
+    bool hold(Slot& s, int n) {
+        const int want = (std::min(n, s.context) + kernels::kKvPageRows - 1) / kernels::kKvPageRows;
+        const std::lock_guard lock(pages_mutex);
+        const int have = s.held;
+        if (want <= have)
+            return true;
+        if (static_cast<size_t>(want - have) > free_pages.size())
+            return false;
+        for (int j = have; j < want; ++j) {
+            s.pages[static_cast<size_t>(j)] = free_pages.back();
+            free_pages.pop_back();
+        }
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(s.st.pages + have, s.pages.data() + have,
+                                         sizeof(int32_t) * static_cast<size_t>(want - have), cudaMemcpyHostToDevice,
+                                         page_stream));
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(page_stream));
+        s.held = want;
+        return true;
+    }
+    void release(Slot& s, int n) {
+        const int keep = (std::max(n, 0) + kernels::kKvPageRows - 1) / kernels::kKvPageRows;
+        const std::lock_guard lock(pages_mutex);
+        for (int j = s.held; j-- > keep;)
+            free_pages.push_back(std::exchange(s.pages[static_cast<size_t>(j)], -1));
+        s.held = std::min<int>(s.held, keep);
     }
 
     void reset(Slot& s) {
@@ -1452,7 +1551,7 @@ struct Model::Impl {
                 if (batched) {
                     kernels::qk_norm_rope_store(c.q, 2 * D, L.q_norm, c.k, L.k_norm, c.v, st.k_cache[l], st.v_cache[l],
                                                 H, HKV, cfg.n_rot, c.pos, cfg.rope_base, cfg.eps, columns, stream,
-                                                nullptr, mrope);
+                                                nullptr, mrope, st.pages);
                     kernels::index_prepare_chunk(c.idx_q_raw, c.idx_k_raw, L.idx_q_norm, c.idx_q, c.idx_raw, c.pos,
                                                  cfg.n_rot, cfg.rope_base, cfg.eps, columns, stream, mrope);
                     kernels::index_pool_chunk(st.idx_ring[l], c.idx_raw, L.idx_k_norm, st.idx_pool[l], c.pos, cfg.n_rot,
@@ -1472,7 +1571,7 @@ struct Model::Impl {
                         if (!batched)
                             kernels::qk_norm_rope_store(q, 2 * D, L.q_norm, c.k + g * KVS, L.k_norm, c.v + g * KVS,
                                                         st.k_cache[l], st.v_cache[l], H, HKV, cfg.n_rot, pos,
-                                                        cfg.rope_base, cfg.eps, n, stream, nullptr, mrope);
+                                                        cfg.rope_base, cfg.eps, n, stream, nullptr, mrope, st.pages);
                         if (sparse) {  // the indexer picks each column's cells
                             float* idx_q = c.idx_q + g * IQ;
                             if (!batched) {
@@ -1497,7 +1596,7 @@ struct Model::Impl {
                                 g);
                             kernels::attention_decode_cells(q, q + D, 2 * D, st.k_cache[l], st.v_cache[l],
                                                             c.attn + g * (QS / 2), c.attn_scratch, pos, H, HKV, scale,
-                                                            c.cells, n, stream);
+                                                            c.cells, n, stream, st.pages);
                         } else {
                             kernels::attention_decode(q, q + D, 2 * D, st.k_cache[l], st.v_cache[l],
                                                       c.attn + g * (QS / 2), c.attn_scratch, pos, H, HKV, scale,
@@ -1974,8 +2073,7 @@ struct Model::Impl {
             if (token < 0 || token >= cfg.n_vocab)
                 throw Error("Token id " + std::to_string(token) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
-        if (s.history.size() + tokens.size() > static_cast<size_t>(s.context))
-            throw Error("The context of " + std::to_string(s.context) + " tokens is full; start a new sequence.");
+        full_check(s, tokens.size());
         if (!gains.empty() && gains.size() + 1 != tokens.size())
             throw Error("A window's gains are one per token after the first.");
         std::unique_lock lock(batch);
@@ -2280,8 +2378,7 @@ struct Model::Impl {
             if (!image(t) && (tokens[t] < 0 || tokens[t] >= cfg.n_vocab))
                 throw Error("Token id " + std::to_string(tokens[t]) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
-        if (s.history.size() + tokens.size() > static_cast<size_t>(s.context))
-            throw Error("The context of " + std::to_string(s.context) + " tokens is full; start a new sequence.");
+        full_check(s, tokens.size());
         const bool checking = !predictions.empty();
         if (checking && (predictions.size() != tokens.size() || n > copy_window_limit()))
             throw Error("The copy window exceeds the prompt workspace.");
@@ -2909,6 +3006,31 @@ int Model::context() const noexcept {
     return impl_->at(slot_).context;
 }
 
+bool Model::paged() const noexcept {
+    return impl_->kv_rows > 0;
+}
+
+int Model::rows() const noexcept {
+    const auto& s = impl_->at(slot_);
+    return s.pages.empty() ? s.context : s.held * kernels::kKvPageRows;
+}
+
+bool Model::hold(int n) {
+    auto& s = impl_->at(slot_);
+    return s.pages.empty() || impl_->hold(s, n);
+}
+
+void Model::release(int n) {
+    auto& s = impl_->at(slot_);
+    if (!s.pages.empty())
+        impl_->release(s, n);
+}
+
+int Model::free_rows() const noexcept {
+    const std::lock_guard lock(impl_->pages_mutex);
+    return static_cast<int>(impl_->free_pages.size()) * kernels::kKvPageRows;
+}
+
 std::span<uint8_t> Model::checkpoint_state() const noexcept {
     return {impl_->at(slot_).snapshot, impl_->snapshot_bytes()};
 }
@@ -2920,15 +3042,29 @@ std::span<uint8_t> Model::checkpoint_residual() const noexcept {
 void Model::checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>& out) const {
     if (first < 0 || end < first || end > checkpoint_limit())
         throw Error("The checkpoint exceeds the active cache rows.");
-    const auto& b = impl_->at(slot_).st;
+    const auto& s = impl_->at(slot_);
+    const auto& b = s.st;
+    if (!s.pages.empty() && end > s.held * kernels::kKvPageRows)
+        throw Error("The checkpoint exceeds the slot's KV pages.");
     const size_t row = static_cast<size_t>(impl_->cfg.n_head_kv) * impl_->cfg.head_dim;
     const auto add = [&](uint16_t* data, int a, int z, size_t width) {
         if (data && z > a)
             out.emplace_back(reinterpret_cast<uint8_t*>(data + a * width), (z - a) * width * sizeof(uint16_t));
     };
+    // K/V rows [a, z): paged, a range per page, split where the positions' pages are, so every slot's list of the
+    // same positions has the same sizes (copies between slots pair them)
+    const auto add_rows = [&](uint16_t* data, int a, int z) {
+        if (s.pages.empty())
+            return add(data, a, z, row);
+        constexpr int P = kernels::kKvPageRows;
+        for (int at = a; at < z; at = (at / P + 1) * P) {
+            const int page = s.pages[static_cast<size_t>(at / P)], to = std::min(z, (at / P + 1) * P);
+            add(data, page * P + at % P, page * P + at % P + (to - at), row);
+        }
+    };
     for (size_t l = 0; l < b.k_cache.size(); ++l) {
-        add(b.k_cache[l], first, end, row);
-        add(b.v_cache[l], first, end, row);
+        add_rows(b.k_cache[l], first, end);
+        add_rows(b.v_cache[l], first, end);
         if (!b.idx_pool.empty())
             add(b.idx_pool[l], first / kernels::kIndexPool, end / kernels::kIndexPool, kernels::kIndexDim);
     }

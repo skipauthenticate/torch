@@ -50,6 +50,10 @@ def main(argv=None):
                         "expert resident")
     p.add_argument("--contexts", help="each slot's context instead, comma-separated (for example "
                                       "262144,65536,65536,65536: one long slot, three shorter ones); sets --slots")
+    p.add_argument("--kv-tokens", type=int, default=0,
+                   help="paged KV: the slots' K/V rows come from one pool of this many positions (a multiple of 256), "
+                        "taken as requests grow, so slots may be larger than the pool shares; an idle slot's pages go "
+                        "to others when needed (0: each slot's own)")
     p.add_argument("--prefill", type=int, default=4096, help="the widest prefill chunk (1 to 4,096)")
     p.add_argument("--lend-kv", action="store_true", help="the KV cache's unused tail holds experts until needed")
     p.add_argument("--fast-prefill", action="store_true",
@@ -124,13 +128,14 @@ def main(argv=None):
         try:
             engine = Engine(a.library, a.model, a.draft, a.draft_vocab, a.draft_head_rows, a.placement, a.context,
                             a.prefill, a.lend_kv, a.swaps, a.fast_prefill, int(a.prefix_memory_gib * 2**30),
-                            a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens, a.slots, contexts)
+                            a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens, a.slots, contexts,
+                            a.kv_tokens)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
         server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
-        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s, speculative %s, placement %s, draft "
+        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
-                     a.contexts or a.context,
+                     a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",
                      "on" if engine.has_draft else "off", a.placement or "none",
                      f"{a.draft_vocab} ({a.draft_head_rows} rows)" if a.draft_vocab else "all",
                      f"up to {engine.vision_tokens} tokens" if engine.vision_tokens else "off")

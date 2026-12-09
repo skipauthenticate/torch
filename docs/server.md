@@ -236,7 +236,12 @@ GPU's time. A request takes the slot whose last prompt it continues furthest, so
 earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. More than one
 slot needs every expert resident. `--contexts 262144,65536,65536,65536` gives each slot its own size instead (and
 sets `--slots`): a long request takes the long slot, shorter ones the others, and a request that gives no
-`max_tokens` may generate until its slot is full.
+`max_tokens` may generate until its slot is full. `--kv-tokens N` pages the slots' K/V rows from one pool of N
+positions instead (a multiple of 256): with `--slots 4 --context 262144 --kv-tokens 131072`, any one request may use
+the whole context while four together share 131,072 positions, about 2 GiB of K/V. A slot that runs no request keeps
+its session until another request needs its pages; its saved prefixes are parked first. A request waits while busy
+slots hold the pages for its prompt, and one that finds no free page for its next window ends there, with finish
+reason `length`.
 
 ## Limits and cancelling
 

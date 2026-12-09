@@ -69,6 +69,14 @@ void Generator::forget() {
     m_.reset();
 }
 
+void Generator::release() {
+    if (prefix_)
+        prefix_->evict();
+    sequence_.clear();
+    m_.reset();
+    m_.release(0);
+}
+
 Result Generator::generate(const Request& r, const Observer& o) {
     std::vector<int32_t>& sequence = sequence_;
     Result out;
@@ -236,6 +244,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
             for (size_t t = std::max(i, im.start); t < std::min(i + width, im.start + n); ++t)
                 rows[t - i] = encoded[k].data() + (t - im.start) * static_cast<size_t>(vision_->embd());
         }
+        if (o.on_rows && !o.on_rows(static_cast<int>(i + width)))
+            throw Error("The KV pages for the prompt ran out.");
         if (!(chunked ? m_.prefill(tokens, {}, rows) : m_.verify(tokens))) {
             if (!m_.cancelled())
                 throw Error(m_.error());
@@ -441,6 +451,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     win.push_back(d[static_cast<size_t>(j)].token);
             copy.clear();
             const bool wide = use >= model::kMaxColumns;
+            if (o.on_rows && !o.on_rows(p + static_cast<int>(win.size()))) {
+                total = sequence.size();  // no pages for the window: the request ends as at max_tokens
+                break;
+            }
             const auto verify_start = Clock::now();
             if (!(wide ? m_.prefill(win, std::span(a).first(win.size()), {}, r.sample ? &params : nullptr)
                        : m_.verify(win, gains))) {
