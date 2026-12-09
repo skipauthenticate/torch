@@ -70,8 +70,8 @@ typedef struct torch_engine_options {
     const char* vision; /* ABI 4: the vision encoder file (the model's mmproj), or NULL: prompts without images */
     int32_t vision_max_tokens; /* ABI 4: the largest image it takes, in tokens (0: 1,024); its activations' memory */
     int64_t slots; /* ABI 5 (64 bits, so that the struct's size differs from ABI 4's, padding included): requests
-                    * that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
-                    * than one needs every expert resident. The saved prefixes are the slots' together. */
+                    * that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. The saved
+                    * prefixes are the slots' together. */
     const int32_t* slot_contexts; /* ABI 6: each slot's context instead of `context` (`slots` values, or NULL), for
                                    * example one long slot and three shorter ones; sizes that differ must all be above
                                    * 2,048 tokens. A request takes a slot its prompt fits in. */

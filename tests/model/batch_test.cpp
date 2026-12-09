@@ -107,6 +107,8 @@ struct Slots {
         o.reserve = reserve;
         if (const char* pool = std::getenv("BATCH_KV_TOKENS"))  // paged KV, as torch_server --kv-tokens
             o.kv_tokens = std::atoi(pool);
+        if (const char* placement = std::getenv("BATCH_PLACEMENT"))  // a model whose experts do not all fit
+            o.placement = placement;
         models.push_back(std::make_unique<model::Model>(o));
         for (int i = 1; i < n; ++i)
             models.push_back(std::make_unique<model::Model>(*models[0], i));
@@ -236,6 +238,8 @@ struct Engine {
         r.max_tokens = tokens;
         r.spec = 5, r.draft_depth = 5, r.window = model::kMaxColumns, r.rewind_only = true;
         r.copy_depth = std::max(model::kMaxColumns - 1, s->models[0]->copy_window_limit() - 1);
+        if (const char* swaps = std::getenv("BATCH_SWAPS"))  // swaps after the prompt, as torch_server --swaps
+            r.swaps_after_prompt = std::atoi(swaps);
         return r;
     }
 };

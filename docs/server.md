@@ -233,8 +233,10 @@ takes about the memory of one 262,144-token slot) and gets the same tokens it ge
 GPU's passes over the weights (architecture decision 16). While others decode, their drafts share each pass's
 8 columns, the likeliest first, and a new prompt is read in chunks of 512 tokens that take at most about half of the
 GPU's time. A request takes the slot whose last prompt it continues furthest, so a conversation's next turn finds its
-earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. More than one
-slot needs every expert resident. `--contexts 262144,65536,65536,65536` gives each slot its own size instead (and
+earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. Slots also
+work with Qwen3.8-Flash-Next, whose experts do not all fit: 4 slots give about 1.5 times one slot's tokens a second,
+each request slower (`--kv-tokens` keeps more experts resident). While experts miss, a new prompt goes in full chunks,
+so the other slots wait for its whole chunk. `--contexts 262144,65536,65536,65536` gives each slot its own size instead (and
 sets `--slots`): a long request takes the long slot, shorter ones the others, and a request that gives no
 `max_tokens` may generate until its slot is full. `--kv-tokens N` pages the slots' K/V rows from one pool of N
 positions instead (a multiple of 256): with `--slots 4 --context 262144 --kv-tokens 131072`, any one request may use

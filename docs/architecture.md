@@ -562,7 +562,12 @@ request gets alone, bit for bit.
 - **Saved prefixes** are the slots' together: a slot restores a prefix from memory or disk, or copies its rows from
   another slot whose KV cache still holds them.
 
-Several slots need every expert resident: a miss would stall every request of the pass. `--slots 4 --context 65536`
+Slots work whether or not every expert is resident. A pass reads the misses of all its columns through the same
+gate as a speculative window, so a miss stalls every request in the pass; on Qwen3.8-Flash-Next IQ3_S (about 75% of
+experts resident) a column costs about 16 ms against Qwen4's 6, and 4 slots give about 1.4-1.5 times one slot's
+tokens a second (docs/performance.md). With several slots the swaps' recency counts passes instead of positions, and
+a prompt goes in full prefill chunks rather than 512-token ones when experts miss: any chunk that wide already routes
+nearly all of them, and the read-ahead would read every missing one again for each chunk. `--slots 4 --context 65536`
 takes about the memory of one 262,144-token slot. Slots may differ in size (`Options::contexts`, the C API's
 `slot_contexts`, `torch_server --contexts 262144,65536,65536,65536`): each slot's KV rows and indexer keys are its
 own size, the windows' shared buffers the largest's, and slots that differ must all use sparse attention (above
