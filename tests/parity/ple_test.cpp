@@ -4,6 +4,9 @@
 #include "kernels/ple/ple.h"
 
 #include <algorithm>
+#include <array>
+#include <deque>
+#include <string>
 
 #include "../unit/check.h"
 #include "device.h"
@@ -156,6 +159,66 @@ void check_windows() {
     std::printf("%-40s %s\n", "ple_conv windows with rejections", same ? "ok" : "FAIL");
 }
 
+// Sequences in one window (batching), as Model runs a window of several slots: segment i is sequence i's `width`
+// columns at positions p_i.., from column first_i of the window's buffers, with its own ring; then each keeps
+// `accepted` columns (ple_commit of its columns). Outputs and rings must be bitwise each sequence's window run alone.
+void check_segments(const std::vector<std::array<int, 3>>& layout, uint32_t seed) {  // position, width, accepted
+    const int channels = kHc * kN, ring = 9;
+    const size_t cs = static_cast<size_t>(channels);
+    size_t total = 0;
+    std::vector<int32_t> pos;  // every column's position, as the window's array holds them
+    for (const auto& [p, width, accepted] : layout)
+        for (int t = 0; t < width; ++t, ++total)
+            pos.push_back(p + t);
+    const std::vector<float> w = test::random_floats(4 * cs, -1, 1, seed),
+                             x = test::random_floats(cs * total, -2, 2, seed + 1),
+                             gated = test::random_floats(cs * total, -1, 1, seed + 2),
+                             res = test::random_floats(cs * total, -1, 1, seed + 3);
+    DeviceBuffer<float> dw(w), dx(x), dgated(gated), dres(res);
+    DeviceBuffer<int32_t> dpos(pos);
+    std::deque<DeviceBuffer<float>> hist;
+    std::vector<std::vector<float>> hist0;
+    size_t first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const int width = layout[i][1];
+        hist0.push_back(
+            test::random_floats(static_cast<size_t>(ring) * cs, -1, 1, seed + 10 + static_cast<uint32_t>(i)));
+        hist.emplace_back(hist0[i]);
+        kernels::ple_conv_window(dres.get() + first * cs, dgated.get() + first * cs, dx.get() + first * cs,
+                                 hist[i].get(), dw.get(), channels, dpos.get() + first, width, nullptr);
+        first += static_cast<size_t>(width);
+    }
+    const std::vector<float> res_got = dres.download();
+    first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {  // the commits, one sequence after another
+        kernels::ple_commit(hist[i].get(), dx.get() + first * cs, channels, dpos.get() + first, layout[i][2], nullptr);
+        first += static_cast<size_t>(layout[i][1]);
+    }
+    bool ok = true;
+    first = 0;
+    for (size_t i = 0; i < layout.size(); ++i) {  // each sequence alone
+        const auto [p, width, accepted] = layout[i];
+        const auto slice = [&](const std::vector<float>& v) {
+            return std::vector<float>(
+                v.begin() + static_cast<std::ptrdiff_t>(first * cs),
+                v.begin() + static_cast<std::ptrdiff_t>((first + static_cast<size_t>(width)) * cs));
+        };
+        DeviceBuffer<float> h(hist0[i]), x1(slice(x)), g1(slice(gated)), r1(slice(res));
+        DeviceBuffer<int32_t> p1(std::vector<int32_t>{p});
+        kernels::ple_conv_window(r1.get(), g1.get(), x1.get(), h.get(), dw.get(), channels, p1.get(), width, nullptr);
+        kernels::ple_commit(h.get(), x1.get(), channels, p1.get(), accepted, nullptr);
+        ok = ok && r1.download() == slice(res_got) && h.download() == hist[i].download();
+        first += static_cast<size_t>(width);
+    }
+    CHECK(ok);
+    if (!ok) {
+        std::string name = "segments";
+        for (const auto& [p, width, accepted] : layout)
+            name += " " + std::to_string(p) + ":" + std::to_string(width) + "/" + std::to_string(accepted);
+        std::printf("%-40s FAIL\n", name.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +227,21 @@ int main() {
         check_gated_value();
         check_conv();
         check_windows();
+        // windows of sequences: every width and cut of two (one near the start, one past a ring's wrap), and some of
+        // three and four
+        uint32_t seed = 5000;
+        for (int a = 1; a < 8; ++a)
+            for (int b = 1; a + b <= 8; ++b)
+                for (int ka = 1; ka <= a; ++ka)
+                    for (int kb = 1; kb <= b; ++kb)
+                        check_segments({{3, a, ka}, {20, b, kb}}, seed += 31);
+        for (const auto& layout :
+             std::vector<std::vector<std::array<int, 3>>>{{{0, 1, 1}, {9, 1, 1}, {100, 1, 1}},
+                                                          {{7, 1, 1}, {0, 1, 1}, {8, 1, 1}, {1, 1, 1}},
+                                                          {{5, 2, 1}, {17, 3, 3}, {0, 3, 2}},
+                                                          {{2, 1, 1}, {40, 4, 2}, {9, 1, 1}, {3, 2, 2}}})
+            check_segments(layout, seed += 31);
+        std::printf("%-40s %s\n", "windows of 2 to 4 sequences bitwise", test::failures == 0 ? "ok" : "FAIL");
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ple_test: %s\n", e.what());

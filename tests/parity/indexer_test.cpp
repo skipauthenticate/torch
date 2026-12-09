@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <deque>
 #include <numeric>
 #include <random>
 #include <string>
@@ -484,6 +485,107 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
                 same ? "ok" : "FAIL");
 }
 
+// Sequences in one window (batching), as Model runs a window of several slots: segment i is sequence i's columns at
+// positions p_i.., from column first_i of the window's buffers, with its own K/V rows, ring and pooled keys; the
+// scores, cell lists and attention scratch are the window's, used by one segment after another. Outputs, the indexer's
+// queries, and every sequence's rows, ring and pooled keys must be bitwise each sequence's window run alone.
+void check_segments(int heads, const std::vector<std::pair<int, int>>& layout, uint32_t seed) {  // position, width
+    constexpr int kKv = 2, kD = 256, kRow = kKv * kD, rows = 4096, max_blocks = rows / 4;
+    const size_t kQ = static_cast<size_t>(heads) * 2 * kD, kOut = static_cast<size_t>(heads) * kD;
+    const float scale = 1.0f / 16.0f, base = 1e7f, eps = 1e-6f;
+    const auto floats = [&](size_t count, float lo, float hi) { return test::random_floats(count, lo, hi, ++seed); };
+    const auto halves = [&](size_t count) {
+        std::vector<float> f = floats(count, -1, 1);
+        std::vector<uint16_t> h(count);
+        for (size_t i = 0; i < count; ++i)
+            h[i] = to_f16(f[i]);
+        return h;
+    };
+    const std::vector<float> qw = floats(kD, 0.5f, 1.5f), kw = floats(kD, 0.5f, 1.5f), qn = floats(128, 0.5f, 1.5f),
+                             kn = floats(128, 0.5f, 1.5f);
+    DeviceBuffer<float> dqw(qw), dkw(kw), dqn(qn), dkn(kn);
+    struct Sequence {
+        int p, width;
+        std::vector<float> q, k, v, iq, ik;
+        std::vector<uint16_t> kc, vc, pooled, ring;
+    };
+    std::vector<Sequence> seqs;
+    for (const auto& [p, width] : layout) {
+        const size_t n = static_cast<size_t>(width);
+        seqs.push_back({p, width, floats(n * kQ, -1, 1), floats(n * kRow, -1, 1), floats(n * kRow, -1, 1),
+                        floats(n * 512, -1, 1), floats(n * 128, -2, 2), halves(static_cast<size_t>(rows) * kRow),
+                        halves(static_cast<size_t>(rows) * kRow), halves(static_cast<size_t>(max_blocks) * kIndexDim),
+                        halves(16 * 128)});
+    }
+    struct Result {
+        std::vector<float> out, qi;
+        std::vector<uint16_t> kc, vc, pooled, ring;
+    };
+    const auto run = [&](size_t a, size_t b) {  // sequences a .. b - 1 as one window
+        std::vector<float> q, k, v, iq, ik;
+        std::vector<int32_t> pos;
+        for (size_t i = a; i < b; ++i) {
+            const Sequence& x = seqs[i];
+            q.insert(q.end(), x.q.begin(), x.q.end()), k.insert(k.end(), x.k.begin(), x.k.end());
+            v.insert(v.end(), x.v.begin(), x.v.end()), iq.insert(iq.end(), x.iq.begin(), x.iq.end());
+            ik.insert(ik.end(), x.ik.begin(), x.ik.end());
+            for (int t = 0; t < x.width; ++t)
+                pos.push_back(x.p + t);
+        }
+        DeviceBuffer<float> dq(q), dk(k), dv(v), diq(iq), dik(ik), dout(kOut * pos.size()), dqi(512 * pos.size()),
+            dscores(static_cast<size_t>(index_score_floats(rows, kMaxColumns))),
+            dscratch(static_cast<size_t>(attention_cells_scratch_floats(heads, kKv, kMaxColumns)));
+        DeviceBuffer<int32_t> dpos(pos), blocks(static_cast<size_t>(kMaxColumns) * kIndexTopBlocks),
+            info(static_cast<size_t>(kMaxColumns) * 4);
+        const IndexCells cells{blocks.get(), info.get()};
+        std::deque<DeviceBuffer<uint16_t>> kc, vc, pooled, ring;
+        size_t c0 = 0;
+        for (size_t i = a; i < b; ++i) {
+            const Sequence& x = seqs[i];
+            kc.emplace_back(x.kc), vc.emplace_back(x.vc), pooled.emplace_back(x.pooled), ring.emplace_back(x.ring);
+            const int32_t* p = dpos.get() + c0;
+            float* qc = dq.get() + c0 * kQ;
+            qk_norm_rope_store(qc, 2 * kD, dqw.get(), dk.get() + c0 * kRow, dkw.get(), dv.get() + c0 * kRow,
+                               kc.back().get(), vc.back().get(), heads, kKv, 64, p, base, eps, x.width, nullptr);
+            index_prepare(diq.get() + c0 * 512, dik.get() + c0 * 128, dqn.get(), dqi.get() + c0 * 512,
+                          ring.back().get(), p, 64, base, eps, x.width, nullptr);
+            index_pool(ring.back().get(), dkn.get(), pooled.back().get(), p, 64, base, eps, x.width, nullptr);
+            index_score(dqi.get() + c0 * 512, pooled.back().get(), dscores.get(), p, max_blocks, x.width, nullptr);
+            index_select(dscores.get(), cells, p, max_blocks, x.width, nullptr);
+            attention_decode_cells(qc, qc + kD, 2 * kD, kc.back().get(), vc.back().get(), dout.get() + c0 * kOut,
+                                   dscratch.get(), p, heads, kKv, scale, cells, x.width, nullptr);
+            c0 += static_cast<size_t>(x.width);
+        }
+        std::vector<Result> r;
+        const std::vector<float> o = dout.download(), qi = dqi.download();
+        c0 = 0;
+        for (size_t i = a; i < b; ++i) {
+            const size_t n = static_cast<size_t>(seqs[i].width);
+            const auto part = [&](const std::vector<float>& x, size_t per) {
+                return std::vector<float>(x.begin() + static_cast<std::ptrdiff_t>(c0 * per),
+                                          x.begin() + static_cast<std::ptrdiff_t>((c0 + n) * per));
+            };
+            r.push_back({part(o, kOut), part(qi, 512), kc[i - a].download(), vc[i - a].download(),
+                         pooled[i - a].download(), ring[i - a].download()});
+            c0 += n;
+        }
+        return r;
+    };
+    const std::vector<Result> together = run(0, seqs.size());
+    bool ok = true;
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        const Result alone = run(i, i + 1)[0];
+        const Result& t = together[i];
+        ok = ok && t.out == alone.out && t.qi == alone.qi && t.kc == alone.kc && t.vc == alone.vc &&
+             t.pooled == alone.pooled && t.ring == alone.ring;
+    }
+    CHECK(ok);
+    std::string name = std::to_string(heads) + " heads, sparse window of sequences";
+    for (const auto& [p, width] : layout)
+        name += " " + std::to_string(width) + "@" + std::to_string(p);
+    std::printf("%-62s %s\n", name.c_str(), ok ? "ok" : "FAIL");
+}
+
 int main() {
     try {
         check_pool();
@@ -516,6 +618,18 @@ int main() {
                                                                          {5000, 1, 1},
                                                                          {5000, 2048, 128}})
                 check_chunk(heads, s, n, b, 8192, static_cast<uint32_t>(++seed));
+        // windows of sequences, sparse (more than 2,051 visible tokens) and across the switch: every pair of widths,
+        // and some layouts of three and four
+        for (const int heads : {24, 16}) {
+            for (int a = 1; a < 8; ++a)
+                for (int b = 1; a + b <= 8; ++b)
+                    check_segments(heads, {{2049, a}, {3001 + a, b}}, static_cast<uint32_t>(++seed));
+            for (const auto& layout :
+                 std::vector<std::vector<std::pair<int, int>>>{{{2052, 1}, {4000, 1}, {2600, 1}},
+                                                               {{2100, 1}, {3333, 1}, {2051, 1}, {4090, 1}},
+                                                               {{2048, 3}, {2500, 2}, {3999, 3}}})
+                check_segments(heads, layout, static_cast<uint32_t>(++seed));
+        }
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "indexer_test: %s\n", e.what());
