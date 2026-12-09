@@ -9,7 +9,9 @@
 // caller's on_tokens returns false; Model::cancel() stops it between windows from any thread. Tokens are the greedy
 // argmax, or sampled (kernels/sampling/sample.h): a sampled request draws each token at its position with its seed, so
 // speculation gives the same tokens as one token at a time, and its penalties count only the tokens this request
-// generated.
+// generated. With several slots (model::Options::slots) each runs a generator on a thread of its own; while other slots
+// decode (Model::shared), a request verifies one token a window, without drafts, and its prompt goes in chunks of at
+// most 512 tokens, so the windows of all of them share the GPU's passes.
 //
 // `torch run` (tools/run.cpp) is a command line over this class; tests/model and the M6 checks drive it there.
 #pragma once

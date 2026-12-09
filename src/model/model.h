@@ -1,4 +1,4 @@
-// The model on the GPU: weights, the state of one sequence, and the one-token forward pass (milestone M2).
+// The model on the GPU: weights, the state of its sequences (one per slot), and the forward pass (milestone M2).
 //
 // decode() runs a token as one replayed CUDA graph (or kernel by kernel) and waits once, at the end. After each layer's
 // router a gate kernel places the routed experts on the GPU; an expert that is not resident is read by the expert
@@ -233,8 +233,9 @@ public:
     // point: the windows of the slots that wait in it run together, one segment of columns each (at most kMaxColumns in
     // all, first come first), once every slot of the last window has called verify(), prefill() or leave() again (its
     // columns of the shared buffers are read until then: logits(), sample(), accept(), residual()). A prefill()
-    // waits while another slot's prompt holds the chunk (until that slot's next verify() or leave()). Each call's
-    // results are its slot's, as if it ran alone.
+    // waits while another slot's prompt holds the chunk (until that slot's next verify() or leave()), and while other
+    // slots decode, until their windows have had as much time as the chunks before it took. Each call's results are
+    // its slot's, as if it ran alone.
     // The request on this slot is over: its last window is kept whole (as the next verify() would), and the other
     // slots' windows stop waiting for it.
     void leave() noexcept;
