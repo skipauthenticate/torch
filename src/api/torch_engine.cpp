@@ -96,6 +96,9 @@ bool take_rows(torch_engine& e, size_t slot, int n) {
     return true;
 }
 
+// Each ABI's struct size differs from the next one's, padding included: the size tells them apart.
+static_assert(sizeof(torch_engine_options) != offsetof(torch_engine_options, kv_tokens));
+
 constexpr int kSpecDrafts = 5;
 constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
 constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
@@ -136,8 +139,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const bool abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
     const bool abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
     const bool abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
+    const bool abi6 = o && o->struct_size == offsetof(torch_engine_options, kv_tokens);
     if (!o || !engine ||
-        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5) || !o->model) {
+        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6) ||
+        !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
         return TORCH_ENGINE_INVALID;
@@ -161,7 +166,7 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
             opt.contexts.assign(o->slot_contexts, o->slot_contexts + opt.slots);
             opt.context = *std::max_element(opt.contexts.begin(), opt.contexts.end());  // the draft's reservation
         }
-        if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5)
+        if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6)
             opt.kv_tokens = static_cast<int>(std::clamp<int64_t>(o->kv_tokens, 0, INT32_MAX));
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)

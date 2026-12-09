@@ -96,9 +96,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const int abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
     const int abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
     const int abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
+    const int abi6 = o && o->struct_size == offsetof(torch_engine_options, kv_tokens);
     if (!o || !engine ||
-        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5) || !o->model ||
-        o->context < 1 || o->prefill_columns < 1) {
+        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6) ||
+        !o->model || o->context < 1 || o->prefill_columns < 1) {
         if (error && error_size)
             snprintf(error, error_size, "stub: bad options");
         return TORCH_ENGINE_INVALID;

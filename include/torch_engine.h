@@ -7,7 +7,7 @@
  * from an earlier request. Without extra storage it can rewind its slot's previous stable prompt.
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each struct
- * starts with its size. The library accepts the sizes from ABI 1 to 6.
+ * starts with its size. The library accepts the sizes from ABI 1 to 7.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
  * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
@@ -28,7 +28,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 6
+#define TORCH_ENGINE_ABI_VERSION 7
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -75,7 +75,7 @@ typedef struct torch_engine_options {
     const int32_t* slot_contexts; /* ABI 6: each slot's context instead of `context` (`slots` values, or NULL), for
                                    * example one long slot and three shorter ones; sizes that differ must all be above
                                    * 2,048 tokens. A request takes a slot its prompt fits in. */
-    int64_t kv_tokens; /* ABI 6: paged KV (0: off): the slots' K/V rows come from one pool of this many positions (a
+    int64_t kv_tokens; /* ABI 7: paged KV (0: off): the slots' K/V rows come from one pool of this many positions (a
                         * multiple of 256; contexts multiples of 256 and above 2,048), a page of 256 positions at a time
                         * as requests grow. A slot that runs no request keeps its pages until another slot needs them;
                         * its saved prefixes are parked first. A request whose window finds no free page ends there,

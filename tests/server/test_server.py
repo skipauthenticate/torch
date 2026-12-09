@@ -321,6 +321,12 @@ class Prefixes(unittest.TestCase):
         handle, error = ctypes.c_void_p(), ctypes.create_string_buffer(256)
         self.assertEqual(lib.torch_engine_open(ctypes.byref(options), ctypes.byref(handle), error, len(error)), E.OK)
         lib.torch_engine_close(handle)
+        # ABI 6 (0.8.9) ends at slot_contexts, 128 bytes; ABI 7's kv_tokens makes the struct longer
+        self.assertEqual(E.Options.kv_tokens.offset, 128)
+        self.assertNotEqual(ctypes.sizeof(E.Options), 128)
+        options = E.Options(E.Options.kv_tokens.offset, str(ANSWER).encode(), None, None, 0, None, 4096, 512, 0, 0, 1)
+        self.assertEqual(lib.torch_engine_open(ctypes.byref(options), ctypes.byref(handle), error, len(error)), E.OK)
+        lib.torch_engine_close(handle)
 
 
 class Basic(unittest.TestCase):
@@ -571,7 +577,7 @@ class Limits(unittest.TestCase):
             self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
         finally:
             s.close()
-        # paged KV: the pool's size reaches the engine with the options of ABI 6
+        # paged KV: the pool's size reaches the engine with the options of ABI 7
         s = Running(contexts=[4096, 4096], kv_tokens=4096)
         try:
             self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
