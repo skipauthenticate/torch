@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "core/cuda_check.h"
 #include "core/error.h"
@@ -68,6 +70,10 @@ struct Buffers {
     float *router, *weights, *hx, *y, *shared_g, *shared_u, *shared_h, *shared_y, *shared_gate;
     int32_t* ids;
     const uint8_t** table;  // the routed experts' matrices: k gate, k up, k down
+    // One column's tables for the fused expert launches (moe_gate_up, moe_down): each expert in column 0 at its rank.
+    uint8_t* columns;
+    int8_t* rank;
+    int32_t* count;
     float *logits, *prob;
     kernels::ArgmaxResult *best, *scratch;
     BlockQ8 *q8, *q8_h;
@@ -102,6 +108,7 @@ struct Buffers {
         shared_g = d.take<float>(SH), shared_u = d.take<float>(SH), shared_h = d.take<float>(SH);
         shared_y = d.take<float>(E), shared_gate = d.take<float>(1);
         ids = d.take<int32_t>(K), table = d.take<const uint8_t*>(3 * K);
+        columns = d.take<uint8_t>(K), rank = d.take<int8_t>(K * kMaxColumns), count = d.take<int32_t>(1);
         logits = d.take<float>(static_cast<size_t>(c.n_vocab)), prob = d.take<float>(1);
         best = d.take<kernels::ArgmaxResult>(1), scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
         q8 = d.take<BlockQ8>(std::max(HCD, HD) * C / 32), q8_h = d.take<BlockQ8>(K * FF / 32);
@@ -156,6 +163,7 @@ struct Draft::Impl {
     std::vector<DraftVariant> variants;
     std::vector<int32_t> vocab;  // head row -> token id, for variants with head_rows > 0
     Matrix head;                 // those rows of the output head, gathered at load
+    bool planar = false;         // head re-laid for gemv_q6k_planar (Q6_K rows)
     Buffers b;
     Host hb{};
     uint8_t* device = nullptr;
@@ -207,15 +215,31 @@ struct Draft::Impl {
         TORCH_CUDA_CHECK(cudaHostAlloc(&h, Host::bytes(cfg), cudaHostAllocDefault));
         host = static_cast<uint8_t*>(h);
         hb.lay_out(host, cfg);
+        {
+            const int K = cfg.n_expert_used;
+            const std::vector<uint8_t> columns(static_cast<size_t>(K), 1);
+            std::vector<int8_t> rank(static_cast<size_t>(K) * kMaxColumns, -1);
+            for (int u = 0; u < K; ++u)
+                rank[static_cast<size_t>(u) * kMaxColumns] = static_cast<int8_t>(u);
+            TORCH_CUDA_CHECK(
+                cudaMemcpyAsync(b.columns, columns.data(), columns.size(), cudaMemcpyHostToDevice, stream));
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(b.rank, rank.data(), rank.size(), cudaMemcpyHostToDevice, stream));
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(b.count, &K, sizeof K, cudaMemcpyHostToDevice, stream));
+        }
         if (rows > 0) {  // the output head's rows of the listed ids, in that order
             const Matrix& out = tw.output;
             const uint64_t rb = out.row_bytes();
             void* hd = nullptr;
             TORCH_CUDA_CHECK(cudaHostAlloc(&hd, rb * static_cast<uint64_t>(rows), cudaHostAllocMapped));
             head_data = static_cast<uint8_t*>(hd);
-            for (int i = 0; i < rows; ++i)
-                std::memcpy(head_data + rb * static_cast<uint64_t>(i),
-                            out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]), rb);
+            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols);
+            for (int i = 0; i < rows; ++i) {
+                const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
+                if (planar)
+                    kernels::q6k_planar(row, out.cols, i, rows, head_data);
+                else
+                    std::memcpy(head_data + rb * static_cast<uint64_t>(i), row, rb);
+            }
             head = {out.type, rows, out.cols, head_data};
         }
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -247,27 +271,53 @@ struct Draft::Impl {
         kernels::gemv_q8(m.type, m.data, m.rows, m.cols, b.q8, y, stream, columns);
     }
 
-    // A hyper-connection mixer on b.res, as the trunk's: with `combine`, b.out weighted by the previous mixer's
-    // b.inject is added first; then this mixer's inject (when given), and b.mixed (with b.q8) for the block.
-    void mix(const float* norm, const Matrix& down, const Matrix& up, const Matrix* inject, bool combine) {
+    // A hyper-connection mixer on b.res of `columns` slots, as the trunk's: `out` weighted by `weights` (the previous
+    // block's b.out and b.inject, or b.e and b.zeros: weight 2 sigmoid(0) = 1 on every stream) is added first, in the
+    // norm's launch; then this mixer's inject (when given), and b.mixed (with b.q8) for the block.
+    void mix(const float* norm, const Matrix& down, const Matrix& up, const Matrix* inject, const float* out,
+             const float* weights, int columns = 1) {
         const int E = cfg.n_embd;
-        if (combine)
-            kernels::hc_combine_norm(b.res, b.out, b.inject, norm, b.xn, E, cfg.hc, cfg.eps, stream);
-        else
-            kernels::rms_norm(b.res, E, norm, E, nullptr, 0, b.xn, E, E, cfg.hc, cfg.eps, stream);
+        // Q8_0 down rows (the inject rows merged after them) and up rows: the trunk's two launches, bitwise the
+        // products, the SiLU and the collapse below (kernels/gemv/gemv.h), on xn's Q8 blocks from the norm.
+        const bool merged = inject == nullptr || (inject->type == Type::Q8_0 && inject->cols == down.cols &&
+                                                  inject->data == down.data + down.row_bytes() * down.rows);
+        const bool fused = down.type == Type::Q8_0 && up.type == Type::Q8_0 && merged &&
+                           (up.cols == 256 || up.cols == 320) && cfg.hc == 4;
+        kernels::hc_combine_norm(b.res, out, weights, norm, b.xn, E, cfg.hc, cfg.eps, stream, columns,
+                                 fused ? b.q8 : nullptr);
+        if (fused) {
+            kernels::mixer_down_q8(down.data, nullptr, down.rows, inject ? inject->rows : 0, down.cols, b.q8, b.xn,
+                                   b.lo, b.inject, 1.0f / static_cast<float>(cfg.hc), columns, stream);
+            kernels::mixer_up_q8(up.data, E, up.cols, b.lo, b.xn, b.mixed, b.q8, columns, stream);
+            return;
+        }
         if (inject)
-            matvec(*inject, b.xn, b.inject);
-        matvec(down, b.xn, b.lo);
-        kernels::silu_scale(b.lo, cfg.hc_rank, 1.0f / static_cast<float>(cfg.hc), stream);
-        matvec(up, b.lo, b.hc_gate);
-        kernels::hc_collapse(b.xn, b.hc_gate, b.mixed, b.q8, E, cfg.hc, stream);
+            matvec(*inject, b.xn, b.inject, false, columns);
+        matvec(down, b.xn, b.lo, false, columns);
+        kernels::silu_scale(b.lo, cfg.hc_rank, 1.0f / static_cast<float>(cfg.hc), stream, columns);
+        matvec(up, b.lo, b.hc_gate, false, columns);
+        kernels::hc_collapse(b.xn, b.hc_gate, b.mixed, b.q8, E, cfg.hc, stream, columns);
+    }
+
+    // Products of b.mixed (in b.q8 as the mixer quantized it) for `columns` slots: one launch when every format
+    // allows, each row bitwise its own product (gemv_q8_group).
+    void products(std::initializer_list<std::pair<const Matrix*, float*>> parts, int columns = 1) {
+        if (parts.size() <= 4 && std::all_of(parts.begin(), parts.end(),
+                                             [](const auto& p) { return kernels::gemv_q8_groups(p.first->type); })) {
+            kernels::Q8Part group[4];
+            int n = 0;
+            for (const auto& [m, y] : parts)
+                group[n++] = {m->type, m->data, m->rows, y};
+            kernels::gemv_q8_group(group, n, cfg.n_embd, b.q8, false, stream, columns);
+            return;
+        }
+        for (const auto& [m, y] : parts)
+            matvec(*m, b.mixed, y, true, columns);
     }
 
     void attention(const Layer& L, uint16_t* k_cache, uint16_t* v_cache, const int32_t* pos) {
         const int D = cfg.head_dim, H = cfg.n_head, HKV = cfg.n_head_kv;
-        matvec(L.wq, b.mixed, b.q, true);  // per head [q | gate]
-        matvec(L.wk, b.mixed, b.k, true);
-        matvec(L.wv, b.mixed, b.v, true);
+        products({{&L.wq, b.q}, {&L.wk, b.k}, {&L.wv, b.v}});  // q: per head [q | gate]
         kernels::qk_norm_rope_store(b.q, 2 * D, L.q_norm, b.k, L.k_norm, b.v, k_cache, v_cache, H, HKV, cfg.n_rot, pos,
                                     cfg.rope_base, cfg.eps, 1, stream, pos + kMaxColumns, trunk.mrope());
         // Rows 0 .. min(position, rows - 1) of the ring: every earlier position below kDraftWindow, the last
@@ -279,12 +329,32 @@ struct Draft::Impl {
 
     void experts(const Layer& L) {
         const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert;
-        matvec(L.router, b.mixed, b.router, true);
-        matvec(L.shared_gate_inp, b.mixed, b.shared_gate, true);
+        if (L.router.type == Type::BF16 && L.shared_gate_inp.type == Type::BF16) {  // one launch, bitwise the two
+            kernels::gemv_bf16_pair(L.router.data, L.router.rows, L.shared_gate_inp.data, L.shared_gate_inp.rows, E,
+                                    b.mixed, b.router, b.shared_gate, stream);
+        } else {
+            matvec(L.router, b.mixed, b.router, true);
+            matvec(L.shared_gate_inp, b.mixed, b.shared_gate, true);
+        }
         kernels::router_top_k(b.router, cfg.n_expert, K, b.ids, b.weights, stream);
         kernels::expert_table(
             b.ids, K, {w->gate_exps, w->up_exps, w->down_exps, L.gate_exps.slice_bytes, L.down_exps.slice_bytes},
             b.table, stream);
+        const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+        if (L.gate_exps.type == L.up_exps.type && L.shared_gate.type == L.shared_up.type && aligned(w->gate_exps) &&
+            aligned(w->up_exps) && aligned(w->down_exps) && L.gate_exps.slice_bytes % 16 == 0 &&
+            L.down_exps.slice_bytes % 16 == 0 && aligned(L.shared_gate.data) && aligned(L.shared_up.data) &&
+            aligned(L.shared_down.data) &&
+            kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type, E,
+                                        FF, cfg.n_ff_shared, K)) {  // two launches, bitwise the ones below
+            kernels::moe_gate_up(L.gate_exps.type, b.table, b.table + K, b.columns, b.rank, b.count, K, K, FF,
+                                 L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E, b.q8, b.hx, b.shared_h, 1,
+                                 stream);
+            kernels::quantize_q8(b.hx, int64_t{K} * FF, b.q8_h, stream);
+            kernels::moe_down(L.down_exps.type, b.table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data,
+                              E, FF, cfg.n_ff_shared, b.q8_h, b.shared_h, b.weights, b.shared_gate, b.out, 1, stream);
+            return;
+        }
         // the routed and the shared experts' gate and up read b.mixed as hc_collapse quantized it
         kernels::gemv_q8_experts(L.gate_exps.type, b.table, b.table + K, K, FF, E, b.q8, 0, b.hx, stream);
         matvec(L.shared_gate, b.mixed, b.shared_g, true);
@@ -296,7 +366,8 @@ struct Draft::Impl {
         kernels::moe_combine(b.y, b.weights, K, b.shared_y, b.shared_gate, b.out, E, stream);
     }
 
-    // S_s = fc_hidden(hnorm(x)_s) + fc_embedding(enorm(embedding of slot c)), into b.res.
+    // fc_hidden(hnorm(x)_s) into b.res and fc_embedding(enorm(embedding of slot c)) into b.e: the attention mixer
+    // adds b.e to every stream, so S_s = their sum.
     void input(const DraftVariant& dv, const float* x, int c) {
         const int E = cfg.n_embd, HCD = cfg.hc * E;
         kernels::rms_norm(b.embd + static_cast<size_t>(c) * E, E, w->enorm, 0, nullptr, 0, b.en, E, E, 1, cfg.eps,
@@ -307,7 +378,6 @@ struct Draft::Impl {
         else
             kernels::rms_norm(x, E, w->hnorm, E, nullptr, 0, b.n, E, E, cfg.hc, cfg.eps, stream);
         matvec(w->fc_hidden, b.n, b.res, false, cfg.hc);  // the hc streams as columns: fc_hidden is read once
-        kernels::hc_combine(b.res, b.e, b.zeros, E, cfg.hc, stream);  // weight 2 sigmoid(0) = 1 on every stream
     }
 
     // The KV-only passes of slots 0 .. n - 1, from H = the trunk's columns 0 .. n - 1: the input, the attention mixer,
@@ -328,21 +398,13 @@ struct Draft::Impl {
         for (int c = 0; c < n * cfg.hc; c += kMaxColumns)
             matvec(w->fc_hidden, b.n + static_cast<size_t>(c) * E, b.res + static_cast<size_t>(c) * E, false,
                    std::min(kMaxColumns, n * cfg.hc - c));
-        kernels::hc_combine(b.res, b.e, b.zeros, E, cfg.hc, stream, n);
-        kernels::rms_norm(b.res, E, L.hc_attn_norm, E, nullptr, 0, b.xn, E, E, cfg.hc, cfg.eps, stream, n);
-        matvec(L.hc_attn_down, b.xn, b.lo, false, n);
-        kernels::silu_scale(b.lo, cfg.hc_rank, 1.0f / static_cast<float>(cfg.hc), stream, n);
-        matvec(L.hc_attn_up, b.lo, b.hc_gate, false, n);
-        kernels::hc_collapse(b.xn, b.hc_gate, b.mixed, b.q8, E, cfg.hc, stream, n);
-        matvec(L.wk, b.mixed, b.k, true, n);
-        matvec(L.wv, b.mixed, b.v, true, n);
-        for (int c = 0; c < n; ++c) {
-            float* k = b.k + static_cast<size_t>(c) * KV;
-            kernels::rms_norm(k, D, L.k_norm, 0, nullptr, 0, k, D, D, HKV, cfg.eps, stream);
-            kernels::rope_neox(k, D, HKV, cfg.n_rot, b.pos + c, cfg.rope_base, stream, trunk.mrope());
-            kernels::store_kv(k, b.v + static_cast<size_t>(c) * KV, b.k_cache[static_cast<size_t>(variant)],
-                              b.v_cache[static_cast<size_t>(variant)], KV, b.pos + kMaxColumns + c, stream);
-        }
+        mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, nullptr, b.e, b.zeros, n);
+        products({{&L.wk, b.k}, {&L.wv, b.v}}, n);
+        for (int c = 0; c < n; ++c)  // one launch a slot (no q heads), as its ring row may wrap to row 0
+            kernels::qk_norm_rope_store(nullptr, 0, nullptr, b.k + static_cast<size_t>(c) * KV, L.k_norm,
+                                        b.v + static_cast<size_t>(c) * KV, b.k_cache[static_cast<size_t>(variant)],
+                                        b.v_cache[static_cast<size_t>(variant)], 0, HKV, cfg.n_rot, b.pos + c,
+                                        cfg.rope_base, cfg.eps, 1, stream, b.pos + kMaxColumns + c, trunk.mrope());
     }
 
     // The full pass of slot c from x (H, or the block's own state S' in b.res): the block, the head's mixer (b.res
@@ -351,13 +413,16 @@ struct Draft::Impl {
         const DraftVariant& dv = variants[static_cast<size_t>(variant)];
         const Layer& L = w->layer;
         input(dv, x, c);
-        mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, false);
+        mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, b.e, b.zeros);
         attention(L, b.k_cache[static_cast<size_t>(variant)], b.v_cache[static_cast<size_t>(variant)], b.pos + c);
-        mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, &L.hc_ffn_inject, true);
+        mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, &L.hc_ffn_inject, b.out, b.inject);
         experts(L);
-        mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, true);
+        mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
-        matvec(rows, b.mixed, b.logits, true);
+        if (dv.head_rows > 0 && planar)
+            kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream);
+        else
+            matvec(rows, b.mixed, b.logits, true);
         kernels::argmax(b.logits, rows.rows, b.scratch, b.best, stream);
         kernels::argmax_prob(b.logits, rows.rows, b.best, b.prob, stream);
         TORCH_CUDA_CHECK(

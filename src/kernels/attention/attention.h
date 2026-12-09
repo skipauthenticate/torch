@@ -63,11 +63,12 @@ void attention_decode(const float* q, const float* gate, int64_t q_stride, const
                       float scale, int max_ctx, int columns, cudaStream_t stream);
 
 // Attention over the cell lists of the sparse indexer (kernels/indexer/indexer.h), for the columns of a window or a
-// prefill batch (any count; scratch per column) whose K and V rows are already in the cache (qk_norm_rope_store):
-// column t attends to the cells of its list, as attention_decode
-// does to rows 0..*pos + t, in chunks of 128 cells merged in ascending order. For a list that is every position in
-// order the result is bitwise attention_decode's. Scratch: attention_cells_scratch_floats floats.
-int64_t attention_cells_scratch_floats(int heads, int columns);
+// prefill batch (any count) whose K and V rows are already in the cache (qk_norm_rope_store): column t attends to the
+// cells of its list, as attention_decode does to rows 0..*pos + t, in chunks of 128 cells merged in ascending order.
+// For a list that is every position in order the result is bitwise attention_decode's. A window splits each column's
+// chunks over blocks and merges them through scratch (attention_cells_scratch_floats floats, per column); more columns
+// than a window with 8 query heads per KV head take a whole column per block and need none.
+int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns);
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,
                             int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream);

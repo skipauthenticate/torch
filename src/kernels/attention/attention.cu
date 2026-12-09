@@ -55,31 +55,49 @@ __global__ void store_kv_kernel(const float* k, const float* v, uint16_t* k_cach
     v_cache[at] = __half_as_ushort(__float2half_rn(v[i]));
 }
 
-// One block per head, thread i owns element i of a 256-element head: q heads (blocks 0..heads-1), then k heads. The
-// steps and expressions are those of norm_kernel (RMS norm with weight, same block_sum), rope_kernel and
-// store_kv_kernel, so the results are bitwise those of the five launches.
+// A warp per head, 8 heads per block, lane l owning elements l + 32 j: each column's q heads, then its k heads. The
+// steps and expressions are those of norm_kernel (RMS norm with weight; block_sum's butterfly over each 32-element run,
+// then over the 8 run sums), rope_kernel and store_kv_kernel, so the results are bitwise those of the five launches.
+constexpr int kNormHeads = kThreads / kWarp;
+
 template <bool kMrope>
 __global__ void __launch_bounds__(kThreads)
     qk_norm_rope_store_kernel(float* q, int64_t q_stride, const float* q_weight, float* k, const float* k_weight,
                               const float* v, uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, int n_rot,
-                              const int32_t* pos, float base, float eps, const int32_t* cache_row, const Mrope* mrope) {
-    __shared__ float head[kHeadDim];
-    const int b = blockIdx.x, i = threadIdx.x, column = blockIdx.y;
+                              const int32_t* pos, float base, float eps, int columns, const int32_t* cache_row,
+                              const Mrope* mrope) {
+    constexpr int kRuns = kHeadDim / kWarp;
+    __shared__ float rotated[kNormHeads][kHeadDim];
+    const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
+    const int index = blockIdx.x * kNormHeads + warp, column = index / (heads + kv_heads),
+              b = index % (heads + kv_heads);
+    if (column >= columns)
+        return;
     const bool is_q = b < heads;
     float* x = is_q ? q + (int64_t{column} * heads + b) * q_stride : k + (column * kv_heads + b - heads) * kHeadDim;
     const float* w = is_q ? q_weight : k_weight;
-    float sum = 0.0f;
-    for (int e = i; e < kHeadDim; e += kThreads)
-        sum += x[e] * x[e];
-    sum = block_sum(sum);
+    float value[kRuns], sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRuns; ++j) {
+        value[j] = x[j * kWarp + lane];
+        float run = 0.0f;
+        run += value[j] * value[j];
+        run = warp_sum(run);
+        sum = lane == j ? run : sum;
+    }
+    sum = warp_sum(sum);
     const float scale = rsqrtf(sum / static_cast<float>(kHeadDim) + eps);
-    float value = x[i] * scale;
-    value = value * w[i];
-    head[i] = value;
-    __syncthreads();
+    float* const head = rotated[warp];
+#pragma unroll
+    for (int j = 0; j < kRuns; ++j) {
+        value[j] = value[j] * scale;
+        value[j] = value[j] * w[j * kWarp + lane];
+        head[j * kWarp + lane] = value[j];
+    }
+    __syncwarp();
     const int half_rot = n_rot / 2;
     const int row = *pos + column;
-    if (i < half_rot) {
+    for (int i = lane; i < half_rot; i += kWarp) {
         const float theta_scale = powf(base, -2.0f / static_cast<float>(n_rot));
         const int p = kMrope ? mrope_position(mrope, row, i) : row;
         const float theta = static_cast<float>(p) * powf(theta_scale, static_cast<float>(i));
@@ -88,13 +106,17 @@ __global__ void __launch_bounds__(kThreads)
         head[i] = x0 * c - x1 * s;
         head[i + half_rot] = x0 * s + x1 * c;
     }
-    __syncthreads();
-    x[i] = head[i];
-    if (!is_q) {
-        const int kv = b - heads;
-        const int64_t at = int64_t{cache_row ? *cache_row + column : row} * kv_heads * kHeadDim + kv * kHeadDim + i;
-        k_cache[at] = __half_as_ushort(__float2half_rn(head[i]));
-        v_cache[at] = __half_as_ushort(__float2half_rn(v[(column * kv_heads + kv) * kHeadDim + i]));
+    __syncwarp();
+    const int kv = b - heads;
+    const int64_t at = int64_t{cache_row ? *cache_row + column : row} * kv_heads * kHeadDim + kv * kHeadDim;
+#pragma unroll
+    for (int j = 0; j < kRuns; ++j) {
+        const int i = j * kWarp + lane;
+        x[i] = head[i];
+        if (!is_q) {
+            k_cache[at + i] = __half_as_ushort(__float2half_rn(head[i]));
+            v_cache[at + i] = __half_as_ushort(__float2half_rn(v[(column * kv_heads + kv) * kHeadDim + i]));
+        }
     }
 }
 
@@ -493,6 +515,358 @@ __global__ void __launch_bounds__(kChunkThreads, 2)
     }
 }
 
+// Attention over cell lists for wider launches than a window with 8 query heads per KV head: block (KV head, column t)
+// takes every 128-cell chunk of column t's list and merges them itself, so nothing goes through device memory and the
+// query is read once. The arithmetic is attention_cells_kernel's chunk by chunk, then attention_cells_combine_kernel's
+// merge, so the bits are those of the two passes: per query head, the 256-term dot in four pieces added
+// ((p0 + p1) + (p2 + p3)) times scale; the chunk maximum; exp(score - maximum) summed by 32 lanes, then a butterfly;
+// the weighted sum of V in four groups of 32 cells added ((g0 + g2) + (g1 + g3)); and the chunks merged in ascending
+// order. Only which threads do each step differs.
+//
+// Quad u (threads 4u .. 4u + 3) scores cells 4u .. 4u + 3 of a chunk for every query head, thread j of the quad the
+// piece j of attention_cells_kernel (dimensions (4i + j) * 8 .. + 7, i = 0..7), so each query read serves four cells;
+// its K reads run kColumnAhead segments ahead, across chunks. Lane l of warp w sums V over cells 32 (l / 8) .. + 31 of
+// a chunk for dimensions 64 w + 8 (l % 8) .. + 7 of every query head, its V reads kColumnAhead steps of four cells
+// ahead. Every chunk's weights stay in shared memory until the maximum over the chunks is known (80 KB: two blocks per
+// SM).
+constexpr int kColumnHeads = 8;  // query heads per KV head (Qwen4-35B-A3B)
+constexpr int kColumnThreads = 128;
+constexpr int kColumnSegments = kHeadDim / 32;  // 8-dimension segments of a piece; also 4-cell steps of a V group
+constexpr int kColumnRing = 4;                  // K or V reads held in registers: one in use, the rest in flight
+constexpr int kColumnAhead = kColumnRing - 1;
+constexpr size_t kColumnShared =  // query, weights, maxima, sums, merge scales, merged sums, blocks
+    sizeof(float) * (kColumnHeads * kHeadDim + kCellChunks * kColumnHeads * (kChunk + 3) + kColumnHeads) +
+    sizeof(int) * kIndexTopBlocks;
+
+// A 16-byte load issued where it stands: the compiler would otherwise move the K and V reads next to their use.
+__device__ __forceinline__ uint4 load_ahead(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void halves_to_floats(const uint4& raw, float* f) {
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float2 pair =
+            __half22float2(__halves2half2(__ushort_as_half(words[e] & 0xffff), __ushort_as_half(words[e] >> 16)));
+        f[2 * e] = pair.x, f[2 * e + 1] = pair.y;
+    }
+}
+
+__global__ void __launch_bounds__(kColumnThreads, 2)
+    attention_columns_kernel(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
+                             const uint16_t* v_cache, float* out, int kv_heads, float scale, IndexCells cells) {
+    constexpr int kG = kColumnHeads, kHalf = kG / 2, kQuarter = kG / 4, kRing = kColumnRing, kAhead = kColumnAhead;
+    const int kv = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid % kWarp, warp = tid / kWarp;
+    const int heads = kv_heads * kG;
+    // The query's reads go out first; nothing they wait for depends on them.
+    float staged[kG * kHeadDim / kColumnThreads];
+#pragma unroll
+    for (int k = 0; k < kG * kHeadDim / kColumnThreads; ++k) {
+        const int i = tid + k * kColumnThreads;
+        staged[k] = q[(int64_t{t} * heads + kv * kG + i / kHeadDim) * q_stride + i % kHeadDim];
+    }
+    const int nsel = cells.info[4 * t], tail = cells.info[4 * t + 1], ncells = cells.info[4 * t + 2];
+    const int chunks = (ncells - 1) / kChunk + 1;
+    extern __shared__ __align__(16) unsigned char dynamic[];
+    float* const query = reinterpret_cast<float*>(dynamic);  // [kG][256]
+    float* const weight = query + kG * kHeadDim;             // [chunks][kG][128]: scores, then exp(score - maximum)
+    float* const peak = weight + chunks * kG * kChunk;       // [chunks][kG]: the chunk maximum
+    float* const total = peak + chunks * kG;                 // [chunks][kG]: the sum of its weights
+    float* const merge = total + chunks * kG;                // [chunks][kG]: exp(chunk maximum - maximum)
+    float* const sum = merge + chunks * kG;                  // [kG]: the merged sum
+    int* const blocks = reinterpret_cast<int*>(sum + kG);    // the column's selected blocks
+    const int* list = cells.blocks + t * kIndexTopBlocks;    // where they are read from (shared memory once staged)
+    const uint32_t row_len = kv_heads * kHeadDim;            // halves; a cache is under 2^31 bytes
+    // Cells 4g .. 4g + 3 of the list are block g's four rows or four consecutive tail rows: cache rows first + 0..3,
+    // where a cell past the list reads the column's last row, or with no tail cells the last complete block's (it is
+    // never used). The block is read whether or not g is selected, so the read need not wait for the cell counts.
+    const int last_row = tail - 1 + max(ncells - kIndexPool * nsel, 0);
+    const auto group_rows = [&](const uint16_t* cache, int g, const uint16_t** rows) {
+        const int block = list[min(g, kIndexTopBlocks - 1)];
+        const int first = g < nsel ? block * kIndexPool : tail + kIndexPool * (g - nsel);
+#pragma unroll
+        for (int r = 0; r < kIndexPool; ++r)
+            rows[r] = cache + static_cast<uint32_t>(min(first + r, last_row)) * row_len;
+    };
+
+    // Scores and softmax of every chunk. The quad reads each of its cells' K rows together (64 contiguous bytes per
+    // segment); its pieces then add up in thread j for cell 4u + j.
+    const int quad = tid / 4, piece = tid % 4;
+    // The quad's K rows of chunk c and of the next chunk (the same rows when there is none), read kAhead segments
+    // ahead; the segment loop is unrolled only kRing deep to keep the kernel's code small.
+    const uint4* key[2][4];
+    const auto key_rows = [&](int slot, int c) {
+        const uint16_t* rows[kIndexPool];
+        group_rows(k_cache + kv * kHeadDim + piece * 8, c * (kChunk / kIndexPool) + quad, rows);
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            key[slot][s] = reinterpret_cast<const uint4*>(rows[s]);
+    };
+    uint4 keys[kRing][4];
+    const auto fetch_keys = [&](int slot, int segment) {  // piece j of segment i is uint4 4i + j; 8.. the next chunk's
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            keys[slot][s] = load_ahead(segment < kColumnSegments ? key[0][s] + 4 * segment
+                                                                 : key[1][s] + 4 * (segment - kColumnSegments));
+    };
+    // Chunk c's softmax (its scores written and synced): warp w takes heads w and w + 4 side by side; lane l cells
+    // l, l + 32, ...
+    const auto softmax = [&](int c, int n) {
+        float* const w = weight + c * kG * kChunk;
+        float m[2] = {-INFINITY, -INFINITY}, e[2] = {0.0f, 0.0f};
+        for (int p = lane; p < n; p += kWarp)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                m[h] = fmaxf(m[h], w[(warp + 4 * h) * kChunk + p]);
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            m[h] = warp_max(m[h]);
+        for (int p = lane; p < n; p += kWarp)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float* const x = &w[(warp + 4 * h) * kChunk + p];
+                *x = expf(*x - m[h]);
+                e[h] += *x;
+            }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            e[h] = warp_sum(e[h]);
+            if (lane == 0)
+                peak[c * kG + warp + 4 * h] = m[h], total[c * kG + warp + 4 * h] = e[h];
+        }
+    };
+    // The quads score the chunks; a last chunk of at most 32 cells is scored cell by cell instead (below).
+    const int n_last = ncells - (chunks - 1) * kChunk;
+    const int scored = n_last <= kChunk / 4 ? chunks - 1 : chunks;
+    // The first K reads go out before the query and the list are stored.
+    key_rows(0, 0);
+    key_rows(1, min(1, chunks - 1));
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i)
+        fetch_keys(i, i);
+#pragma unroll
+    for (int k = 0; k < kG * kHeadDim / kColumnThreads; ++k)
+        query[tid + k * kColumnThreads] = staged[k];
+    for (int i = tid; i < nsel; i += kColumnThreads)
+        blocks[i] = list[i];
+    __syncthreads();
+    list = blocks;
+    for (int c = 0; c < scored; ++c) {
+        const int n = min(kChunk, ncells - c * kChunk);
+        float dot[4][kG];
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+#pragma unroll
+            for (int g = 0; g < kG; ++g)
+                dot[s][g] = 0.0f;
+#pragma unroll 1
+        for (int i0 = 0; i0 < kColumnSegments; i0 += kRing) {
+            {  // among the scores, head warp + 4 (i0 / kRing) of the softmax of the chunk before (a whole one)
+                const int g = warp + kColumnThreads / kWarp * (i0 / kRing);
+                const bool valid = c > 0;
+                float* const wg = weight + ((c - 1) * kG + g) * kChunk + lane;
+                float x[kChunk / kWarp], m = -INFINITY, e = 0.0f;
+#pragma unroll
+                for (int p = 0; p < kChunk / kWarp; ++p)
+                    x[p] = valid ? wg[kWarp * p] : 0.0f, m = fmaxf(m, x[p]);
+                m = warp_max(m);
+#pragma unroll
+                for (int p = 0; p < kChunk / kWarp; ++p) {
+                    x[p] = expf(x[p] - m);
+                    if (valid)
+                        wg[kWarp * p] = x[p];
+                    e += x[p];
+                }
+                e = warp_sum(e);
+                if (valid && lane == 0)
+                    peak[(c - 1) * kG + g] = m, total[(c - 1) * kG + g] = e;
+            }
+#pragma unroll
+            for (int j = 0; j < kRing; ++j) {
+                const int i = i0 + j;
+                fetch_keys((j + kAhead) % kRing, i + kAhead);
+                float k[4][8];
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                    halves_to_floats(keys[j][s], k[s]);
+#pragma unroll
+                for (int g = 0; g < kG; ++g) {
+                    const float4* qv = reinterpret_cast<const float4*>(&query[g * kHeadDim + (i * 4 + piece) * 8]);
+                    const float4 q0 = qv[0], q1 = qv[1];
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        dot[s][g] = __fadd_rn(
+                            dot[s][g],
+                            __fmaf_rn(q0.w, k[s][3],
+                                      __fmaf_rn(q0.z, k[s][2], __fmaf_rn(q0.x, k[s][0], __fmul_rn(q0.y, k[s][1])))));
+                        dot[s][g] = __fadd_rn(
+                            dot[s][g],
+                            __fmaf_rn(q1.w, k[s][7],
+                                      __fmaf_rn(q1.z, k[s][6], __fmaf_rn(q1.x, k[s][4], __fmul_rn(q1.y, k[s][5])))));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            key[0][s] = key[1][s];
+        key_rows(1, min(c + 2, chunks - 1));
+        float* const w = weight + c * kG * kChunk;
+        // pieces j and j ^ 1 add for cells j & 1 and (j & 1) + 2, then the two pairs for cell j
+        const bool odd = piece & 1, upper = piece & 2;
+#pragma unroll
+        for (int g = 0; g < kG; ++g) {
+            const float lo =
+                __fadd_rn(odd ? dot[1][g] : dot[0][g], __shfl_xor_sync(0xffffffffu, odd ? dot[0][g] : dot[1][g], 1));
+            const float hi =
+                __fadd_rn(odd ? dot[3][g] : dot[2][g], __shfl_xor_sync(0xffffffffu, odd ? dot[2][g] : dot[3][g], 1));
+            const float d = __fadd_rn(upper ? hi : lo, __shfl_xor_sync(0xffffffffu, upper ? lo : hi, 2));
+            if (4 * quad + piece < n)
+                w[g * kChunk + 4 * quad + piece] = __fmul_rn(d, scale);
+        }
+        __syncthreads();  // the softmax reads every quad's scores
+    }
+    // Weighted sums of V. Lane l sums cell group l / 8 of a chunk; the four groups of a lane's dimensions then add up
+    // through two shuffles that halve the heads each lane keeps, so slot h of group k holds query head head_of(h, k)
+    // and slots 0 .. kG / 4 - 1 end with the lane's merged heads.
+    const int group = lane / 8, dim = kHeadDim / 4 * warp + 8 * (lane % 8);
+    int head_of[kG];
+#pragma unroll
+    for (int h = 0; h < kG; ++h)
+        head_of[h] =
+            ((h < kHalf) == (group < 2) ? 0 : kHalf) + (group & 1 ? (h % kHalf + kQuarter) % kHalf : h % kHalf);
+    uint4 values[kRing][4];
+    const auto fetch_values = [&](int slot, int c, int step) {
+        const uint16_t* rows[kIndexPool];
+        group_rows(v_cache + kv * kHeadDim + dim, c * (kChunk / kIndexPool) + kChunk / 16 * group + step, rows);
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            values[slot][r] = load_ahead(rows[r]);
+    };
+    // The first V reads and the gates' sigmoids go before the last scores, softmax and merge statistics.
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i)
+        fetch_values(i, 0, i);
+    float gates[kQuarter][8];
+#pragma unroll
+    for (int h = 0; h < kQuarter; ++h)
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            gates[h][i] = sigmoid(gate[(int64_t{t} * heads + kv * kG + head_of[h]) * q_stride + dim + i]);
+    if (scored < chunks) {
+        if (scored > 0)
+            softmax(scored - 1, kChunk);  // the chunk before's, which runs among the next chunk's scores otherwise
+        // Warp w scores cells w, w + 4, ... of the last chunk; thread 4g + j of a warp takes head g and piece j, with
+        // the quad's expressions.
+        const int c = scored, j = tid % 4, g = tid / 4 % kG;
+        for (int r = warp; r < n_last; r += kColumnThreads / kWarp) {
+            const uint16_t* rows[kIndexPool];
+            group_rows(k_cache + kv * kHeadDim + j * 8, c * (kChunk / kIndexPool) + r / kIndexPool, rows);
+            const uint4* const row = reinterpret_cast<const uint4*>(rows[r % kIndexPool]);
+            float d = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kColumnSegments; ++i) {
+                float k[8];
+                halves_to_floats(row[4 * i], k);
+                const float4* qv = reinterpret_cast<const float4*>(&query[g * kHeadDim + (i * 4 + j) * 8]);
+                const float4 q0 = qv[0], q1 = qv[1];
+                d = __fadd_rn(
+                    d, __fmaf_rn(q0.w, k[3], __fmaf_rn(q0.z, k[2], __fmaf_rn(q0.x, k[0], __fmul_rn(q0.y, k[1])))));
+                d = __fadd_rn(
+                    d, __fmaf_rn(q1.w, k[7], __fmaf_rn(q1.z, k[6], __fmaf_rn(q1.x, k[4], __fmul_rn(q1.y, k[5])))));
+            }
+            d = __fadd_rn(d, __shfl_xor_sync(0xffffffffu, d, 1));
+            d = __fadd_rn(d, __shfl_xor_sync(0xffffffffu, d, 2));
+            if (j == 0)
+                weight[(c * kG + g) * kChunk + r] = __fmul_rn(d, scale);
+        }
+        __syncthreads();
+    }
+    softmax(chunks - 1, n_last);
+    __syncthreads();
+    if (tid < kG) {  // attention_cells_combine_kernel's merge of the chunk statistics
+        float m = -INFINITY;
+        for (int c = 0; c < chunks; ++c)
+            m = fmaxf(m, peak[c * kG + tid]);
+        float s = 0.0f;
+        for (int c = 0; c < chunks; ++c) {
+            const float e = expf(peak[c * kG + tid] - m);
+            merge[c * kG + tid] = e;
+            s = __fmaf_rn(total[c * kG + tid], e, s);
+        }
+        sum[tid] = s;
+    }
+    __syncthreads();
+
+    float merged[kQuarter][8] = {};
+    for (int c = 0; c < chunks; ++c) {
+        const int n = min(kChunk, ncells - c * kChunk);
+        const int count = min(max(n - kChunk / 4 * group, 0), kChunk / 4), busy = min(n, kChunk / 4);
+        const int c_next = min(c + 1, chunks - 1);  // the steps read ahead past the last chunk reread it
+        const float* const w = weight + c * kG * kChunk + kChunk / 4 * group;
+        float acc[kG][8] = {};
+#pragma unroll 1
+        for (int m0 = 0; m0 < kColumnSegments; m0 += kRing) {
+            const float* wh[kG];  // this iteration's weights of each slot's head
+#pragma unroll
+            for (int h = 0; h < kG; ++h)
+                wh[h] = w + head_of[h] * kChunk + 4 * m0;
+#pragma unroll
+            for (int j = 0; j < kRing; ++j) {
+                const int m = m0 + j, ahead = m + kAhead;
+                fetch_values((j + kAhead) % kRing, ahead < kColumnSegments ? c : c_next, ahead % kColumnSegments);
+                if (4 * m >= busy)
+                    continue;  // the whole warp is past its cells
+                float v[4][8];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    halves_to_floats(values[j][r], v[r]);
+#pragma unroll
+                for (int h = 0; h < kG; ++h) {
+                    const float4 w4 = *reinterpret_cast<const float4*>(wh[h] + 4 * j);
+                    const float ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        if (4 * m + r < count)
+#pragma unroll
+                            for (int e = 0; e < 8; ++e)
+                                acc[h][e] = __fmaf_rn(ws[r], v[r][e], acc[h][e]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < kHalf; ++h)
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                acc[h][e] = __fadd_rn(acc[h][e], __shfl_xor_sync(0xffffffffu, acc[h + kHalf][e], 16));
+#pragma unroll
+        for (int h = 0; h < kQuarter; ++h)
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                acc[h][e] = __fadd_rn(acc[h][e], __shfl_xor_sync(0xffffffffu, acc[h + kQuarter][e], 8));
+#pragma unroll
+        for (int h = 0; h < kQuarter; ++h) {
+            const float e = merge[c * kG + head_of[h]];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                merged[h][i] = __fmaf_rn(acc[h][i], e, merged[h][i]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < kQuarter; ++h) {
+        const int64_t head = int64_t{t} * heads + kv * kG + head_of[h];
+        float r[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            r[i] = __fmul_rn(__fdiv_rn(merged[h][i], sum[head_of[h]]), gates[h][i]);
+        *reinterpret_cast<float4*>(out + head * kHeadDim + dim) = make_float4(r[0], r[1], r[2], r[3]);
+        *reinterpret_cast<float4*>(out + head * kHeadDim + dim + 4) = make_float4(r[4], r[5], r[6], r[7]);
+    }
+}
+
 // Pass 2 over cell lists: block (h, t) merges the chunks of query head h of column t, as attention_combine_kernel.
 __global__ void __launch_bounds__(kThreads)
     attention_cells_combine_kernel(const float* gate, int64_t q_stride, const float* scratch, float* out, int heads,
@@ -575,16 +949,18 @@ void qk_norm_rope_store(float* q, int64_t q_stride, const float* q_weight, float
                         const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
                         const int32_t* cache_row, const Mrope* mrope) {
     const auto kernel = mrope ? qk_norm_rope_store_kernel<true> : qk_norm_rope_store_kernel<false>;
-    kernel<<<dim3(heads + kv_heads, columns), kThreads, 0, stream>>>(q, q_stride, q_weight, k, k_weight, v, k_cache,
-                                                                     v_cache, heads, kv_heads, n_rot, pos, base, eps,
-                                                                     cache_row, mrope);
+    const int blocks = static_cast<int>((int64_t{columns} * (heads + kv_heads) + kNormHeads - 1) / kNormHeads);
+    kernel<<<blocks, kThreads, 0, stream>>>(q, q_stride, q_weight, k, k_weight, v, k_cache, v_cache, heads, kv_heads,
+                                            n_rot, pos, base, eps, columns, cache_row, mrope);
 }
 
 int64_t attention_scratch_floats(int heads, int max_ctx, int columns) {
     return int64_t{heads} * columns * chunk_count(max_ctx) * (kHeadDim + 2);
 }
 
-int64_t attention_cells_scratch_floats(int heads, int columns) {
+int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns) {
+    if (columns > kMaxColumns && heads == kv_heads * kColumnHeads)
+        columns = kMaxColumns;  // attention_columns_kernel's launches need none; a window of the same buffers does
     return int64_t{heads} * columns * kCellChunks * (kHeadDim + 2);
 }
 
@@ -593,6 +969,13 @@ void attention_decode_cells(const float* q, const float* gate, int64_t q_stride,
                             int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream) {
     if (columns < 1 || columns > 65535)
         throw Error("attention_decode_cells takes 1 to 65,535 columns.");
+    if (columns > kMaxColumns && heads == kv_heads * kColumnHeads) {  // a whole column per block (prefill batches)
+        TORCH_CUDA_CHECK(cudaFuncSetAttribute(attention_columns_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              static_cast<int>(kColumnShared)));
+        attention_columns_kernel<<<dim3(kv_heads, columns), kColumnThreads, kColumnShared, stream>>>(
+            q, gate, q_stride, k_cache, v_cache, out, kv_heads, scale, cells);
+        return;
+    }
     with_group(heads, kv_heads, "attention_decode_cells", [&]<int kG>() {
         constexpr size_t kShared = (2 * kG * kHeadDim + kG * kChunk) * sizeof(float);
         attention_cells_kernel<kG><<<dim3(kv_heads, columns, kCellChunks), kChunkThreads, kShared, stream>>>(

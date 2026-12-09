@@ -1,7 +1,9 @@
 // Parity of the sparse attention indexer (src/kernels/indexer) with a CPU reference: pooling (against a double
 // reference within one F16 step), scoring and selection (exactly, ties included), the 2,051 / 2,052 boundary, the
 // query's own block, window columns at every offset, and attention over cell lists (bitwise the dense kernel when
-// every position is a cell). A prefill chunk in batches equals the same tokens fed in windows of 8, bit for bit.
+// every position is a cell). A prefill chunk in batches equals the same tokens fed in windows of 8, bit for bit, with
+// both models' grouped-query layouts (24 or 16 query heads, 2 KV heads; with 16, a batch wider than a window takes
+// whole columns per block).
 #include "kernels/indexer/indexer.h"
 
 #include <algorithm>
@@ -306,7 +308,7 @@ void check_attention(int p, int columns, int rows, bool sparse, uint32_t seed) {
     DeviceBuffer<uint16_t> dkc(kc), dvc(vc), dpooled(pooled);
     DeviceBuffer<float> dqg(qg), diq(iq), dscores(static_cast<size_t>(index_score_floats(rows, columns))),
         out_cells(static_cast<size_t>(columns) * kHeads * kD),
-        cells_scratch(static_cast<size_t>(attention_cells_scratch_floats(kHeads, columns)));
+        cells_scratch(static_cast<size_t>(attention_cells_scratch_floats(kHeads, kKv, columns)));
     DeviceBuffer<int32_t> dpos(std::vector<int32_t>{p}), blocks(static_cast<size_t>(columns) * kIndexTopBlocks),
         info(static_cast<size_t>(columns) * 4);
     const IndexCells cells{blocks.get(), info.get()};
@@ -371,10 +373,12 @@ void check_attention(int p, int columns, int rows, bool sparse, uint32_t seed) {
 
 }  // namespace
 
-// An attention layer over a prefill chunk of n tokens at positions s .. s + n - 1, in batches of b columns, against
-// the same tokens fed in windows of 8: attention outputs, cell lists, K/V rows, pooled keys and the ring, bit for bit.
-void check_chunk(int s, int n, int b, int rows, uint32_t seed) {
-    constexpr int kHeads = 24, kKv = 2, kD = 256, kRow = kKv * kD, kQ = kHeads * 2 * kD, kOut = kHeads * kD;
+// An attention layer of `heads` query heads over a prefill chunk of n tokens at positions s .. s + n - 1, in batches of
+// b columns, against the same tokens fed in windows of 8: attention outputs, cell lists, K/V rows, pooled keys and the
+// ring, bit for bit.
+void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
+    constexpr int kKv = 2, kD = 256, kRow = kKv * kD;
+    const int kHeads = heads, kQ = kHeads * 2 * kD, kOut = kHeads * kD;
     const int max_blocks = rows / 4, nn = n;
     const float scale = 1.0f / 16.0f, base = 1e7f, eps = 1e-6f;
     const auto floats = [&](size_t count, float lo, float hi) { return test::random_floats(count, lo, hi, ++seed); };
@@ -410,7 +414,7 @@ void check_chunk(int s, int n, int b, int rows, uint32_t seed) {
         DeviceBuffer<uint16_t> dkc(kc), dvc(vc), dpooled(pooled), dring(ring), draw(static_cast<size_t>(nn) * 128);
         const int width = chunk ? b : kMaxColumns;
         DeviceBuffer<float> dscores(static_cast<size_t>(index_score_floats(rows, width))),
-            dscratch(static_cast<size_t>(attention_cells_scratch_floats(kHeads, width)));
+            dscratch(static_cast<size_t>(attention_cells_scratch_floats(kHeads, kKv, width)));
         DeviceBuffer<int32_t> blocks(static_cast<size_t>(width) * kIndexTopBlocks),
             info(static_cast<size_t>(width) * 4);
         const IndexCells cells{blocks.get(), info.get()};
@@ -474,8 +478,8 @@ void check_chunk(int s, int n, int b, int rows, uint32_t seed) {
             first(w.blocks, c.blocks, kIndexTopBlocks), first(w.info, c.info, 4));
     }
     std::printf("%-62s %s\n",
-                ("chunk of " + std::to_string(nn) + " at " + std::to_string(s) + ", batches of " + std::to_string(b) +
-                 ": bitwise windows of 8")
+                (std::to_string(heads) + " heads, chunk of " + std::to_string(nn) + " at " + std::to_string(s) +
+                 ", batches of " + std::to_string(b) + ": bitwise windows of 8")
                     .c_str(),
                 same ? "ok" : "FAIL");
 }
@@ -501,16 +505,17 @@ int main() {
             for (int columns : {1, 8})
                 check_attention(p, columns, 4096, p + columns > 2051, static_cast<uint32_t>(++seed));
         // prefill chunks: the start, across 2,051 / 2,052, at every offset in a 4-token block, one column, big batches
-        for (const auto& [s, n, b] : std::vector<std::array<int, 3>>{{0, 37, 16},
-                                                                     {0, 300, 128},
-                                                                     {2000, 100, 64},
-                                                                     {2049, 13, 8},
-                                                                     {2002, 70, 33},
-                                                                     {3003, 64, 64},
-                                                                     {4093, 300, 128},
-                                                                     {5000, 1, 1},
-                                                                     {5000, 2048, 128}})
-            check_chunk(s, n, b, 8192, static_cast<uint32_t>(++seed));
+        for (const int heads : {24, 16})
+            for (const auto& [s, n, b] : std::vector<std::array<int, 3>>{{0, 37, 16},
+                                                                         {0, 300, 128},
+                                                                         {2000, 100, 64},
+                                                                         {2049, 13, 8},
+                                                                         {2002, 70, 33},
+                                                                         {3003, 64, 64},
+                                                                         {4093, 300, 128},
+                                                                         {5000, 1, 1},
+                                                                         {5000, 2048, 128}})
+                check_chunk(heads, s, n, b, 8192, static_cast<uint32_t>(++seed));
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "indexer_test: %s\n", e.what());

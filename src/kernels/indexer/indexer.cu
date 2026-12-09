@@ -7,7 +7,6 @@ namespace torch::kernels {
 namespace {
 
 constexpr int kThreads = kIndexDim;  // one thread per dimension in the prepare and pool kernels
-constexpr int kSelectThreads = 1024;
 
 __device__ __forceinline__ float f16_load(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
@@ -158,15 +157,16 @@ __global__ void __launch_bounds__(128) index_score_columns_kernel(const float* q
 
 constexpr int kScoreSmall = 2;
 
-// Wider windows: scores in tiles of kScoreTile blocks, as many blocks as fit on the SMs at once looping over the tiles
-// (each key read once for all columns). Lane t * 4 + h of
-// every warp keeps query head h of column t in registers; warp w scores blocks 4w .. 4w + 3 of a tile, four dot
+// Wider windows and chunks: scores in tiles of kScoreTile blocks, as many blocks as fit on the SMs at once looping over
+// the tiles (each key read once for all columns), blockIdx.y taking columns 8y .. 8y + 7. Lane t * 4 + h of
+// every warp keeps query head h of column t in registers; warp w scores blocks 8w .. 8w + 7 of a tile, eight dot
 // products at once, against the tile's keys staged as F32 in shared memory (the next tile's keys load while this one is
 // scored). Each dot is the sequential fmaf over the 128 dimensions and the four head lanes of a column add in head
 // order through shuffles, so every score is the one-thread-per-(block, column) expression bit for bit. Lanes of columns
 // past `columns` idle.
 constexpr int kScoreWarps = 4;
-constexpr int kScoreTile = 4 * kScoreWarps;
+constexpr int kScoreKeys = 8;  // blocks a warp scores per tile: independent dot products in flight
+constexpr int kScoreTile = kScoreKeys * kScoreWarps;
 constexpr int kKeyStride = kIndexDim + 4;                                       // floats per staged key row
 constexpr int kTileLoads = kScoreTile * kIndexDim / 8 / (kScoreWarps * kWarp);  // 16-byte loads per thread per tile
 static_assert(kIndexHeads * kMaxColumns == kWarp, "a warp's lanes are the (column, head) pairs");
@@ -176,6 +176,9 @@ __global__ void __launch_bounds__(kScoreWarps* kWarp)
     index_score_kernel(const float* q, const uint16_t* pooled, float* scores, const int32_t* pos, int max_blocks,
                        int columns) {
     __shared__ __align__(16) float keys[2][kScoreTile * kKeyStride];
+    const int group = static_cast<int>(blockIdx.y) * kMaxColumns;  // the launch's columns group .. group + 7
+    q += int64_t{group} * kIndexHeads * kIndexDim, scores += int64_t{group} * max_blocks, pos += group;
+    columns = min(kMaxColumns, columns - group);
     const int p = *pos;
     const int last_visible = (p + columns) / kIndexPool;  // the last column's visible blocks
     if (last_visible <= kIndexTopBlocks)
@@ -226,12 +229,12 @@ __global__ void __launch_bounds__(kScoreWarps* kWarp)
             load(next);   // in flight while this tile is scored
         __syncthreads();  // this tile's keys are staged
         const float* tile = keys[buffer];
-        float dot[4] = {};
+        float dot[kScoreKeys] = {};
 #pragma unroll
         for (int d = 0; d < kIndexDim; d += 4) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float4 key = *reinterpret_cast<const float4*>(&tile[(4 * warp + k) * kKeyStride + d]);
+            for (int k = 0; k < kScoreKeys; ++k) {
+                const float4 key = *reinterpret_cast<const float4*>(&tile[(kScoreKeys * warp + k) * kKeyStride + d]);
                 dot[k] = __fmaf_rn(query[d], key.x, dot[k]);
                 dot[k] = __fmaf_rn(query[d + 1], key.y, dot[k]);
                 dot[k] = __fmaf_rn(query[d + 2], key.z, dot[k]);
@@ -239,12 +242,12 @@ __global__ void __launch_bounds__(kScoreWarps* kWarp)
             }
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kScoreKeys; ++k) {
             const float r = __fmul_rn(fmaxf(dot[k], 0.0f), weight);
             const int base = lane - h;  // head 0's lane of this column
             const float r0 = __shfl_sync(0xffffffffu, r, base), r1 = __shfl_sync(0xffffffffu, r, base + 1);
             const float r2 = __shfl_sync(0xffffffffu, r, base + 2), r3 = __shfl_sync(0xffffffffu, r, base + 3);
-            const int block = first + 4 * warp + k;
+            const int block = first + kScoreKeys * warp + k;
             if (active && h == 0 && visible > kIndexTopBlocks && block < visible) {
                 float score = 0.0f;
                 score = __fadd_rn(score, r0), score = __fadd_rn(score, r1);
@@ -257,11 +260,11 @@ __global__ void __launch_bounds__(kScoreWarps* kWarp)
     }
 }
 
-static_assert(kSelectThreads == kWarp * kWarp, "block_scan scans the warp totals in one warp");
-
-// Exclusive prefix sum of one int per thread over the block (integer sums, so any order gives the same result), and the
-// block's total in *total when given; `buffer` holds kWarp ints.
+// Exclusive prefix sum of one int per thread over a block of kN threads (integer sums, so any order gives the same
+// result), and the block's total in *total when given; `buffer` holds kWarp ints.
+template <int kN>
 __device__ int block_scan(int* buffer, int value, int* total = nullptr) {
+    static_assert(kN % kWarp == 0 && kN <= kWarp * kWarp, "one warp scans the warp totals");
     const int lane = threadIdx.x % kWarp, warp = threadIdx.x / kWarp;
     int inclusive = value;
     for (int offset = 1; offset < kWarp; offset <<= 1) {
@@ -273,7 +276,7 @@ __device__ int block_scan(int* buffer, int value, int* total = nullptr) {
         buffer[warp] = inclusive;
     __syncthreads();
     if (warp == 0) {
-        int total = buffer[lane];
+        int total = lane < kN / kWarp ? buffer[lane] : 0;
         for (int offset = 1; offset < kWarp; offset <<= 1) {
             const int other = __shfl_up_sync(0xffffffffu, total, offset);
             if (lane >= offset)
@@ -284,15 +287,17 @@ __device__ int block_scan(int* buffer, int value, int* total = nullptr) {
     __syncthreads();
     const int before = inclusive - value + (warp > 0 ? buffer[warp - 1] : 0);
     if (total)
-        *total = buffer[kWarp - 1];
+        *total = buffer[kN / kWarp - 1];
     __syncthreads();  // the next call reuses the buffer
     return before;
 }
 
 // Block t: column t's cell list. The radix passes count a warp's equal bytes with one shared atomic (scores share their
 // top bytes, so per-key atomics would queue on a few bins); the compaction then gives each thread a run of consecutive
-// blocks per chunk, so selected blocks come out in ascending order after one scan per chunk.
-__global__ void __launch_bounds__(kSelectThreads)
+// blocks per chunk, so selected blocks come out in ascending order after one scan per chunk. kN threads: 1,024 keep a
+// window's few columns short at long contexts, 256 let a chunk's batch of columns run at once.
+template <int kN>
+__global__ void __launch_bounds__(kN)
     index_select_kernel(const float* scores, IndexCells cells, const int32_t* pos, int max_blocks) {
     __shared__ unsigned bins[256];
     __shared__ int scan[kWarp];
@@ -307,7 +312,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         cells.info[4 * t + 2] = kIndexPool * nsel + (n - kIndexPool * visible);
     }
     if (visible <= kIndexTopBlocks) {
-        for (int i = tid; i < visible; i += kSelectThreads)
+        for (int i = tid; i < visible; i += kN)
             out[i] = i;
         return;
     }
@@ -316,21 +321,20 @@ __global__ void __launch_bounds__(kSelectThreads)
     if (tid == 0)
         prefix = 0, remaining = kIndexTopBlocks;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += kSelectThreads)
+        for (int i = tid; i < 256; i += kN)
             bins[i] = 0;
         __syncthreads();
-        const unsigned high = shift == 24 ? 0u : prefix;                  // the bytes already fixed
-        for (int base = 0; base < visible; base += 4 * kSelectThreads) {  // every lane of a warp runs every round
+        const unsigned high = shift == 24 ? 0u : prefix;      // the bytes already fixed
+        for (int base = 0; base < visible; base += 4 * kN) {  // every lane of a warp runs every round
             unsigned k[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {  // the four loads first, so they overlap
-                const int b = base + tid + j * kSelectThreads;
+                const int b = base + tid + j * kN;
                 k[j] = b < visible ? key[b] : 0u;
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const bool counted =
-                    base + tid + j * kSelectThreads < visible && (shift == 24 || (k[j] >> (shift + 8)) == high);
+                const bool counted = base + tid + j * kN < visible && (shift == 24 || (k[j] >> (shift + 8)) == high);
                 const unsigned bin = counted ? (k[j] >> shift) & 255u : 256u;
                 const unsigned peers = __match_any_sync(0xffffffffu, bin);
                 if (counted && __ffs(peers) - 1 == tid % kWarp)
@@ -341,7 +345,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         // Thread i counts bin 255 - i; the bin holding the wanted key is the one where the keys above it fall short of
         // `want` and the keys up to it reach it.
         const int want = static_cast<int>(remaining), count = tid < 256 ? static_cast<int>(bins[255 - tid]) : 0;
-        const int above = block_scan(scan, count);
+        const int above = block_scan<kN>(scan, count);
         if (tid < 256 && above < want && above + count >= want) {
             remaining = static_cast<unsigned>(want - above);  // how many of this byte's keys are still wanted
             prefix = (shift == 24 ? 0u : prefix << 8) | static_cast<unsigned>(255 - tid);
@@ -352,15 +356,15 @@ __global__ void __launch_bounds__(kSelectThreads)
     const int quota = static_cast<int>(remaining);
     int written = 0, ties = 0;  // over the chunks so far, the same in every thread
     // consecutive blocks per thread in a chunk: as few as cover the blocks in one chunk, at most 16
-    const int run = min(16, (visible + kSelectThreads - 1) / kSelectThreads);
-    for (int base = 0; base < visible; base += run * kSelectThreads) {
+    const int run = min(16, (visible + kN - 1) / kN);
+    for (int base = 0; base < visible; base += run * kN) {
         const int first = base + tid * run, last = min(first + run, visible);
         int above = 0, tie = 0;
         for (int b = first; b < last; ++b)
             above += key[b] > threshold, tie += key[b] == threshold;
         // one scan of both counts: keys above the threshold in the low 16 bits, ties in the high ones
         int total = 0;
-        const int before = block_scan(scan, above | tie << 16, &total);
+        const int before = block_scan<kN>(scan, above | tie << 16, &total);
         const int ties_left = max(quota - ties, 0);  // ties still kept, first come
         int above_before = before & 0xffff, ties_before = before >> 16;
         for (int b = first; b < last; ++b) {
@@ -422,26 +426,25 @@ void index_score(const float* q, const uint16_t* pooled, float* scores, const in
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, index_score_kernel, kScoreWarps * kWarp, 0);
         return sms * std::max(per_sm, 1);
     }();
-    // a chunk's columns in groups of kMaxColumns (a warp's lanes are 8 columns' 4 heads); both kernels give the same
-    // bits
-    for (int g = 0; g < columns; g += kMaxColumns) {
-        const int n = std::min(kMaxColumns, columns - g);
-        const float* const qg = q + int64_t{g} * kIndexHeads * kIndexDim;
-        float* const sg = scores + int64_t{g} * max_blocks;
-        if (n <= kScoreSmall) {
-            index_score_columns_kernel<<<dim3((max_blocks + 127) / 128, n), 128, 0, stream>>>(qg, pooled, sg, pos + g,
-                                                                                              max_blocks);
-        } else {
-            const int tiles = (max_blocks + kScoreTile - 1) / kScoreTile;
-            index_score_kernel<<<std::min(tiles, resident), kScoreWarps * kWarp, 0, stream>>>(qg, pooled, sg, pos + g,
-                                                                                              max_blocks, n);
-        }
+    if (columns <= kScoreSmall) {
+        index_score_columns_kernel<<<dim3((max_blocks + 127) / 128, columns), 128, 0, stream>>>(q, pooled, scores, pos,
+                                                                                                max_blocks);
+        return;
     }
+    // one launch for a chunk's columns in groups of kMaxColumns (a warp's lanes are 8 columns' 4 heads), the blocks
+    // that run at once shared among the groups (each block reads its columns' queries once); both kernels give the
+    // same bits
+    const int groups = (columns + kMaxColumns - 1) / kMaxColumns, tiles = (max_blocks + kScoreTile - 1) / kScoreTile;
+    index_score_kernel<<<dim3(std::min(tiles, std::max(resident / groups, 1)), groups), kScoreWarps * kWarp, 0,
+                         stream>>>(q, pooled, scores, pos, max_blocks, columns);
 }
 
 void index_select(const float* scores, const IndexCells& cells, const int32_t* pos, int max_blocks, int columns,
                   cudaStream_t stream) {
-    index_select_kernel<<<columns, kSelectThreads, 0, stream>>>(scores, cells, pos, max_blocks);
+    if (columns > kMaxColumns)
+        index_select_kernel<256><<<columns, 256, 0, stream>>>(scores, cells, pos, max_blocks);
+    else
+        index_select_kernel<1024><<<columns, 1024, 0, stream>>>(scores, cells, pos, max_blocks);
 }
 
 }  // namespace torch::kernels

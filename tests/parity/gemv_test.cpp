@@ -561,18 +561,18 @@ struct WindowRoutes {
     std::vector<int8_t> rank = std::vector<int8_t>(size_t{kSlots} * kernels::kMaxColumns, -1);
 };
 
-WindowRoutes window_routes(int columns, std::mt19937& rng) {
+WindowRoutes window_routes(int columns, std::mt19937& rng, int routes = WindowRoutes::kRoutes) {
     WindowRoutes w;
     for (int c = 0; c < columns; ++c) {
         std::vector<int> e(WindowRoutes::kExperts);
         for (int i = 0; i < WindowRoutes::kExperts; ++i)
             e[i] = i;
         std::shuffle(e.begin(), e.end(), rng);
-        w.ids.insert(w.ids.end(), e.begin(), e.begin() + WindowRoutes::kRoutes);
+        w.ids.insert(w.ids.end(), e.begin(), e.begin() + routes);
     }
     for (int c = 0; c < columns; ++c)
-        for (int r = 0; r < WindowRoutes::kRoutes; ++r) {
-            const int e = w.ids[c * WindowRoutes::kRoutes + r];
+        for (int r = 0; r < routes; ++r) {
+            const int e = w.ids[c * routes + r];
             auto it = std::find(w.unique.begin(), w.unique.end(), e);
             const int u = static_cast<int>(it - w.unique.begin());
             if (it == w.unique.end())
@@ -696,6 +696,96 @@ void check_experts_down_window(Type t, int rows, int cols) {
     std::printf("%-40s %s\n", what.c_str(), same ? "ok" : "FAIL");
 }
 
+// gemv_q6k_planar on re-laid Q6_K rows against gemv_q8 on the rows, byte for byte: all of them, then a prefix (a draft
+// variant that scores fewer head rows).
+void check_q6k_planar() {
+    constexpr int kRows = 1000, kCols = 2048;
+    const std::vector<uint8_t> w = random_matrix(Type::Q6_K, kRows, kCols, 140);
+    const uint64_t rb = row_bytes(*type_info(static_cast<uint32_t>(Type::Q6_K)), kCols);
+    std::vector<uint8_t> planar(w.size());
+    for (int r = 0; r < kRows; ++r)
+        kernels::q6k_planar(w.data() + rb * r, kCols, r, kRows, planar.data());
+    DeviceBuffer<uint8_t> dw(w), dp(planar);
+    DeviceBuffer<BlockQ8> dx(quantize(activations(kCols, 141)));
+    DeviceBuffer<float> want(kRows), all(kRows), prefix(kRows);
+    TORCH_CUDA_CHECK(cudaMemset(prefix.get(), 0xff, prefix.bytes()));
+    kernels::gemv_q8(Type::Q6_K, dw.get(), kRows, kCols, dx.get(), want.get(), nullptr);
+    kernels::gemv_q6k_planar(dp.get(), kRows, kRows, kCols, dx.get(), all.get(), nullptr);
+    kernels::gemv_q6k_planar(dp.get(), kRows, 777, kCols, dx.get(), prefix.get(), nullptr);
+    const std::vector<float> a = want.download(), b = all.download(), c = prefix.download();
+    const bool same =
+        same_bits(b, a) &&
+        std::equal(c.begin(), c.begin() + 777, a.begin(),
+                   [](float x, float y) { return std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(y); }) &&
+        std::bit_cast<uint32_t>(c[777]) == 0xffffffffu;
+    CHECK(same);
+    std::printf("%-40s %s\n", "q6k planar 1000x2048, prefix 777", same ? "ok" : "FAIL");
+}
+
+// moe_gate_up and moe_down (a window's routed and shared experts in two launches) against the launches they replace,
+// byte for byte at Qwen4-35B-A3B's sizes and windows of 1 to 8 columns: gemv_q8_experts_window and gemv_q8_group
+// (SwiGLU) for gate and up; gemv_q8_experts_down_window, quantize_q8 and gemv_q8 of the shared expert, then
+// moe_combine, for down.
+void check_moe_fused(Type routed) {
+    constexpr int E = 2048, FF = 512, SH = 512, K = 8, kSlots = WindowRoutes::kSlots;
+    const Type shared = Type::Q8_0;
+    CHECK(kernels::moe_fused_supports(routed, routed, shared, shared, E, FF, SH, K));
+    CHECK(!kernels::moe_fused_supports(Type::Q4_K, Type::Q4_K, shared, shared, E, FF, SH, K));  // other formats
+    const uint64_t gate_bytes = row_bytes(*type_info(static_cast<uint32_t>(routed)), E) * FF;
+    const uint64_t down_bytes = row_bytes(*type_info(static_cast<uint32_t>(routed)), FF) * E;
+    const int experts = WindowRoutes::kExperts;
+    const uint32_t seed = 120 + static_cast<uint32_t>(routed);
+    DeviceBuffer<uint8_t> dgate(random_matrix(routed, FF * experts, E, seed)),
+        dup(random_matrix(routed, FF * experts, E, seed + 1)), ddown(random_matrix(routed, E * experts, FF, seed + 2));
+    DeviceBuffer<uint8_t> dsg(random_matrix(shared, SH, E, 123)), dsu(random_matrix(shared, SH, E, 124)),
+        dsd(random_matrix(shared, E, SH, 125));
+    DeviceBuffer<BlockQ8> dx(quantize(activations(kernels::kMaxColumns * E, 126)));
+    DeviceBuffer<float> w(test::random_floats(kernels::kMaxColumns * K, 0.0f, 0.3f, 127)),
+        sg(test::random_floats(kernels::kMaxColumns, -1.0f, 1.0f, 128));
+    std::mt19937 rng(129);
+    bool same_gate_up = true, same_down = true;
+    for (int T = 1; T <= kernels::kMaxColumns; ++T) {
+        WindowRoutes win = window_routes(T, rng, K);
+        std::vector<const uint8_t*> g_routes, g_unique, u_routes, u_unique, d_routes, d_unique;
+        route_tables(win, dgate.get(), gate_bytes, g_routes, g_unique);
+        route_tables(win, dup.get(), gate_bytes, u_routes, u_unique);
+        route_tables(win, ddown.get(), down_bytes, d_routes, d_unique);
+        const int slots = std::min(T * K, kSlots);
+        DeviceBuffer<const uint8_t*> dgu(g_unique), duu(u_unique), ddu(d_unique);
+        DeviceBuffer<uint8_t> dmask(win.mask);
+        DeviceBuffer<int8_t> drank(win.rank);
+        DeviceBuffer<int32_t> dcount(std::vector<int32_t>{static_cast<int32_t>(win.unique.size())});
+        DeviceBuffer<float> want_h(T * K * FF), got_h(T * K * FF), want_sh(T * SH), got_sh(T * SH);
+        kernels::gemv_q8_experts_window(routed, dgu.get(), duu.get(), dmask.get(), drank.get(), dcount.get(), slots, K,
+                                        FF, E, dx.get(), want_h.get(), T, nullptr);
+        const kernels::Q8Part parts[2] = {{shared, dsg.get(), SH, want_sh.get()}, {shared, dsu.get(), SH, nullptr}};
+        kernels::gemv_q8_group(parts, 2, E, dx.get(), true, nullptr, T);
+        TORCH_CUDA_CHECK(cudaMemset(got_h.get(), 0xff, got_h.bytes()));
+        TORCH_CUDA_CHECK(cudaMemset(got_sh.get(), 0xff, got_sh.bytes()));
+        kernels::moe_gate_up(routed, dgu.get(), duu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, FF,
+                             dsg.get(), dsu.get(), SH, E, dx.get(), got_h.get(), got_sh.get(), T, nullptr);
+        same_gate_up = same_gate_up && same_bits(got_h.download(), want_h.download()) &&
+                       same_bits(got_sh.download(), want_sh.download());
+
+        DeviceBuffer<BlockQ8> q8_h(T * K * FF / 32), q8_sh(T * SH / 32);
+        kernels::quantize_q8(want_h.get(), int64_t{T} * K * FF, q8_h.get(), nullptr);
+        kernels::quantize_q8(want_sh.get(), int64_t{T} * SH, q8_sh.get(), nullptr);
+        DeviceBuffer<float> y(T * K * E), ys(T * E), want(T * E), got(T * E);
+        kernels::gemv_q8_experts_down_window(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, E, FF,
+                                             q8_h.get(), y.get(), T, nullptr);
+        kernels::gemv_q8(shared, dsd.get(), E, SH, q8_sh.get(), ys.get(), nullptr, T);
+        kernels::moe_combine(y.get(), w.get(), K, ys.get(), sg.get(), want.get(), E, nullptr, T);
+        TORCH_CUDA_CHECK(cudaMemset(got.get(), 0xff, got.bytes()));
+        kernels::moe_down(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, dsd.get(), E, FF, SH,
+                          q8_h.get(), want_sh.get(), w.get(), sg.get(), got.get(), T, nullptr);
+        same_down = same_down && same_bits(got.download(), want.download());
+    }
+    CHECK(same_gate_up);
+    CHECK(same_down);
+    const std::string what = "moe fused 1-8 " + std::string(type_info(static_cast<uint32_t>(routed))->name) + " + Q8_0";
+    std::printf("%-40s gate+up %s, down %s\n", what.c_str(), same_gate_up ? "ok" : "FAIL", same_down ? "ok" : "FAIL");
+}
+
 int main() {
     try {
         kernels::upload_iq_tables();
@@ -769,6 +859,11 @@ int main() {
         check_experts_window(Type::Q6_K, 512, 2048);
         check_down_window(Type::Q6_K, 37, 512);
         check_down_window(Type::Q6_K, 2048, 512);
+        // a window's experts in two launches: Qwen4-35B-A3B's Q6_K experts and its draft layer's Q8_0 ones, with a
+        // Q8_0 shared expert
+        check_moe_fused(Type::Q6_K);
+        check_moe_fused(Type::Q8_0);
+        check_q6k_planar();
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gemv_test: %s\n", e.what());

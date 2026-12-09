@@ -1,7 +1,7 @@
 // Parity of the prefill matrix products (src/kernels/gemm) with the one-column gemv_q8: every column bit for bit, for
 // each dense format, at column counts that fill and leave ragged the kernel's 64-column passes and its column ranges,
-// at both widths the model's dense matrices have (2,560 and 6,144), through the re-layout into Q8Columns; and the
-// routed experts grouped by expert for each expert format, every route bit for bit, with the buckets' books.
+// at the widths the models' dense matrices have (2,048, 2,560, 4,096 and 6,144), through the re-layout into Q8Columns;
+// and the routed experts grouped by expert for each expert format, every route bit for bit, with the buckets' books.
 #include "kernels/gemm/gemm.h"
 
 #include <algorithm>
@@ -237,6 +237,81 @@ void check_expert_h() {
     CHECK(differ == 0 && compared > 0);
 }
 
+// The routed gate, up and SwiGLU in one launch (expert_swiglu_columns), on Qwen4-35B-A3B's Q6_K experts (512 x 2,048)
+// at offsets of 0 to 14 bytes, over a pass's experts with uneven buckets (expert 3 in every column, 10 in none): every
+// real slot's h cells bitwise those of gemm_q8_experts' gate and up and expert_h_columns.
+void check_swiglu(int columns, uint32_t seed) {
+    constexpr int kExperts = 12, k = 10, rows = 512, cols = 2048, units = cols / 32;
+    const int routes = columns * k;
+    std::vector<std::unique_ptr<DeviceBuffer<uint8_t>>> mats;
+    std::vector<const uint8_t*> table(2 * kExperts);  // gate matrices, then up
+    for (int e = 0; e < 2 * kExperts; ++e) {
+        const int offset = 2 * e % 16;
+        std::vector<uint8_t> m(static_cast<size_t>(offset), 0);
+        const std::vector<uint8_t> w = random_matrix(Type::Q6_K, rows, cols, seed + static_cast<uint32_t>(e));
+        m.insert(m.end(), w.begin(), w.end());
+        m.resize(m.size() + 16);
+        mats.push_back(std::make_unique<DeviceBuffer<uint8_t>>(m));
+        table[static_cast<size_t>(e)] = mats.back()->get() + offset;
+    }
+    std::mt19937 rng(seed);
+    std::vector<int32_t> ids(static_cast<size_t>(routes));
+    for (int t = 0; t < columns; ++t)
+        for (int r = 0; r < k; ++r)
+            ids[static_cast<size_t>(t * k + r)] = r == 0 ? 3 : static_cast<int32_t>(rng() % 10);
+    DeviceBuffer<int32_t> did(ids);
+    DeviceBuffer<const uint8_t*> dtable(table);
+    DeviceBuffer<float> x(test::random_floats(static_cast<size_t>(cols) * columns, -2.0f, 2.0f, seed + 99));
+    DeviceBuffer<BlockQ8> xq(static_cast<size_t>(units) * columns);
+    kernels::quantize_q8(x.get(), int64_t{cols} * columns, xq.get(), nullptr);
+    DeviceBuffer<uint8_t> bucket_memory(kernels::expert_buckets_bytes(kExperts, routes));
+    const kernels::ExpertBuckets b = kernels::expert_buckets_at(bucket_memory.get(), kExperts, routes);
+    DeviceBuffer<int32_t> pos(std::vector<int32_t>{100});
+    DeviceBuffer<unsigned long long> counts(std::vector<unsigned long long>(kExperts, 5));
+    DeviceBuffer<uint32_t> stamps(std::vector<uint32_t>(kExperts, 7));
+    kernels::expert_buckets(did.get(), routes, k, kExperts, b, 0, pos.get(), counts.get(), stamps.get(), nullptr);
+    const std::vector<int32_t> pass = {0, 3, 4, 7, 10};  // as routed_experts writes a pass's list
+    const int32_t n = static_cast<int32_t>(pass.size());
+    TORCH_CUDA_CHECK(cudaMemcpy(b.list, pass.data(), sizeof(int32_t) * pass.size(), cudaMemcpyHostToDevice));
+    TORCH_CUDA_CHECK(cudaMemcpy(b.n_list, &n, sizeof n, cudaMemcpyHostToDevice));
+    DeviceBuffer<uint8_t> xg_memory(kernels::q8_columns_bytes(units, b.slots + 64));
+    kernels::Q8Columns xg = kernels::q8_columns_at(xg_memory.get(), units, b.slots + 64);
+    xg.columns = b.slots;
+    kernels::q8_gather_columns(xq.get(), units, b, k, xg, nullptr);
+    const size_t bytes = kernels::q8_columns_bytes(rows / 32, b.slots + 64);
+    DeviceBuffer<uint8_t> want_memory(std::vector<uint8_t>(bytes, 0)), got_memory(std::vector<uint8_t>(bytes, 0));
+    kernels::Q8Columns want = kernels::q8_columns_at(want_memory.get(), rows / 32, b.slots + 64);
+    kernels::Q8Columns got = kernels::q8_columns_at(got_memory.get(), rows / 32, b.slots + 64);
+    want.columns = got.columns = b.slots;
+    DeviceBuffer<float> g(static_cast<size_t>(rows) * b.slots), u(static_cast<size_t>(rows) * b.slots);
+    kernels::gemm_q8_experts(Type::Q6_K, dtable.get(), b, kExperts, rows, cols, xg, nullptr, g.get(), nullptr);
+    kernels::gemm_q8_experts(Type::Q6_K, dtable.get() + kExperts, b, kExperts, rows, cols, xg, nullptr, u.get(),
+                             nullptr);
+    kernels::expert_h_columns(g.get(), u.get(), b, kExperts, want, nullptr);
+    CHECK(kernels::expert_swiglu_columns(Type::Q6_K, dtable.get(), dtable.get() + kExperts, b, rows, cols, xg, got,
+                                         nullptr));
+    std::vector<int32_t> first(kExperts), count(kExperts);
+    TORCH_CUDA_CHECK(cudaMemcpy(first.data(), b.first, sizeof(int32_t) * kExperts, cudaMemcpyDeviceToHost));
+    TORCH_CUDA_CHECK(cudaMemcpy(count.data(), b.counts, sizeof(int32_t) * kExperts, cudaMemcpyDeviceToHost));
+    const std::vector<uint8_t> a = want_memory.download(), c = got_memory.download();
+    const auto d_base = static_cast<size_t>(reinterpret_cast<const uint8_t*>(want.d) - want_memory.get());
+    const auto s_base = static_cast<size_t>(reinterpret_cast<const uint8_t*>(want.sum) - want_memory.get());
+    size_t compared = 0, differ = 0;
+    for (const int e : pass)
+        for (int s2 = first[static_cast<size_t>(e)]; s2 < first[static_cast<size_t>(e)] + count[static_cast<size_t>(e)];
+             ++s2)
+            for (int unit = 0; unit < rows / 32; ++unit, ++compared) {
+                const auto i = static_cast<size_t>(int64_t{unit} * want.stride + s2);
+                differ += std::memcmp(&a[32 * i], &c[32 * i], 32) != 0 ||
+                          std::memcmp(&a[d_base + 4 * i], &c[d_base + 4 * i], 4) != 0 ||
+                          std::memcmp(&a[s_base + 2 * i], &c[s_base + 2 * i], 2) != 0;
+            }
+    const std::string what = "expert_swiglu_columns Q6_K 512x2048, " + std::to_string(routes) + " routes";
+    std::printf("%-44s %s (%zu of %zu cells differ)\n", what.c_str(), differ == 0 && compared > 0 ? "ok" : "FAIL",
+                differ, compared);
+    CHECK(differ == 0 && compared > 0);
+}
+
 // BF16 weights x F32 activations: every column bitwise gemv_bf16 (and gemv_bf16_pair's SiLU of a scaled sum).
 void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed, int rows2 = 0) {
     const int total = rows + rows2;
@@ -374,6 +449,12 @@ int main() {
             check_shape(Type::Q8_0, 4, 8192, columns, 701u + static_cast<uint32_t>(columns));
         for (const Type t : {Type::Q8_0, Type::Q6_K})
             check_shape(t, 37, 2560, 131, 711u);
+        // Q8_0 rows of 2,048, 4,096 and 8,192 values from 256 columns (gemm_wide_kernel): a short last item, a ragged
+        // last pass and columns split into ranges; 4,096 in two halves of the canonical lanes, 18 items on 16 blocks;
+        // 8,192 in halves over 32-row items (the mixers' down rows).
+        check_shape(Type::Q8_0, 100, 2048, 257, 731u);
+        check_shape(Type::Q8_0, 1100, 4096, 260, 732u);
+        check_shape(Type::Q8_0, 100, 8192, 300, 733u);
         // K <= 512 in whole 128-row items (gemm_short_kernel): Qwen4's shared expert down and mixer up, and K-quants
         check_shape(Type::Q8_0, 2048, 512, 131, 721u);
         check_shape(Type::Q8_0, 8192, 256, 70, 722u);
@@ -403,6 +484,8 @@ int main() {
         check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
         check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
         check_expert_h();
+        for (const int columns : {37, 5, 300})  // buckets of 1 to 300 slots: short and several passes
+            check_swiglu(columns, 810u + static_cast<uint32_t>(columns));
         check_bf16_tc(320, 10240, 37, 0.25f, 600u);     // --fast-prefill: a mixer's down projection, its SiLU
         check_bf16_tc(320, 10240, 70, 0.25f, 601u, 4);  // with its inject rows paired in
         check_bf16_tc(10240, 320, 9, 0.0f, 602u);       // up

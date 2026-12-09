@@ -137,4 +137,46 @@ void gemv_q8_experts_down_window(Type type, const uint8_t* const* down, const ui
                                  const int32_t* count, int slots, int k, int rows, int cols, const BlockQ8* x, float* y,
                                  int window, cudaStream_t stream);
 
+// A window's routed and shared experts in two launches, for Q6_K or Q8_0 experts and a Q8_0 shared expert
+// (Qwen4-35B-A3B UD-Q6_K_XL and its draft layer): moe_gate_up, then quantize_q8 of h, then moe_down. A warp reads a
+// tile of rows with 16-byte loads into registers, stores it to shared memory and decodes it there, once for every
+// column that routed it, while the next tile's loads are in flight. Each row of each column is the canonical sum
+// (dot_q8.cuh's unit formula, the lanes' sums and butterfly of the top comment), so every output is bitwise the
+// separate launches' and each column is bitwise the one-column result. True when the launches take these formats and
+// sizes: routed experts of n_ff rows (gate, up) and n_embd rows (down), a shared expert of n_ff_shared, k routes a
+// column; every matrix 16-byte aligned (the caller checks the pointers).
+bool moe_fused_supports(Type routed_gate_up, Type routed_down, Type shared_gate_up, Type shared_down, int n_embd,
+                        int n_ff, int n_ff_shared, int k);
+
+// For a window of `window` columns (1 to kMaxColumns) and the window gate's tables, as gemv_q8_experts_window takes
+// them (unique expert u < *count of gate[u], up[u], its columns mask and ranks): h[(t * k + rank) * rows + i] =
+// silu(G_u[i] . x_t) * (U_u[i] . x_t) for each column t that routed u, and shared_h[t * shared_rows + i] =
+// silu(SG[i] . x_t) * (SU[i] . x_t) for every column, x_t = x + t * cols / 32 blocks: bitwise what
+// gemv_q8_experts_window and gemv_q8_group (SwiGLU) compute.
+void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* up, const uint8_t* columns,
+                 const int8_t* rank, const int32_t* count, int slots, int k, int rows, const uint8_t* shared_gate,
+                 const uint8_t* shared_up, int shared_rows, int cols, const BlockQ8* x, float* h, float* shared_h,
+                 int window, cudaStream_t stream);
+
+// out[t * rows + e] = moe_combine of column t's routed down products (down[u] . q8_h[t * k + rank], q8_h being h
+// quantized by quantize_q8, [window * k][cols / 32]) under weights[t * k + rank] and the shared expert's
+// (shared_down . shared_h[t], quantized here) under sigmoid(shared_gate[t]), for every column t and e < rows: bitwise
+// gemv_q8_experts_down_window, quantize_q8 and gemv_q8 of the shared expert, then moe_combine.
+void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
+              int slots, int k, const uint8_t* shared_down, int rows, int cols, int shared_cols, const BlockQ8* q8_h,
+              const float* shared_h, const float* weights, const float* shared_gate, float* out, int window,
+              cudaStream_t stream);
+
+// Q6_K rows re-laid for one-column products (the draft layer's head rows): four sections over all `rows` rows, per row
+// and 32-value unit the low four bits of its values (16 bytes; byte i of word m holds those of values 8m + i and
+// 8m + 4 + i, low nibble first), their high two bits (8 bytes; byte i of word h holds those of values 16h + i,
+// 16h + 4 + i, 16h + 8 + i and 16h + 12 + i at bits 0, 2, 4 and 6) and the unit's two int8 scales, then each 256-value
+// block's F16 d: the Q6_K rows' bytes, each unit a few aligned loads. Rows of 2,048 values (q6k_planar_supports).
+bool q6k_planar_supports(int cols);
+// Writes row `row` (Q6_K, host memory) into the re-laid matrix of `rows` rows at out.
+void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* out);
+// y[r] = W[r] . x for the first `count` of a re-laid matrix's `rows` rows, bitwise gemv_q8 on the Q6_K rows: 178
+// against 163 GB/s on 40,960 rows.
+void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream);
+
 }  // namespace torch::kernels

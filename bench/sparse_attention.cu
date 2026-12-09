@@ -140,7 +140,7 @@ void run_chunk(const model::Config& cfg, int position, int context, int n, int b
     float* scores = device<float>(static_cast<size_t>(kernels::index_score_floats(context, b)));
     kernels::IndexCells cells{device<int32_t>(static_cast<size_t>(b) * kernels::kIndexTopBlocks),
                               device<int32_t>(static_cast<size_t>(b) * 4)};
-    float* scratch = device<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(H, b)));
+    float* scratch = device<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(H, HKV, b)));
     auto rows = [&](int l) {
         kernels::qk_norm_rope_store(q, 2 * D, qw, k, kw, v, kc[l], vc[l], H, HKV, cfg.n_rot, pos, cfg.rope_base,
                                     cfg.eps, n, stream);
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
     kernels::IndexCells cells{device<int32_t>(static_cast<size_t>(T) * kernels::kIndexTopBlocks),
                               device<int32_t>(static_cast<size_t>(T) * 4)};
     float* out = device<float>(static_cast<size_t>(T) * H * D);
-    float* cell_scratch = device<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(H, T)));
+    float* cell_scratch = device<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(H, HKV, T)));
     float* dense_scratch = device<float>(static_cast<size_t>(kernels::attention_scratch_floats(H, context, T)));
     int32_t* pos_sparse = upload(std::vector<int32_t>{position});
     int32_t* pos_dense = upload(std::vector<int32_t>{2040});

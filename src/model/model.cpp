@@ -55,8 +55,11 @@ constexpr int kMaxContext = 262144;  // tokens the engine allows; above indexer_
 bool sparse_attention(const Config& c, int context) {
     return context > c.indexer_top_k && std::getenv("TORCH_DENSE_ATTENTION") == nullptr;
 }
-// A sparse prefill chunk's indexer scores, selection and cell attention run on this many columns at a time.
-constexpr int kAttentionBatch = 128;
+// A sparse prefill chunk's indexer scores, selection and cell attention run on batches of an eighth of the chunk, at
+// least 128 columns: the batch's scores then grow with the chunk, as the experts' temporaries that share their memory.
+int attention_batch(int chunk) {
+    return std::min(chunk, std::max(128, chunk / 8));
+}
 constexpr uint64_t kCudaContext = kGiB / 2;  // the CUDA context and allocator slack [est]
 
 // Lays out device buffers in one allocation. The dry run (no base) only adds up the bytes, so the memory budget and
@@ -190,13 +193,14 @@ struct Buffers {
             idx_q_raw = d.cols<float>(kernels::kIndexHeads * kernels::kIndexDim);
             idx_k_raw = d.cols<float>(kernels::kIndexDim);
             idx_q = d.cols<float>(kernels::kIndexHeads * kernels::kIndexDim);
-            // scored, selected and attended in batches of kAttentionBatch columns (Impl::attention)
-            const int batch = std::min(chunk, kAttentionBatch);
+            // scored, selected and attended in batches (Impl::attention)
+            const int batch = attention_batch(chunk);
             idx_raw = d.take<uint16_t>(N * kernels::kIndexDim);
             idx_scores = d.take<float>(static_cast<size_t>(kernels::index_score_floats(context, batch)));
             cells.blocks = d.take<int32_t>(static_cast<size_t>(batch) * kernels::kIndexTopBlocks);
             cells.info = d.take<int32_t>(static_cast<size_t>(batch) * 4);
-            attn_scratch = d.take<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(c.n_head, batch)));
+            attn_scratch = d.take<float>(
+                static_cast<size_t>(kernels::attention_cells_scratch_floats(c.n_head, c.n_head_kv, batch)));
         }
         d.rewind(region);  // the experts, the routed ones grouped (Impl::routed_experts)
         router = d.cols<float>(static_cast<size_t>(c.n_expert)), weights = d.cols<float>(K);
@@ -284,8 +288,8 @@ struct Buffers {
             idx_scores = d.take<float>(static_cast<size_t>(kernels::index_score_floats(context, kMaxColumns)));
             cells.blocks = d.take<int32_t>(kMaxColumns * kernels::kIndexTopBlocks);
             cells.info = d.take<int32_t>(kMaxColumns * 4);
-            attn_scratch =
-                d.take<float>(static_cast<size_t>(kernels::attention_cells_scratch_floats(c.n_head, kMaxColumns)));
+            attn_scratch = d.take<float>(
+                static_cast<size_t>(kernels::attention_cells_scratch_floats(c.n_head, c.n_head_kv, kMaxColumns)));
         } else {
             attn_scratch =
                 d.take<float>(static_cast<size_t>(kernels::attention_scratch_floats(c.n_head, context, kMaxColumns)));
@@ -1160,14 +1164,15 @@ struct Model::Impl {
                 int columns) {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
+        const bool q8_down = !prefilling && down.type == Type::Q8_0;
+        BlockQ8* const xq = q8_down ? q8_of(c.xn) : nullptr;  // xn's Q8 blocks for a Q8_0 down projection
         if (combine)
-            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns);
+            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq);
         else
             kernels::rms_norm(c.res, E, norm, E, nullptr, 0, c.xn, E, E, cfg.hc, cfg.eps, stream, columns);
         // A BF16 down projection applies the low-rank SiLU as it stores; BF16 inject rows read the same input, so
         // they share its launch.
         const float scale = 1.0f / static_cast<float>(cfg.hc);
-        const bool q8_down = !prefilling && down.type == Type::Q8_0;
         // Qwen4's merged hc_*_down_inject: Q8_0 inject rows right after the down rows share the down launch.
         const bool merged = inject && q8_down && inject->type == Type::Q8_0 && inject->cols == down.cols &&
                             inject->data == down.data + down.row_bytes() * static_cast<uint64_t>(down.rows);
@@ -1191,8 +1196,8 @@ struct Model::Impl {
                 });
             });
         } else if (q8_down) {
-            BlockQ8* xq = q8_of(c.xn);
-            kernels::quantize_q8(c.xn, int64_t{columns} * down.cols, xq, stream);
+            if (!combine)
+                kernels::quantize_q8(c.xn, int64_t{columns} * down.cols, xq, stream);
             kernels::mixer_down_q8(down.data, paired && !merged ? inject->data : nullptr, down.rows,
                                    paired ? inject->rows : 0, down.cols, xq, c.xn, c.lo, c.inject, scale, columns,
                                    stream);
@@ -1350,7 +1355,7 @@ struct Model::Impl {
                                                   c.attn_scratch, pos, H, HKV, scale, context, n, stream);
                     }
                 },
-                batched ? kAttentionBatch : kMaxColumns);
+                batched ? attention_batch(chunk_cap) : kMaxColumns);
         });
         mark(dAttention);
         matvec(L.wo, c.attn, c.out, false, columns);
@@ -1369,6 +1374,25 @@ struct Model::Impl {
         each_column(columns, [&] { dump("router", layer_, b.router, cfg.n_expert); });
         kernels::router_top_k(c.router, cfg.n_expert, K, c.ids, c.weights, stream, columns);
         mark(dRouter);
+        if (!prefilling && moe_fused(L)) {  // a window: two launches, the shared expert and the combine in them
+            const runtime::GateTables gt = store->gate_tables(il);
+            const int FF = cfg.n_ff_expert, slots = std::min(columns * K, runtime::kGateSlots);
+            runtime::expert_gate(c.ids, K, columns, il, store->map(), cfg.n_expert, gt, store->mailbox(), store->seq(),
+                                 store->counters(), store->route_counts(), store->zeros(), c.pos, store->last_use(),
+                                 stream);
+            mark(dGate);
+            kernels::moe_gate_up(L.gate_exps.type, gt.table, gt.table + runtime::kGateSlots, gt.columns, gt.rank,
+                                 gt.count, slots, K, FF, L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E, c.q8,
+                                 c.h, c.shared_h, columns, stream);  // b.mixed's Q8
+            mark(dGateUp);
+            kernels::quantize_q8(c.h, int64_t{columns} * K * FF, c.q8_h, stream);
+            mark(dQuantize);
+            kernels::moe_down(L.down_exps.type, gt.table + 2 * runtime::kGateSlots, gt.columns, gt.rank, gt.count,
+                              slots, K, L.shared_down.data, E, FF, cfg.n_ff_shared, c.q8_h, c.shared_h, c.weights,
+                              c.shared_gate, c.out, columns, stream);
+            mark(dDown);
+            return;
+        }
         if (prefilling && kernels::gemm_q8_experts_supports(L.gate_exps.type) &&  // a chunk of any width
             kernels::gemm_q8_experts_supports(L.up_exps.type) && kernels::gemm_q8_experts_supports(L.down_exps.type)) {
             stage(kExperts, [&] { routed_experts(L, il, columns); });
@@ -1422,6 +1446,19 @@ struct Model::Impl {
             dump("shared_y", layer_, b.shared_y, E);
             dump("ffn_out", layer_, b.out, E);
         });
+    }
+
+    // True when a window runs the layer's experts as kernels::moe_gate_up and moe_down: their formats and sizes, and
+    // every matrix 16-byte aligned (an expert keeps its file offset within a page wherever it is read to, so the
+    // tensor's offset decides). Stage dumps take the separate launches, which write y and shared_y.
+    bool moe_fused(const Layer& L) const {
+        const auto aligned = [](const uint8_t* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+        const auto expert = [](const ExpertTensor& t) { return t.file_offset % 16 == 0 && t.slice_bytes % 16 == 0; };
+        return !dumping && L.gate_exps.type == L.up_exps.type && L.shared_gate.type == L.shared_up.type &&
+               expert(L.gate_exps) && expert(L.up_exps) && expert(L.down_exps) && aligned(L.shared_gate.data) &&
+               aligned(L.shared_up.data) && aligned(L.shared_down.data) &&
+               kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type,
+                                           cfg.n_embd, cfg.n_ff_expert, cfg.n_ff_shared, cfg.n_expert_used);
     }
 
     // A chunk's routed experts, grouped by expert (kernels/gemm): the routes' buckets; each slot's input; gate and up
@@ -1510,11 +1547,15 @@ struct Model::Impl {
                 cudaMemcpyAsync(bk.list, list, sizeof(int32_t) * pass.size(), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaMemcpyAsync(bk.n_list, list + NE, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaEventRecord(table_copied[static_cast<size_t>(slot)], stream));
-            kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr, c.gate_routes,
-                                     stream);
-            kernels::gemm_q8_experts(L.up_exps.type, c.expert_table + NE, bk, NE, FF, E, xg, nullptr, c.up_routes,
-                                     stream);
-            kernels::expert_h_columns(c.gate_routes, c.up_routes, bk, NE, hc, stream);  // the pass's slots only
+            if (L.gate_exps.type != L.up_exps.type ||
+                !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E, xg,
+                                                hc, stream)) {
+                kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr, c.gate_routes,
+                                         stream);
+                kernels::gemm_q8_experts(L.up_exps.type, c.expert_table + NE, bk, NE, FF, E, xg, nullptr, c.up_routes,
+                                         stream);
+                kernels::expert_h_columns(c.gate_routes, c.up_routes, bk, NE, hc, stream);  // the pass's slots only
+            }
             kernels::gemm_q8_experts(L.down_exps.type, c.expert_table + 2 * NE, bk, NE, E, FF, hc, bk.slot_route, c.y,
                                      stream);
             if (ticket >= 0)
