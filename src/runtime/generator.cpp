@@ -62,6 +62,10 @@ void Generator::forget() {
 Result Generator::generate(const Request& r, const Observer& o) {
     std::vector<int32_t>& sequence = sequence_;
     Result out;
+    struct Leave {  // however the request ends, the other slots' windows stop waiting for this one
+        model::Model& m;
+        ~Leave() { m.leave(); }
+    } const leave{m_};
     const auto request_start = Clock::now();
     const size_t prefilled = r.stable > 0 ? std::min(r.stable, r.prompt.size()) : r.prompt.size();
     // The prompt as it is matched and saved: each image's tokens hold its own ids (image_ids), which the model reads
@@ -206,6 +210,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 continue;
             if (encoded[k].empty()) {
                 encoded[k].resize(n * static_cast<size_t>(vision_->embd()));
+                const auto on = m_.stream_lock();
                 vision_->encode(im.rgb, im.width, im.height, encoded[k]);
             }
             rows.resize(width, nullptr);
@@ -381,8 +386,12 @@ Result Generator::generate(const Request& r, const Observer& o) {
         while (sequence.size() < total && !(out.cancelled = cancel_now)) {
             const int p = m_.position();           // the window's first position, that of sequence.back()
             int use = static_cast<int>(d.size());  // drafts to verify
-            const bool used_copy = !copy.empty();
-            if (used_copy)
+            // other slots decode too: their windows share the columns, one each (batching phase 1)
+            const bool shared = m_.shared();
+            const bool used_copy = !copy.empty() && !shared;
+            if (shared)
+                use = 0;
+            else if (used_copy)
                 use = static_cast<int>(copy.size());
             else if (adaptive) {
                 for (size_t j = 0; j < d.size(); ++j)
@@ -455,8 +464,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 }
             }
             const auto extend_start = Clock::now();
-            const bool continuing = sequence.size() < total;
-            if (continuing && adaptive) {
+            const bool continuing = sequence.size() < total, alone = !m_.shared();
+            if (continuing && adaptive && alone) {
                 const auto next = next_copy();  // points into `sequence`: copied before it can grow
                 copy.assign(next.begin(), next.end());
             }
@@ -464,7 +473,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
             for (int g = 0; g < extend; g += model::kMaxColumns) {
                 const int count = std::min(extend - g, model::kMaxColumns);
                 const bool last = g + count == extend;
-                const int depth = continuing && last && copy.empty() ? r.spec : 0;
+                const int depth = continuing && last && copy.empty() && alone ? r.spec : 0;
                 if (wide)
                     m_.stage_residuals(g, count);
                 draft_->run(0, p + g, std::span(a).subspan(static_cast<size_t>(g), static_cast<size_t>(count)), depth,
@@ -475,7 +484,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 out.extended = p + n - 1;
             const double this_extend_ms = ms_since(extend_start);
             out.extend_ms += this_extend_ms;
-            if (adaptive && !used_copy && copy.empty())
+            if (adaptive && !used_copy && copy.empty() && !shared)
                 policy.observe(use, n - 1, this_verify_ms + this_extend_ms);
         }
         sequence.resize(std::min(sequence.size(), total));

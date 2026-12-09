@@ -1,14 +1,17 @@
 /* The engine's C API (milestone M7): token ids in, token ids out, for torch_server and other callers; with a vision
  * encoder (ABI 4), a prompt's images too: their pixels, and their tokens' place among the ids.
  *
- * One handle holds one loaded model and runs one request at a time. It feeds chunks up to the stable prompt length
- * and windows after it. With checkpoint storage, it can restore the longest matching prefix from an earlier request.
- * Without extra storage it can rewind the previous stable prompt. stats.cached_tokens counts the tokens it restored.
- * Sampling with a seed gives the same tokens with or without speculation. Calls return a status. torch_engine_error()
- * describes the last failure. Each struct starts with its size. The library accepts the sizes from ABI 1, 2, 3 and 4.
+ * One handle holds one loaded model and runs up to `slots` requests at a time (ABI 5), each in a slot of its own
+ * whose tokens are the ones it would get alone; their windows share the GPU's passes. A request feeds chunks up to
+ * the stable prompt length and windows after it. With checkpoint storage, it can restore the longest matching prefix
+ * from an earlier request. Without extra storage it can rewind its slot's previous stable prompt.
+ * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
+ * speculation. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each struct
+ * starts with its size. The library accepts the sizes from ABI 1, 2, 3, 4 and 5.
  *
- * Thread safety: torch_engine_cancel() may be called from any thread; every other call on a handle must come from one
- * thread at a time. Callbacks run on the thread that called torch_engine_generate(). */
+ * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
+ * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
+ * return BUSY while a request runs. Callbacks run on the thread that called torch_engine_generate(). */
 #ifndef TORCH_ENGINE_H
 #define TORCH_ENGINE_H
 
@@ -25,7 +28,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 4
+#define TORCH_ENGINE_ABI_VERSION 5
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -33,7 +36,7 @@ typedef enum torch_engine_status {
     TORCH_ENGINE_ERROR = 1,     /* the engine failed: see torch_engine_error() */
     TORCH_ENGINE_INVALID = 2,   /* an argument is out of range or a struct size does not match */
     TORCH_ENGINE_CANCELLED = 3, /* torch_engine_cancel() or the progress callback stopped the request */
-    TORCH_ENGINE_BUSY = 4       /* another request is running on this handle */
+    TORCH_ENGINE_BUSY = 4       /* every slot is running a request */
 } torch_engine_status;
 
 typedef enum torch_engine_finish {
@@ -51,7 +54,7 @@ typedef struct torch_engine_options {
     const char* draft_vocab;  /* the draft head's token list (NULL: the full vocabulary) */
     int32_t draft_head_rows;  /* rows of the draft head taken from draft_vocab (0: all of them) */
     const char* placement;    /* a route-count file for the resident experts, or NULL */
-    int32_t context;          /* tokens the KV cache holds, 1 to 262,144 */
+    int32_t context;          /* tokens the KV cache holds, 1 to 262,144 (each slot's) */
     int32_t prefill_columns;  /* the widest prefill chunk, 1 to 4,096 */
     int32_t lend_kv;          /* nonzero: the KV cache's unused tail holds experts until the sequence reaches it */
     int32_t swaps_per_window; /* experts made resident after each generated window (0: none; torch_server uses 128).
@@ -66,6 +69,8 @@ typedef struct torch_engine_options {
     uint64_t prefix_disk_bytes;   /* maximum disk bytes. Give both directory and size to enable disk copies. */
     const char* vision; /* ABI 4: the vision encoder file (the model's mmproj), or NULL: prompts without images */
     int32_t vision_max_tokens; /* ABI 4: the largest image it takes, in tokens (0: 1,024); its activations' memory */
+    int32_t slots; /* ABI 5: requests that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
+                    * than one needs every expert resident, and no prefix memory or disk yet. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
  * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the
@@ -132,29 +137,31 @@ TORCH_ENGINE_API torch_engine_status torch_engine_open(const torch_engine_option
 
 /* Runs one request: ids[0 .. n_ids) is the whole prompt (the conversation so far), stable (0 to n_ids; 0: n_ids) the
  * length a later turn's prompt will share (the template rendered without the generation prompt). Writes the
- * generated tokens through on_tokens (may be NULL) and the request's numbers to *stats (may be NULL). */
+ * generated tokens through on_tokens (may be NULL) and the request's numbers to *stats (may be NULL). It takes a free
+ * slot: the one whose last prompt this one continues furthest, else the one least recently used; BUSY when there is
+ * none. */
 TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine, const int32_t* ids, int32_t n_ids,
                                                            int32_t stable, const torch_engine_params* params,
                                                            torch_engine_on_tokens on_tokens,
                                                            torch_engine_on_progress on_progress, void* user,
                                                            torch_engine_stats* stats);
 
-/* From any thread: the running request stops before its next window or chunk and returns TORCH_ENGINE_CANCELLED.
- * Without a running request it does nothing. */
+/* From any thread: the running requests stop before their next window or chunk and return
+ * TORCH_ENGINE_CANCELLED. Without a running request it does nothing. */
 TORCH_ENGINE_API void torch_engine_cancel(torch_engine* engine);
 
-/* Starts a new, empty sequence and drops every saved prefix: the checkpoints in memory and on disk (their files
- * close and disappear) and the previous turn's. The next request feeds its whole prompt. Returns BUSY while a
- * request runs on this handle. */
+/* Starts new, empty sequences in every slot and drops every saved prefix: the checkpoints in memory and on disk
+ * (their files close and disappear) and the previous turns'. The next request feeds its whole prompt. Returns BUSY
+ * while a request runs on this handle. */
 TORCH_ENGINE_API torch_engine_status torch_engine_reset(torch_engine* engine);
 
 /* ABI 3: the same as torch_engine_reset(), under a name that says what it drops. */
 TORCH_ENGINE_API torch_engine_status torch_engine_forget(torch_engine* engine);
 
-/* The last failure on this handle, or "". Valid until the next call on it. */
+/* The calling thread's last failure on this handle, or "". Valid until the thread's next call on it. */
 TORCH_ENGINE_API const char* torch_engine_error(const torch_engine* engine);
 
-/* The last request's numbers. */
+/* The numbers of the calling thread's last request. */
 TORCH_ENGINE_API torch_engine_status torch_engine_last_stats(const torch_engine* engine, torch_engine_stats* stats);
 
 TORCH_ENGINE_API void torch_engine_close(torch_engine* engine);

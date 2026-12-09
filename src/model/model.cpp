@@ -8,6 +8,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -386,6 +387,13 @@ struct Model::Impl {
         std::atomic<bool> cancel_requested{false};  // Model::cancel(), from any thread
         bool cancelled = false;
         std::string error;
+        // The batch (Impl::verify): the window it waits to run and its place in the queue; whether a window ran for it,
+        // and its failure; whether it still reads its last window's columns (from that window to its next verify(),
+        // prefill() or leave()); and whether it takes part in windows (from its first verify() to leave()).
+        std::span<const int32_t> request;
+        uint64_t ticket = 0;
+        bool waiting = false, ran = false, holding = false, active = false;
+        std::string failure;
 
         // The DeltaNet state buffers of layer l for the next window: the state before it, and where the state after it
         // goes.
@@ -406,6 +414,17 @@ struct Model::Impl {
     uint8_t* states = nullptr;                   // the slots' State, one after the other, state_stride bytes apart
     uint64_t state_stride = 0, state_bytes = 0;  // and the bytes of each that reset() clears (State::state_bytes)
     Slot& at(int slot) const { return *slots[static_cast<size_t>(slot)]; }
+    // Several slots' threads share the stream: every call that uses it holds `gpu` (no capture may take in another's
+    // work). The batch: a slot's verify() waits until a window that holds its tokens has run. A window runs once no
+    // slot of the last one still reads its columns, with the waiting slots' tokens, first come first, as many as
+    // kMaxColumns columns hold; the thread that finds it can run leads it. The prefill chunk's buffers are one slot's
+    // from its prefill() to its next verify() or leave() (the draft layer reads its residuals, the sampler its last
+    // logits): another slot's prefill() waits.
+    std::mutex gpu, batch;
+    std::condition_variable batch_moved;
+    bool leading = false;
+    uint64_t tickets = 0;
+    const Slot* chunk_owner = nullptr;
     // The window or chunk being enqueued: its sequences' columns, in column order (the ops on sequence state run once
     // per segment, the others once over all columns).
     std::vector<Segment> segs;
@@ -1914,20 +1933,92 @@ struct Model::Impl {
                             std::to_string(cfg.n_vocab) + ".");
         if (s.history.size() + tokens.size() > static_cast<size_t>(context))
             throw Error("The context of " + std::to_string(context) + " tokens is full; start a new sequence.");
-        const Window window{&s, tokens};
-        run(std::span(&window, 1));
+        std::unique_lock lock(batch);
+        release(s);
+        s.active = s.waiting = true, s.ran = false;
+        s.request = tokens, s.ticket = ++tickets;
+        while (!s.ran) {
+            if (!leading && std::none_of(slots.begin(), slots.end(), [](const auto& o) { return o->holding; }))
+                lead(lock);
+            else
+                batch_moved.wait(lock);
+        }
+        if (!s.failure.empty())
+            throw Error(s.failure);
+    }
+
+    // A slot is done with its last window's columns, and with the prefill chunk's (`batch` held).
+    void release(Slot& s) {
+        s.holding = false;
+        if (chunk_owner == &s)
+            chunk_owner = nullptr;
+        batch_moved.notify_all();
+    }
+
+    // Runs one window for the waiting slots (`lock` on `batch`, released while the window runs).
+    void lead(std::unique_lock<std::mutex>& lock) {
+        leading = true;
+        std::vector<Slot*> queue;
+        for (const auto& o : slots)
+            if (o->waiting)
+                queue.push_back(o.get());
+        std::sort(queue.begin(), queue.end(), [](const Slot* x, const Slot* y) { return x->ticket < y->ticket; });
+        std::vector<Window> windows;
+        int columns = 0;
+        for (Slot* o : queue)
+            if (columns + static_cast<int>(o->request.size()) <= kMaxColumns) {
+                windows.push_back({o, o->request});
+                columns += static_cast<int>(o->request.size());
+            }
+        std::sort(windows.begin(), windows.end(),  // slot order: fewer layouts to record
+                  [](const Window& x, const Window& y) { return x.slot->index < y.slot->index; });
+        lock.unlock();
+        std::string failure;
+        try {
+            const std::lock_guard on(gpu);
+            const auto t_commit = Clock::now();
+            for (Slot* o : queue)  // their threads wait: the lazy commit of a window that accept() did not cut
+                if (o->window_open)
+                    commit(*o, o->window);
+            hs[0] += ms(Clock::now() - t_commit);
+            run(windows);
+        } catch (const std::exception& e) {
+            failure = e.what();
+        }
+        lock.lock();
+        for (const Window& w : windows) {
+            w.slot->waiting = false, w.slot->ran = w.slot->holding = true;
+            w.slot->failure = failure;
+        }
+        leading = false;
+        batch_moved.notify_all();
+    }
+
+    // Model::leave(): the slot's request is over. Its last window is kept whole first, while no other window can run.
+    void leave(Slot& s) noexcept {
+        try {
+            const std::lock_guard on(gpu);
+            if (s.window_open)
+                commit(s, s.window);
+        } catch (const std::exception& e) {
+            s.error = e.what();  // the state is undefined: the next request resets or rewinds it
+        }
+        const std::lock_guard lock(batch);
+        release(s);
+        s.active = false;
+    }
+
+    // Another slot takes part in windows.
+    bool shared(const Slot& s) {
+        const std::lock_guard lock(batch);
+        return std::any_of(slots.begin(), slots.end(), [&](const auto& o) { return o.get() != &s && o->active; });
     }
 
     // Runs the windows of these sequences as one pass over the model (milestone M4's window, one segment of columns per
-    // sequence, in the given order). The shared window buffers then hold their results, so every slot's last window is
-    // settled first, kept whole (the lazy commit of a window that accept() did not cut).
+    // sequence, in the given order). Every slot's last window must be committed: the shared window buffers then hold
+    // these windows' results.
     void run(std::span<const Window> windows) {
         const auto start = Clock::now();
-        const auto t_commit = Clock::now();
-        for (const auto& s : slots)
-            if (s->window_open)
-                commit(*s, s->window);
-        hs[0] += ms(Clock::now() - t_commit);
         const auto t_embed = Clock::now();
         const int E = cfg.n_embd;
         // The token embedding and the PLE rows are single rows: the CPU dequantizes them to F32 into pinned memory,
@@ -2421,7 +2512,25 @@ struct Model::Impl {
 
     void decode(Slot& s, int32_t token) {
         verify(s, std::span(&token, 1));
+        const std::lock_guard on(gpu);
         commit(s, 1);
+    }
+
+    // Before a slot's prefill(): it is done with its last window's columns, and the chunk's buffers become its own once
+    // no other slot's are in them. Returns the stream's lock.
+    std::unique_lock<std::mutex> own_chunk(Slot& s) {
+        {
+            const std::lock_guard on(gpu);
+            if (s.window_open)  // kept whole, while no other window can run
+                commit(s, s.window);
+        }
+        {
+            std::unique_lock lock(batch);
+            release(s);
+            batch_moved.wait(lock, [&] { return chunk_owner == nullptr; });
+            chunk_owner = &s;
+        }
+        return std::unique_lock(gpu);
     }
 
     // After a window: the experts it read from the SSD, still in the staging buffers, are swapped in (swap_staged).
@@ -2499,6 +2608,7 @@ const Budget& Model::budget() const noexcept {
 }
 
 DecodeTimes Model::decode_times() const noexcept {
+    const std::lock_guard on(impl_->gpu);
     DecodeTimes t = impl_->times;
     t.expert_reads = impl_->store->read_ms();
     t.ple_hedged = impl_->ple->hedged_reads();
@@ -2506,6 +2616,7 @@ DecodeTimes Model::decode_times() const noexcept {
 }
 
 ExpertStats Model::expert_stats() const {
+    const std::lock_guard on(impl_->gpu);
     const auto [hits, misses] = impl_->store->hits_and_misses();
     return {impl_->budget.resident + impl_->budget.added + impl_->tenants_now,
             impl_->budget.experts,
@@ -2517,6 +2628,7 @@ ExpertStats Model::expert_stats() const {
 }
 
 RouteCounts Model::route_counts() const {
+    const std::lock_guard on(impl_->gpu);
     RouteCounts c;
     c.n_layer = impl_->cfg.n_layer;
     c.n_expert = impl_->cfg.n_expert;
@@ -2541,7 +2653,10 @@ bool Model::verify(std::span<const int32_t> tokens) noexcept {
 bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions, std::span<const float* const> rows,
                     const kernels::SamplingParams* draws) noexcept {
     auto& s = impl_->at(slot_);
-    return no_throw(s, true, [&] { impl_->prefill(s, tokens, predictions, rows, draws); });
+    return no_throw(s, true, [&] {
+        const auto on = impl_->own_chunk(s);
+        impl_->prefill(s, tokens, predictions, rows, draws);
+    });
 }
 
 int Model::copy_window_limit() const noexcept {
@@ -2549,12 +2664,16 @@ int Model::copy_window_limit() const noexcept {
 }
 
 void Model::stage_residuals(int first, int n) {
+    const std::lock_guard on(impl_->gpu);
     impl_->stage_residuals(impl_->at(slot_), first, n);
 }
 
 bool Model::accept(int n) noexcept {
     auto& s = impl_->at(slot_);
-    return no_throw(s, false, [&] { impl_->accept(s, n); });
+    return no_throw(s, false, [&] {
+        const std::lock_guard on(impl_->gpu);
+        impl_->accept(s, n);
+    });
 }
 
 std::span<const float> Model::logits(int column) const noexcept {
@@ -2571,6 +2690,7 @@ int32_t Model::argmax(int column) const noexcept {
 }
 
 std::vector<int32_t> Model::sample(const kernels::SamplingParams& params, int first, int n) {
+    const std::lock_guard on(impl_->gpu);
     return impl_->sample(impl_->at(slot_), params, first, n);
 }
 
@@ -2604,6 +2724,7 @@ const float* Model::residual(int column) const noexcept {
 }
 
 void Model::reset() {
+    const std::lock_guard on(impl_->gpu);
     impl_->reset(impl_->at(slot_));
 }
 
@@ -2612,6 +2733,7 @@ int Model::prefill_end() const noexcept {
 }
 
 void Model::rewind() {
+    const std::lock_guard on(impl_->gpu);
     impl_->rewind(impl_->at(slot_));
 }
 
@@ -2653,10 +2775,12 @@ void Model::restore_checkpoint(std::span<const int32_t> ids) {
         if (id < 0)
             id = impl_->cfg.image_token;
     s.snapshot_at = static_cast<int>(ids.size());
+    const std::lock_guard on(impl_->gpu);
     impl_->rewind(s);
 }
 
 void Model::set_images(std::span<const ImageSpan> images) {
+    const std::lock_guard on(impl_->gpu);
     impl_->set_images(impl_->at(slot_), images);
 }
 
@@ -2666,6 +2790,18 @@ const kernels::Mrope* Model::mrope() const noexcept {
 
 void Model::cancel() noexcept {
     impl_->at(slot_).cancel_requested = true;
+}
+
+void Model::leave() noexcept {
+    impl_->leave(impl_->at(slot_));
+}
+
+bool Model::shared() const {
+    return impl_->shared(impl_->at(slot_));
+}
+
+std::unique_lock<std::mutex> Model::stream_lock() const {
+    return std::unique_lock(impl_->gpu);
 }
 
 bool Model::cancelled() const noexcept {

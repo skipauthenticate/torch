@@ -1,5 +1,6 @@
 /* A stand-in for libtorch_engine.so with the same C API (include/torch_engine.h) and no model, for the server's tests
- * on any machine: deterministic tokens, the session rule, windows, chunks, callbacks and cancel as the engine has them.
+ * on any machine: deterministic tokens, the session rule, windows, chunks, callbacks and cancel as the engine has them,
+ * and up to options.slots requests at once (one session for all of them).
  *
  * options.model names a text file of comma-separated token ids, read again at every request: the answer, cut at
  * max_tokens and after a stop id (greedy or sampled alike). Windows of TORCH_STUB_WINDOW tokens
@@ -32,13 +33,21 @@ struct torch_engine {
     unsigned age;
     int32_t context, prefill, window, delay_ms;
     int32_t* sequence; /* the session: what was fed, and how much of it the next request may keep */
-    int32_t n_sequence, stable;
-    atomic_int cancel, busy;
+    int32_t n_sequence, stable, slots;
+    atomic_int cancels, busy; /* torch_engine_cancel() calls; requests running */
     char error[256];
     torch_engine_stats last;
 };
 
-static atomic_int running; /* a request is in torch_engine_generate */
+static atomic_int running;                        /* requests in torch_engine_generate */
+static atomic_flag state_lock = ATOMIC_FLAG_INIT; /* the session, the saved prefixes and last_request */
+static void lock_state(void) {
+    while (atomic_flag_test_and_set(&state_lock))
+        ;
+}
+static void unlock_state(void) {
+    atomic_flag_clear(&state_lock);
+}
 
 static struct {
     int32_t ids[MAX_IDS], n, stable, generated, stop_ids[64];
@@ -85,8 +94,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const int abi1 = o && o->struct_size == offsetof(torch_engine_options, fast_prefill); /* ends before it */
     const int abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
     const int abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3) || !o->model ||
-        o->context < 1 || o->prefill_columns < 1) {
+    const int abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
+    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4) ||
+        !o->model || o->context < 1 || o->prefill_columns < 1) {
         if (error && error_size)
             snprintf(error, error_size, "stub: bad options");
         return TORCH_ENGINE_INVALID;
@@ -99,6 +109,7 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         e->disk_only = o->prefix_memory_bytes == 0 && o->prefix_disk_bytes;
     }
     e->context = o->context, e->prefill = o->prefill_columns;
+    e->slots = abi1 || abi2 || abi3 || abi4 || o->slots < 1 ? 1 : o->slots;
     if (!abi1 && !abi2 && !abi3 && o->vision)
         e->vision_tokens = o->vision_max_tokens > 0 ? o->vision_max_tokens : 1024;
     last_fast_prefill = abi1 ? 0 : o->fast_prefill != 0;
@@ -157,8 +168,10 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                                           torch_engine_on_progress on_progress, void* user, torch_engine_stats* stats) {
     if (!e)
         return TORCH_ENGINE_INVALID;
-    if (atomic_exchange(&e->busy, 1))
+    if (atomic_fetch_add(&e->busy, 1) >= e->slots) {
+        atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_BUSY;
+    }
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
         (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, images) &&
@@ -166,22 +179,23 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         p->max_tokens < 1 || (stats && !valid_stats(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
         (p->speculative && !e->has_draft) || n_ids + p->max_tokens > e->context) {
         snprintf(e->error, sizeof e->error, "stub: invalid request");
-        atomic_store(&e->busy, 0);
+        atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_INVALID;
     }
     const int marks = p->struct_size >= offsetof(torch_engine_params, images) ? p->n_checkpoints : 0;
     const int n_images = p->struct_size == sizeof(*p) ? p->n_images : 0;
     /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
-    static int32_t keyed[MAX_IDS];
+    int32_t* keyed = malloc(sizeof(int32_t) * (size_t)n_ids);
     memcpy(keyed, ids, sizeof(int32_t) * (size_t)n_ids);
+    lock_state();
     int bad_image = n_images < 0 || n_images > 64 || (n_images && (!p->images || !e->vision_tokens));
     for (int i = 0, end = 0; i < n_images && !bad_image; ++i) {
         const torch_engine_image* im = &p->images[i];
         const int32_t n = im->width > 0 && im->height > 0 && im->width % 32 == 0 && im->height % 32 == 0
                               ? (im->width / 32) * (im->height / 32)
                               : 0;
-        bad_image = !im->rgb || n < 1 || n > e->vision_tokens || im->start < end ||
-                    im->start + n > (stable ? stable : n_ids);
+        bad_image =
+            !im->rgb || n < 1 || n > e->vision_tokens || im->start < end || im->start + n > (stable ? stable : n_ids);
         for (int32_t j = 0; j < n && !bad_image; ++j)
             bad_image = ids[im->start + j] != IMAGE_TOKEN;
         if (bad_image)
@@ -194,25 +208,27 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         end = im->start + n;
     }
     if (bad_image) {
+        unlock_state();
+        free(keyed);
         snprintf(e->error, sizeof e->error, "stub: invalid images");
-        atomic_store(&e->busy, 0);
+        atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_INVALID;
     }
     last_request.n_images = n_images;
     const int32_t* sent = ids; /* as the caller sent them; the rest matches `keyed` */
     ids = keyed;
-    if (marks < 0 || marks > n_ids || (marks && (!p->checkpoints || !p->checkpoint_kinds))) {
-        atomic_store(&e->busy, 0);
+    int bad_marks = marks < 0 || marks > n_ids || (marks && (!p->checkpoints || !p->checkpoint_kinds));
+    for (int i = 0; i < marks && !bad_marks; ++i)
+        bad_marks = p->checkpoints[i] < 1 || p->checkpoints[i] > (stable ? stable : n_ids) ||
+                    (p->checkpoint_kinds[i] != 1 && p->checkpoint_kinds[i] != 2);
+    if (bad_marks) {
+        unlock_state();
+        free(keyed);
+        atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_INVALID;
     }
-    for (int i = 0; i < marks; ++i)
-        if (p->checkpoints[i] < 1 || p->checkpoints[i] > (stable ? stable : n_ids) ||
-            (p->checkpoint_kinds[i] != 1 && p->checkpoint_kinds[i] != 2)) {
-            atomic_store(&e->busy, 0);
-            return TORCH_ENGINE_INVALID;
-        }
-    atomic_store(&e->cancel, 0);
-    atomic_store(&running, 1);
+    const int cancels = atomic_load(&e->cancels); /* a cancel before this request does not stop it */
+    atomic_fetch_add(&running, 1);
     if (stable == 0)
         stable = n_ids;
     memcpy(last_request.ids, sent, sizeof(int32_t) * (size_t)n_ids);
@@ -247,7 +263,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             tier = (n <= e->stable && !memcmp(e->sequence, ids, (size_t)n * sizeof(*ids))) ? 1 : (e->disk_only ? 3 : 2);
             entry->age = ++e->age;
         }
-    int32_t fed = cached, generated = 0;
+    unlock_state();
+    int32_t fed = cached, generated = 0, cancelled = 0, stopped = 0;
     int finish = TORCH_ENGINE_FINISH_LENGTH;
     clock_t t0 = clock();
     /* the prompt: chunks up to stable, then windows of 8 */
@@ -255,14 +272,14 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         fed += fed < stable ? (stable - fed < e->prefill ? stable - fed : e->prefill)
                             : (n_ids - fed < 8 ? n_ids - fed : 8);
         pause_ms(e->delay_ms);
-        if (atomic_load(&e->cancel) || (on_progress && on_progress(user, fed, n_ids))) {
-            last_request.cancelled_by_progress = 1;
+        if (atomic_load(&e->cancels) != cancels || (on_progress && on_progress(user, fed, n_ids))) {
+            cancelled = 1;
             status = TORCH_ENGINE_CANCELLED, finish = TORCH_ENGINE_FINISH_CANCELLED;
             break;
         }
     }
     double prompt_s = (double)(clock() - t0) / CLOCKS_PER_SEC;
-    static int32_t answer[MAX_IDS];
+    int32_t* answer = malloc(sizeof(int32_t) * MAX_IDS);
     const int32_t count = status == TORCH_ENGINE_OK ? read_answer(e->answer_path, answer, MAX_IDS) : 0;
     uint64_t seed = p->has_seed ? p->seed : (uint64_t)time(NULL) * 2654435761u;
     int32_t at = 0;
@@ -278,7 +295,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         }
         generated += n, ++windows;
         if (on_tokens && on_tokens(user, out, n)) {
-            last_request.stopped_by_tokens = 1;
+            stopped = 1;
             finish = TORCH_ENGINE_FINISH_STOP;
             break;
         }
@@ -288,12 +305,15 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         }
         pause_ms(e->delay_ms);
         if (generated < p->max_tokens &&
-            (atomic_load(&e->cancel) || (on_progress && on_progress(user, n_ids + generated, n_ids)))) {
-            last_request.cancelled_by_progress = 1;
+            (atomic_load(&e->cancels) != cancels || (on_progress && on_progress(user, n_ids + generated, n_ids)))) {
+            cancelled = 1;
             status = TORCH_ENGINE_CANCELLED, finish = TORCH_ENGINE_FINISH_CANCELLED;
         }
     }
+    free(answer);
+    lock_state();
     last_request.generated = generated;
+    last_request.cancelled_by_progress = cancelled, last_request.stopped_by_tokens = stopped;
     /* what the next request may keep: the stable prefix, when the whole prompt was fed */
     memcpy(e->sequence, ids, sizeof(int32_t) * (size_t)n_ids);
     e->stable = status == TORCH_ENGINE_OK ? stable : 0;
@@ -318,22 +338,25 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                 ++s.checkpoints_memory;
         }
     e->last = s;
+    unlock_state();
+    free(keyed);
     if (stats)
         copy_stats(stats, &s);
-    atomic_store(&running, 0);
-    atomic_store(&e->busy, 0);
+    atomic_fetch_sub(&running, 1);
+    atomic_fetch_sub(&e->busy, 1);
     return status;
 }
 
 void torch_engine_cancel(torch_engine* e) {
     if (e)
-        atomic_store(&e->cancel, 1);
+        atomic_fetch_add(&e->cancels, 1);
 }
 
 torch_engine_status torch_engine_reset(torch_engine* e) {
     if (!e)
         return TORCH_ENGINE_INVALID;
-    if (atomic_exchange(&e->busy, 1))
+    int idle = 0;
+    if (!atomic_compare_exchange_strong(&e->busy, &idle, e->slots)) /* no request starts meanwhile */
         return TORCH_ENGINE_BUSY;
     e->stable = 0;
     for (int i = 0; i < MAX_PREFIXES; ++i) {

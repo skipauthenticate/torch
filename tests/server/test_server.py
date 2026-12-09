@@ -85,19 +85,21 @@ def look(url, text="What is in the picture?"):
 
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
-                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0):
+                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
-                               vision_max_tokens=vision_max_tokens)
-        self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens)
+                               vision_max_tokens=vision_max_tokens, slots=slots)
+        self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
+                             slots=slots)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
-        self.server.worker.join(5)
+        for w in self.server.workers:
+            w.join(5)
         self.engine.close()
 
     def request(self, method, path, body=None, headers=None, raw=None):
@@ -524,6 +526,27 @@ class Limits(unittest.TestCase):
                 t.join()
             self.assertIn(429, results)
             self.assertIn(200, results)
+        finally:
+            s.close()
+
+    def test_slots_run_requests_at_once(self):
+        # two slots: two requests at once take about one's time, not two
+        s = Running(delay_ms=60, slots=2)
+        try:
+            answer(*["word "] * 30)
+            started = time.monotonic()
+            self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
+            alone = time.monotonic() - started
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(s.chat({"reasoning_effort": "none"})[0]))
+                       for _ in range(2)]
+            started = time.monotonic()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(results, [200, 200])
+            self.assertLess(time.monotonic() - started, 1.5 * alone)
         finally:
             s.close()
 

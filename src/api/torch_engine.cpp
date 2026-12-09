@@ -7,9 +7,11 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/error.h"
@@ -22,18 +24,51 @@ using namespace torch;
 
 struct torch_engine {
     model::Options options;
-    std::unique_ptr<model::Model> model;
-    std::unique_ptr<model::Draft> draft;
+    // per slot (options.slots): its sequence (models[0] loads the model), its draft layer (none without one) and the
+    // generator that runs its requests
+    std::vector<std::unique_ptr<model::Model>> models;
+    std::vector<std::unique_ptr<model::Draft>> drafts;
     std::unique_ptr<model::Vision> vision;
-    std::unique_ptr<runtime::Generator> generator;
+    std::vector<std::unique_ptr<runtime::Generator>> generators;
     int swaps = 0;
-    std::mutex busy;                  // one request at a time
-    std::atomic<bool> cancel{false};  // torch_engine_cancel(): read after each window and chunk
-    std::string error;
-    torch_engine_stats last{};
+    mutable std::mutex mutex;    // the fields below
+    std::vector<char> busy;      // the slots running a request
+    std::vector<uint64_t> used;  // when each slot last took a request
+    uint64_t clock = 0;
+    std::atomic<uint64_t> cancels{0};  // torch_engine_cancel()s: a request reads it after each window and chunk
+    std::map<std::thread::id, std::string> errors;  // the last failure of each thread's calls
+    std::map<std::thread::id, torch_engine_stats> last;
 };
 
 namespace {
+
+// The calling thread's last failure on e (torch_engine_error).
+void fail(torch_engine* e, std::string message) {
+    const std::lock_guard lock(e->mutex);
+    e->errors[std::this_thread::get_id()] = std::move(message);
+}
+
+// The free slot whose sequence the prompt resumes furthest (the end of its last prefill, when the prompt starts with
+// its tokens up to there: Generator::generate), else the one least recently used; -1 when every slot runs a request.
+// Holds e->mutex.
+int pick_slot(const torch_engine& e, std::span<const int32_t> prompt) {
+    int best = -1;
+    size_t reach = 0;
+    for (size_t i = 0; i < e.busy.size(); ++i) {
+        if (e.busy[i])
+            continue;
+        const std::vector<int32_t>& seq = e.generators[i]->sequence();
+        const int end = e.models[i]->prefill_end();
+        const size_t at = end > 0 && static_cast<size_t>(end) <= seq.size() &&
+                                  static_cast<size_t>(end) < prompt.size() &&
+                                  std::equal(seq.begin(), seq.begin() + end, prompt.begin())
+                              ? static_cast<size_t>(end)
+                              : 0;
+        if (best < 0 || at > reach || (at == reach && e.used[i] < e.used[static_cast<size_t>(best)]))
+            best = static_cast<int>(i), reach = at;
+    }
+    return best;
+}
 
 constexpr int kSpecDrafts = 5;
 constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
@@ -73,7 +108,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const bool abi1 = o && o->struct_size == offsetof(torch_engine_options, fast_prefill);
     const bool abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
     const bool abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3) || !o->model) {
+    const bool abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
+    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4) ||
+        !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
         return TORCH_ENGINE_INVALID;
@@ -91,6 +128,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         prefix.reserve(opt.reserve);
         opt.model = o->model;
         opt.context = o->context;
+        opt.slots = abi1 || abi2 || abi3 || abi4 ? 1 : std::max(1, o->slots);
+        if (opt.slots > 1 && prefix.enabled())  // shortcut: one slot's checkpoints, until the cache is shared
+            throw Error("Prompt checkpoints take one slot for now: give slots 1 or no prefix memory and disk.");
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");
@@ -112,7 +152,7 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
                 for (long id; in >> id;)
                     vocab.push_back(static_cast<int32_t>(id));
             }
-            opt.reserve.push_back(model::Draft::reservation(opt.model, o->draft, variants, opt.context));
+            opt.reserve.push_back(model::Draft::reservation(opt.model, o->draft, variants, opt.context, opt.slots));
         }
         const char* vision = !abi1 && !abi2 && !abi3 ? o->vision : nullptr;
         const int vision_tokens = vision && o->vision_max_tokens > 0 ? o->vision_max_tokens : kVisionTokens;
@@ -120,14 +160,23 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
             opt.images = true;
             opt.reserve.push_back(model::Vision::reservation(vision, vision_tokens));
         }
-        e->model = std::make_unique<model::Model>(opt);
-        if (o->draft)
-            e->draft = std::make_unique<model::Draft>(*e->model, o->draft, variants, vocab, opt.context);
+        e->models.push_back(std::make_unique<model::Model>(opt));
+        for (int i = 1; i < opt.slots; ++i)
+            e->models.push_back(std::make_unique<model::Model>(*e->models[0], i));
+        for (int i = 0; o->draft && i < opt.slots; ++i)
+            e->drafts.push_back(
+                i == 0 ? std::make_unique<model::Draft>(*e->models[0], o->draft, variants, vocab, opt.context)
+                       : std::make_unique<model::Draft>(*e->drafts[0], *e->models[static_cast<size_t>(i)]));
         if (vision)
-            e->vision =
-                std::make_unique<model::Vision>(vision, e->model->config().n_embd, vision_tokens, e->model->stream());
-        e->generator = std::make_unique<runtime::Generator>(*e->model, e->draft.get(), 1, opt.prefill_columns, prefix);
-        e->generator->set_vision(e->vision.get());
+            e->vision = std::make_unique<model::Vision>(vision, e->models[0]->config().n_embd, vision_tokens,
+                                                        e->models[0]->stream());
+        for (size_t i = 0; i < e->models.size(); ++i) {
+            e->generators.push_back(std::make_unique<runtime::Generator>(
+                *e->models[i], e->drafts.empty() ? nullptr : e->drafts[i].get(), 1, opt.prefill_columns, prefix));
+            e->generators.back()->set_vision(e->vision.get());
+        }
+        e->busy.assign(e->models.size(), 0);
+        e->used.assign(e->models.size(), 0);
         *engine = e.release();
         return TORCH_ENGINE_OK;
     } catch (const std::exception& x) {
@@ -141,37 +190,34 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                                           torch_engine_on_progress on_progress, void* user, torch_engine_stats* stats) {
     if (!e)
         return TORCH_ENGINE_INVALID;
-    const std::unique_lock lock(e->busy, std::try_to_lock);
-    if (!lock.owns_lock())
-        return TORCH_ENGINE_BUSY;
-    e->error.clear();
+    fail(e, "");
     const bool abi4 = p && p->struct_size == sizeof(torch_engine_params);
     const bool extended = abi4 || (p && p->struct_size == kAbi3Params);
     if (!ids || n_ids < 1 || stable < 0 || stable > n_ids || !p || (!extended && p->struct_size != kOldParams) ||
         p->max_tokens < 1 || (stats && !stats_size(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
-        (p->speculative && !e->draft)) {
-        e->error =
-            "Pass ids, a stable length of 0 to n_ids, torch_engine_params and torch_engine_stats with their "
-            "struct_size, max_tokens of at least 1, and speculative only with a draft file.";
+        (p->speculative && e->drafts.empty())) {
+        fail(e,
+             "Pass ids, a stable length of 0 to n_ids, torch_engine_params and torch_engine_stats with their "
+             "struct_size, max_tokens of at least 1, and speculative only with a draft file.");
         return TORCH_ENGINE_INVALID;
     }
     if (extended) {
         if (p->n_checkpoints < 0 || p->n_checkpoints > n_ids ||
             (p->n_checkpoints && (!p->checkpoints || !p->checkpoint_kinds))) {
-            e->error = "Give one position and kind per checkpoint.";
+            fail(e, "Give one position and kind per checkpoint.");
             return TORCH_ENGINE_INVALID;
         }
         for (int i = 0; i < p->n_checkpoints; ++i) {
             if (p->checkpoints[i] < 1 || p->checkpoints[i] > (stable ? stable : n_ids) ||
                 (p->checkpoint_kinds[i] != 1 && p->checkpoint_kinds[i] != 2)) {
-                e->error = "The checkpoint position or kind is outside the stable prompt.";
+                fail(e, "The checkpoint position or kind is outside the stable prompt.");
                 return TORCH_ENGINE_INVALID;
             }
         }
     }
     const int n_images = abi4 ? p->n_images : 0;
     if (n_images != 0 && (n_images < 0 || !p->images || !e->vision)) {
-        e->error = e->vision ? "Give the images with their count." : "This engine was opened without a vision encoder.";
+        fail(e, e->vision ? "Give the images with their count." : "This engine was opened without a vision encoder.");
         return TORCH_ENGINE_INVALID;
     }
     // Each image: a size the encoder takes, and its tokens inside the stable prompt, after the previous image's,
@@ -182,20 +228,35 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         try {
             n = im.rgb ? e->vision->tokens(im.width, im.height) : 0;
         } catch (const std::exception& x) {
-            e->error = x.what();
+            fail(e, x.what());
             return TORCH_ENGINE_INVALID;
         }
-        const int32_t image_token = e->model->config().image_token;
+        const int32_t image_token = e->models[0]->config().image_token;
         if (!im.rgb || im.start < end || int64_t{im.start} + n > (stable ? stable : n_ids) ||
             std::any_of(ids + im.start, ids + im.start + n, [&](int32_t id) { return id != image_token; })) {
-            e->error = "Image " + std::to_string(i) + " needs its pixels and its " + std::to_string(n) +
-                       " tokens (each " + std::to_string(image_token) +
-                       ") inside the stable prompt, after the previous image's.";
+            fail(e, "Image " + std::to_string(i) + " needs its pixels and its " + std::to_string(n) + " tokens (each " +
+                        std::to_string(image_token) + ") inside the stable prompt, after the previous image's.");
             return TORCH_ENGINE_INVALID;
         }
         end = im.start + n;
     }
-    e->cancel = false;  // a cancel before this request does not stop it
+    int slot = -1;
+    {
+        const std::lock_guard lock(e->mutex);
+        if ((slot = pick_slot(*e, std::span(ids, static_cast<size_t>(n_ids)))) < 0)
+            return TORCH_ENGINE_BUSY;
+        e->busy[static_cast<size_t>(slot)] = 1;
+    }
+    struct Free {  // the slot takes the next request once this one returns, however it ends
+        torch_engine* e;
+        size_t slot;
+        ~Free() {
+            const std::lock_guard lock(e->mutex);
+            e->busy[slot] = 0, e->used[slot] = ++e->clock;
+        }
+    } const free_slot{e, static_cast<size_t>(slot)};
+    model::Model& model = *e->models[static_cast<size_t>(slot)];
+    const uint64_t cancels = e->cancels.load();  // a cancel before this request does not stop it
     try {
         runtime::Request r;
         r.prompt.assign(ids, ids + n_ids);
@@ -215,7 +276,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         // Long copied passages, checked up to copy_window_limit() positions at once (the generator decides when), for
         // every speculative request of an ABI 3 caller: TORCH_ENGINE_SPECULATIVE_BUFFERED no longer differs.
         if (extended && p->speculative)
-            r.copy_depth = std::max(r.copy_depth, e->model->copy_window_limit() - 1);
+            r.copy_depth = std::max(r.copy_depth, model.copy_window_limit() - 1);
         r.draft_depth = r.spec;  // without speculation the draft layer only keeps its K/V rows
         r.swaps_after_prompt = e->swaps;
         r.window = model::kMaxColumns;
@@ -238,13 +299,12 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                 return on_tokens(user, t.data(), static_cast<int32_t>(t.size())) == 0;
             };
         o.on_progress = [&](size_t fed, size_t prompt) {
-            return !e->cancel.load() &&
+            return e->cancels.load() == cancels &&
                    !(on_progress && on_progress(user, static_cast<int32_t>(fed), static_cast<int32_t>(prompt)) != 0);
         };
-        const runtime::Result res = e->generator->generate(r, o);
-        const model::ExpertStats x = e->model->expert_stats();
-        torch_engine_stats& s = e->last;
-        s = {};
+        const runtime::Result res = e->generators[static_cast<size_t>(slot)]->generate(r, o);
+        const model::ExpertStats x = model.expert_stats();
+        torch_engine_stats s{};
         s.struct_size = sizeof(torch_engine_stats);
         s.prompt_tokens = n_ids;
         s.cached_tokens = res.resume.rewound ? static_cast<int32_t>(res.resume.at) : 0;
@@ -268,29 +328,34 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         s.checkpoints_disk = res.prefix.on_disk;
         if (stats)
             write_stats(stats, s);
+        {
+            const std::lock_guard lock(e->mutex);
+            e->last[std::this_thread::get_id()] = s;
+        }
         return res.cancelled ? TORCH_ENGINE_CANCELLED : TORCH_ENGINE_OK;
     } catch (const std::exception& x) {
-        e->error = x.what();
+        fail(e, x.what());
         return TORCH_ENGINE_ERROR;
     }
 }
 
 void torch_engine_cancel(torch_engine* e) {
     if (e)
-        e->cancel = true;
+        ++e->cancels;
 }
 
 torch_engine_status torch_engine_reset(torch_engine* e) {
     if (!e)
         return TORCH_ENGINE_INVALID;
-    const std::unique_lock lock(e->busy, std::try_to_lock);
-    if (!lock.owns_lock())
+    const std::lock_guard lock(e->mutex);  // no request starts meanwhile
+    if (std::any_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
         return TORCH_ENGINE_BUSY;
     try {
-        e->generator->forget();
+        for (const auto& g : e->generators)
+            g->forget();
         return TORCH_ENGINE_OK;
     } catch (const std::exception& x) {
-        e->error = x.what();
+        e->errors[std::this_thread::get_id()] = x.what();
         return TORCH_ENGINE_ERROR;
     }
 }
@@ -300,13 +365,19 @@ torch_engine_status torch_engine_forget(torch_engine* e) {
 }
 
 const char* torch_engine_error(const torch_engine* e) {
-    return e ? e->error.c_str() : "";
+    if (!e)
+        return "";
+    const std::lock_guard lock(e->mutex);  // the thread's string stays until its next call
+    const auto at = e->errors.find(std::this_thread::get_id());
+    return at == e->errors.end() ? "" : at->second.c_str();
 }
 
 torch_engine_status torch_engine_last_stats(const torch_engine* e, torch_engine_stats* stats) {
     if (!e || !stats || !stats_size(stats->struct_size))
         return TORCH_ENGINE_INVALID;
-    write_stats(stats, e->last);
+    const std::lock_guard lock(e->mutex);
+    const auto at = e->last.find(std::this_thread::get_id());
+    write_stats(stats, at == e->last.end() ? torch_engine_stats{} : at->second);
     return TORCH_ENGINE_OK;
 }
 

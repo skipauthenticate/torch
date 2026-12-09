@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -227,6 +228,21 @@ public:
     // was cancelled and cancelled() is true. The sequence is unchanged, so a later request can extend it.
     void cancel() noexcept;
     bool cancelled() const noexcept;  // the last verify() or decode() was cancelled
+
+    // Batching (Options::slots; docs/architecture.md): the slots' threads call these at once. verify() is a meeting
+    // point: the windows of the slots that wait in it run together, one segment of columns each (at most kMaxColumns in
+    // all, first come first), once every slot of the last window has called verify(), prefill() or leave() again (its
+    // columns of the shared buffers are read until then: logits(), sample(), accept(), residual()). A prefill()
+    // waits while another slot's prompt holds the chunk (until that slot's next verify() or leave()). Each call's
+    // results are its slot's, as if it ran alone.
+    // The request on this slot is over: its last window is kept whole (as the next verify() would), and the other
+    // slots' windows stop waiting for it.
+    void leave() noexcept;
+    // Another slot takes part in windows (from its first verify() to its leave()).
+    bool shared() const;
+    // The stream's lock, which the calls above take themselves: work on stream() outside them (the draft layer, the
+    // vision encoder) holds it.
+    std::unique_lock<std::mutex> stream_lock() const;
 
 private:
     struct Impl;

@@ -50,14 +50,19 @@ struct Drafted {
 class Draft {
 public:
     // The memory a Draft of these variants takes, as a budget line: pass it in Options::reserve so the trunk's top-up
-    // leaves room for it. Throws Error when a file cannot be read or is not the supported one.
+    // leaves room for it. With `slots`, the drafts of that many slots (one set of weights). Throws Error when a file
+    // cannot be read or is not the supported one.
     static Reservation reservation(const std::filesystem::path& model, const std::filesystem::path& file,
-                                   const std::vector<DraftVariant>& variants, int context);
+                                   const std::vector<DraftVariant>& variants, int context, int slots = 1);
 
     // Loads the draft file for `trunk`, whose sequence it drafts from. vocab: token ids, most frequent first, at least
     // as many as the largest head_rows. Throws Error when the file or the vocabulary is not usable, or memory is short.
     Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
           std::vector<int32_t> vocab, int context);
+    // The draft layer of another slot of first's trunk (Options::slots), drafting from `trunk`, that slot's Model:
+    // first's weights and head rows, its own K/V caches and activations. It runs while first's runs (each run() holds
+    // the trunk's stream_lock()).
+    Draft(const Draft& first, const Model& trunk);
     Draft(const Draft&) = delete;
     Draft& operator=(const Draft&) = delete;
     ~Draft();

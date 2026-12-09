@@ -1,8 +1,9 @@
 """The HTTP side: POST /v1/chat/completions (streamed or not), GET /v1/models, GET /health.
 
-Standard library only. HTTP threads parse and check requests; one worker thread owns the engine and runs one request
-at a time from a short queue (429 when it is full). The worker polls the client's socket between windows and prefill
-chunks (the C API's progress callback) and cancels when the client has gone, also for requests that do not stream.
+Standard library only. HTTP threads parse and check requests; worker threads, one per engine slot, run them from one
+short queue (429 when it is full), each request in a slot of its own. A worker polls its client's socket between
+windows and prefill chunks (the C API's progress callback) and cancels when the client has gone, also for requests that
+do not stream.
 """
 import hmac
 import ipaddress
@@ -183,18 +184,11 @@ class Job:
 
 
 class Worker(threading.Thread):
-    """The one thread that calls the engine."""
+    """A thread that calls the engine: one request at a time from the server's queue."""
 
-    def __init__(self, engine, depth):
-        super().__init__(name="engine", daemon=True)
-        self.engine, self.jobs = engine, queue.Queue(maxsize=depth)
-
-    def submit(self, job):
-        try:
-            self.jobs.put_nowait(job)
-        except queue.Full:
-            raise RequestError(429, "The server is busy with other requests; try again shortly.", code="busy",
-                               kind="rate_limit_error") from None
+    def __init__(self, engine, jobs, index):
+        super().__init__(name=f"engine-{index}", daemon=True)
+        self.engine, self.jobs = engine, jobs
 
     def run(self):
         while True:
@@ -241,7 +235,7 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, chat, engine, model_name, api_key=None, queue_depth=4, max_tokens_default=None,
-                 max_body=16 << 20):
+                 max_body=16 << 20, slots=1):
         super().__init__(address, Handler)
         self.chat, self.engine, self.model_name, self.api_key = chat, engine, model_name, api_key
         self.max_tokens_default, self.max_body = max_tokens_default, max_body
@@ -249,11 +243,21 @@ class Server(ThreadingHTTPServer):
         host = address[0]
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
         self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
-        self.worker = Worker(engine, queue_depth)
-        self.worker.start()
+        self.jobs = queue.Queue(maxsize=queue_depth)
+        self.workers = [Worker(engine, self.jobs, i) for i in range(slots)]
+        for w in self.workers:
+            w.start()
+
+    def submit(self, job):
+        try:
+            self.jobs.put_nowait(job)
+        except queue.Full:
+            raise RequestError(429, "The server is busy with other requests; try again shortly.", code="busy",
+                               kind="rate_limit_error") from None
 
     def server_close(self):
-        self.worker.jobs.put(None)
+        for _ in self.workers:
+            self.jobs.put(None)
         super().server_close()
 
 
@@ -303,7 +307,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._check(False)
             if self.path in ("/health", "/v1/health"):
-                return self._json(200, {"status": "ok", "queued": self.server.worker.jobs.qsize()})
+                return self._json(200, {"status": "ok", "queued": self.server.jobs.qsize()})
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [
                     {"id": self.server.model_name, "object": "model", "created": self.server.created,
@@ -332,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise RequestError(400, "The request body must be a JSON object.")
             job, stream, usage = self._prepare(body)
-            self.server.worker.submit(job)
+            self.server.submit(job)
         except RequestError as e:
             self.close_connection = True
             return self._error(e)
