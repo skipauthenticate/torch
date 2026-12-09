@@ -13,6 +13,8 @@
   board_gates.py URL agents N                      an agent's subagents: N streamed requests at once with one long
                                                    system prompt and tools, on a fresh server, then with new tasks:
                                                    each one's time to its first token and reused tokens, and tok/s
+  board_gates.py TOKENIZER agents-dry N            the agents gate's requests through the server's own checks and
+                                                   chat template, without a server: their prompt tokens
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
@@ -99,7 +101,7 @@ QUESTIONS = ["Write a Python function that checks whether a string is a palindro
              "Write a story of about 150 words about a lost key."]
 
 
-TOOLS = [("read_file", "Read a file of the repository and return its text.", ("path",)),
+AGENT_TOOLS = [("read_file", "Read a file of the repository and return its text.", ("path",)),
          ("write_file", "Replace the text of a file of the repository.", ("path", "text")),
          ("list_directory", "List the files and directories under a path.", ("path",)),
          ("search", "Search the repository's files for a regular expression and return the matching lines.",
@@ -110,7 +112,7 @@ TOOLS = [("read_file", "Read a file of the repository and return its text.", ("p
          ("build", "Build a CMake target and return the compiler's messages.", ("target",)),
          ("run_tests", "Run the tests whose names match a pattern and return their results.", ("pattern",)),
          ("web_search", "Search the web and return the first results' titles and addresses.", ("query",))]
-TASKS = ["Summarize design decision 7 in three sentences.",
+AGENT_TASKS = ["Summarize design decision 7 in three sentences.",
          "Which kernels does the document name for prefill? List them with one line each.",
          "Explain how a verify window keeps each column bitwise equal to one-token decoding.",
          "What does the memory budget reserve, and why?",
@@ -142,24 +144,46 @@ def stream(url, body):
             "prompt": usage.get("prompt_tokens", 0), "cached": torch.get("cached_tokens", 0)}
 
 
-def agents(url, n):
-    import threading
-
+def agent_bodies(n):
+    """The agents gate's two rounds, (label, n request bodies): one system prompt and tools, a task each."""
     docs = Path(__file__).resolve().parents[2] / "docs"
     system = ("You are a coding agent working in the Torch repository: use the tools to read and change its files. "
               "Its architecture and its server guide, for reference:\n\n" + (docs / "architecture.md").read_text() +
               "\n\n" + (docs / "server.md").read_text())
     tools = [{"type": "function", "function": {"name": name, "description": text, "parameters": {
         "type": "object", "properties": {a: {"type": "string", "description": f"The {a}."} for a in args},
-        "required": list(args)}}} for name, text, args in TOOLS]
-    for label, tasks in (("cold", TASKS[:n]), ("warm", TASKS[n:2 * n])):
+        "required": list(args)}}} for name, text, args in AGENT_TOOLS]
+    return [(label, [{"messages": [{"role": "system", "content": system}, {"role": "user", "content": task}],
+                      "tools": tools, "max_tokens": 256, "stream": True, "stream_options": {"include_usage": True}}
+                     for task in tasks])
+            for label, tasks in (("cold", AGENT_TASKS[:n]), ("warm", AGENT_TASKS[n:2 * n]))]
+
+
+def agents_dry(tokenizer, n):
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
+    from torch_server.chat import Chat
+    from torch_server.http import Handler
+
+    engine = SimpleNamespace(context=65536, vision_tokens=0, has_draft=True)
+    handler = SimpleNamespace(server=SimpleNamespace(chat=Chat(tokenizer), engine=engine, max_tokens_default=None),
+                              connection=None)
+    for label, bodies in agent_bodies(n):
+        for i, body in enumerate(bodies):
+            job, _, _ = Handler._prepare(handler, json.loads(json.dumps(body)))
+            print(f"agents-dry {label} {i}: {len(job.ids)} prompt tokens, stable {job.stable}, "
+                  f"checkpoints {job.params['checkpoints']}")
+
+
+def agents(url, n):
+    import threading
+
+    for label, bodies in agent_bodies(n):
         results = [None] * n
 
-        def one(i, tasks=tasks, results=results):
-            results[i] = stream(url, {"messages": [{"role": "system", "content": system},
-                                                   {"role": "user", "content": tasks[i]}],
-                                      "tools": tools, "max_tokens": 256, "stream": True,
-                                      "stream_options": {"include_usage": True}})
+        def one(i, bodies=bodies, results=results):
+            results[i] = stream(url, bodies[i])
 
         start = time.monotonic()
         threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
@@ -402,4 +426,4 @@ if __name__ == "__main__":
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
          "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
-         "agents": lambda: agents(a[0], int(a[2]))}[a[1]]()
+         "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]))}[a[1]]()
