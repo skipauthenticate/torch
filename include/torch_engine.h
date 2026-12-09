@@ -7,7 +7,7 @@
  * from an earlier request. Without extra storage it can rewind its slot's previous stable prompt.
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each struct
- * starts with its size. The library accepts the sizes from ABI 1, 2, 3, 4 and 5.
+ * starts with its size. The library accepts the sizes from ABI 1 to 6.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
  * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
@@ -28,7 +28,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 5
+#define TORCH_ENGINE_ABI_VERSION 6
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -72,6 +72,9 @@ typedef struct torch_engine_options {
     int64_t slots; /* ABI 5 (64 bits, so that the struct's size differs from ABI 4's, padding included): requests
                     * that run at once (0: one), 1 to 8, each with a KV cache of `context` tokens. More
                     * than one needs every expert resident. The saved prefixes are the slots' together. */
+    const int32_t* slot_contexts; /* ABI 6: each slot's context instead of `context` (`slots` values, or NULL), for
+                                   * example one long slot and three shorter ones; sizes that differ must all be above
+                                   * 2,048 tokens. A request takes a slot its prompt fits in. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
  * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the
@@ -140,7 +143,9 @@ TORCH_ENGINE_API torch_engine_status torch_engine_open(const torch_engine_option
  * length a later turn's prompt will share (the template rendered without the generation prompt). Writes the
  * generated tokens through on_tokens (may be NULL) and the request's numbers to *stats (may be NULL). It takes a free
  * slot: the one whose last prompt this one continues furthest, else the one least recently used; BUSY when there is
- * none. */
+ * none. With slots of different contexts (slot_contexts), the free slots that hold the prompt and max_tokens come
+ * first, then those that hold the prompt (max_tokens is then cut to the slot's room), the smaller first at equal
+ * reach; when only a busy slot holds the prompt, the call waits for it; INVALID when no slot does. */
 TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine, const int32_t* ids, int32_t n_ids,
                                                            int32_t stable, const torch_engine_params* params,
                                                            torch_engine_on_tokens on_tokens,

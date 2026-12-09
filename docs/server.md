@@ -234,7 +234,9 @@ GPU's passes over the weights (architecture decision 16). While others decode, t
 8 columns, the likeliest first, and a new prompt is read in chunks of 512 tokens that take at most about half of the
 GPU's time. A request takes the slot whose last prompt it continues furthest, so a conversation's next turn finds its
 earlier turns' state there; saved prefixes (`--prefix-memory-gib`, `--prefix-disk`) serve every slot. More than one
-slot needs every expert resident.
+slot needs every expert resident. `--contexts 262144,65536,65536,65536` gives each slot its own size instead (and
+sets `--slots`): a long request takes the long slot, shorter ones the others, and a request that gives no
+`max_tokens` may generate until its slot is full.
 
 ## Limits and cancelling
 

@@ -85,6 +85,9 @@ struct Options {
     // Sequences the model holds at once, 1 to kMaxColumns, each with a KV cache of `context` tokens: the first
     // Model is slot 0, Model(first, slot) the others (docs/architecture.md, batching).
     int slots = 1;
+    // Each slot's context instead (`slots` values, each 1 to kMaxContext; empty: `context` each), for example one long
+    // slot and three shorter ones. Slots of different sizes must all be above the indexer's top-k (Config) or none.
+    std::vector<int> contexts;
 };
 
 // An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
@@ -136,6 +139,7 @@ public:
     DecodeTimes decode_times() const noexcept;
     RouteCounts route_counts() const;  // how often each (layer, expert) was routed so far (waits for the GPU)
     int position() const noexcept;     // tokens in the sequence so far
+    int context() const noexcept;      // tokens this slot's KV cache holds (Options::context or contexts)
 
     // Appends `token` to the sequence and runs it through the model. The decode loop does not throw
     // (CONTRIBUTING.md): when the token is out of range, the context is full, or the GPU or a read fails, it returns

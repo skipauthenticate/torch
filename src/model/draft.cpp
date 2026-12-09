@@ -242,7 +242,7 @@ struct Draft::Impl {
           cfg(m.config()),
           tw(m.weights()),
           stream(m.stream()),
-          context(first.context),
+          context(m.context()),
           w(first.w),
           variants(first.variants),
           vocab(first.vocab),
@@ -637,7 +637,9 @@ struct Draft::Impl {
         Impl& lead = *jobs[0]->d;
         const bool together =
             jobs.size() > 1 && lead.batchable() &&
-            std::all_of(jobs.begin(), jobs.end(), [&](const Job* j) { return j->variant == jobs[0]->variant; });
+            std::all_of(jobs.begin(), jobs.end(), [&](const Job* j) {  // one ring size: lead's positions are rows
+                return j->variant == jobs[0]->variant && ring_rows(j->d->context) == ring_rows(lead.context);
+            });
         if (!together) {
             for (const Job* j : jobs)
                 j->d->run(*j);

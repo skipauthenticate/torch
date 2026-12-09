@@ -563,7 +563,12 @@ request gets alone, bit for bit.
   another slot whose KV cache still holds them.
 
 Several slots need every expert resident: a miss would stall every request of the pass. `--slots 4 --context 65536`
-takes about the memory of one 262,144-token slot.
+takes about the memory of one 262,144-token slot. Slots may differ in size (`Options::contexts`, the C API's
+`slot_contexts`, `torch_server --contexts 262144,65536,65536,65536`): each slot's KV rows and indexer keys are its
+own size, the windows' shared buffers the largest's, and slots that differ must all use sparse attention (above
+2,048 tokens), which reads only the positions before each column, so a slot's tokens do not depend on its size. A
+request takes a free slot that holds its prompt and max_tokens, the smaller first; else one that holds its prompt,
+with max_tokens cut to the slot's room; it waits when only a busy slot holds its prompt.
 
 ## Numerics and determinism
 

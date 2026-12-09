@@ -95,8 +95,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const int abi2 = o && o->struct_size == offsetof(torch_engine_options, prefix_memory_bytes);
     const int abi3 = o && o->struct_size == offsetof(torch_engine_options, vision);
     const int abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
-    if (!o || !engine || (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4) ||
-        !o->model || o->context < 1 || o->prefill_columns < 1) {
+    const int abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
+    if (!o || !engine ||
+        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5) || !o->model ||
+        o->context < 1 || o->prefill_columns < 1) {
         if (error && error_size)
             snprintf(error, error_size, "stub: bad options");
         return TORCH_ENGINE_INVALID;
@@ -110,6 +112,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     }
     e->context = o->context, e->prefill = o->prefill_columns;
     e->slots = abi1 || abi2 || abi3 || abi4 || o->slots < 1 ? 1 : o->slots > 8 ? 8 : (int32_t)o->slots;
+    if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && o->slot_contexts) /* the largest slot's */
+        for (int32_t i = 0; i < e->slots; ++i)
+            e->context = o->slot_contexts[i] > e->context ? o->slot_contexts[i] : e->context;
     if (!abi1 && !abi2 && !abi3 && o->vision)
         e->vision_tokens = o->vision_max_tokens > 0 ? o->vision_max_tokens : 1024;
     last_fast_prefill = abi1 ? 0 : o->fast_prefill != 0;

@@ -85,13 +85,13 @@ def look(url, text="What is in the picture?"):
 
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
-                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1):
+                 prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
-                               vision_max_tokens=vision_max_tokens, slots=slots)
+                               vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts)
         self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
-                             slots=slots)
+                             slots=self.engine.slots)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -558,6 +558,15 @@ class Limits(unittest.TestCase):
                 t.join()
             self.assertEqual(results, [200, 200])
             self.assertLess(time.monotonic() - started, 1.5 * alone)
+        finally:
+            s.close()
+
+    def test_slot_contexts(self):
+        # one context per slot (ABI 6): the slots are as many, and a request may hold the largest
+        s = Running(contexts=[4096, 2048, 2048])
+        try:
+            self.assertEqual((s.engine.slots, s.engine.context), (3, 4096))
+            self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
         finally:
             s.close()
 

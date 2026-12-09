@@ -3,6 +3,15 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.9] - 2026-12-09
+
+### Added
+
+- Slots of different sizes: `torch_server --contexts 262144,65536,65536,65536` (the C API's `slot_contexts`, ABI 6)
+  gives one long slot and three shorter ones; each request takes a free slot that holds it, the smaller first, with
+  the same tokens it gets alone. One slot of 262,144 tokens and three of 65,536 decode four requests at
+  100.6 tok/s together and leave 15.7 GiB free after loading (four of 65,536: 18.8 GiB).
+
 ## [0.8.8] - 2026-12-09
 
 ### Changed
