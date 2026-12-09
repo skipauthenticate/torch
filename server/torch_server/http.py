@@ -457,8 +457,8 @@ class Handler(BaseHTTPRequestHandler):
         ext = body.get("torch") or {}
         if not isinstance(ext, dict):
             raise RequestError(400, "torch must be an object of this server's extensions.", "torch")
-        block = s.chat.system_boundary(ids, stable)
-        params["checkpoints"] = [(block, 1)] if block else []
+        # a shared system prompt and tools: a new conversation with the same ones restores them (saved prefixes)
+        params["checkpoints"] = [(end, 1) for end in s.chat.system_boundaries(ids, stable)]
         params["speculative"] = s.engine.has_draft and ext.get("speculative", True) is not False
         stop = body.get("stop")
         stops = [stop] if isinstance(stop, str) else (stop or [])

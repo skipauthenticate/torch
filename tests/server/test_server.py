@@ -254,6 +254,16 @@ class Templates(unittest.TestCase):
 
 
 class Prefixes(unittest.TestCase):
+    def test_system_blocks(self):
+        # a template may render the tools and the system message as blocks of their own: each one's end is marked
+        s, e = CHAT.system_start, CHAT.system_end
+        ids = s + [5] + e + s + [6, 7] + e + [9, 9]
+        first, second = len(s) + 1 + len(e), 2 * len(s) + 3 + 2 * len(e)
+        self.assertEqual(CHAT.system_boundaries(ids, len(ids)), [first, second])
+        self.assertEqual(CHAT.system_boundaries(ids, second - 1), [first])  # the second's delimiter is not stable
+        self.assertEqual(CHAT.system_boundary(ids, len(ids)), first)
+        self.assertEqual(CHAT.system_boundaries([9] + ids, len(ids) + 1), [])
+
     def test_interleaved_system_and_turn(self):
         server = Running(prefix_memory_bytes=2**30)
         self.addCleanup(server.close)
@@ -262,9 +272,10 @@ class Prefixes(unittest.TestCase):
         a = [system, {"role": "user", "content": "Explain attention."}]
         b = [system, {"role": "user", "content": "Explain experts."}]
         ids, stable = CHAT.prompt(a, False, None)
-        block = CHAT.system_boundary(ids, stable)
+        blocks = CHAT.system_boundaries(ids, stable)  # the last: the end of the system message
+        block = blocks[-1]
         self.assertGreater(block, 0)
-        self.assertEqual(CHAT.system_boundary(ids, block - 1), 0)
+        self.assertEqual(CHAT.system_boundaries(ids, block - 1), blocks[:-1])
 
         def send(messages):
             status, response = server.chat({"messages": messages, "reasoning_effort": "none"})
@@ -284,7 +295,7 @@ class Prefixes(unittest.TestCase):
         send(title)
         edited = send(a + [reply, {"role": "user", "content": "Give two examples."}])
         self.assertEqual(edited["cached_tokens"], first["stable_tokens"])
-        self.assertEqual(CHAT.system_boundary(*CHAT.prompt(title, False, None)), 0)
+        self.assertEqual(CHAT.system_boundaries(*CHAT.prompt(title, False, None)), blocks[:-1])  # the template's own
         self.assertEqual(server.engine.forget(), E.OK)
         self.assertEqual(send(b)["cached_tokens"], 0)
 
