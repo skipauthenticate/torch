@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-09
+
 ### Added
 
 - Several requests at once: `torch_server --slots N` (the C API's `slots`, ABI 5) runs up to 8 requests together,
@@ -15,6 +17,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
   prompt instead of reading it again. Saved prefixes serve every slot; while others decode, a prompt is read in
   chunks of 512 tokens that take at most about half of the GPU's time
   ([performance](docs/performance.md#several-requests-at-once)).
+
+### Changed
+
+- Long copied passages run their wide checks sooner, with the same tokens: a passage is cut before its first stop id
+  instead of skipped, the windows that continue it count whether they drafted or copied, and the gate starts at 24
+  copied tokens (it was 48). Rewriting a 2,300-token file through the server: 303.5 tok/s sampled (0.8.6: 239.4),
+  320.0 greedy (249.7); adding type hints 148.1 (130.1); new code and thinking unchanged
+  ([performance](docs/performance.md#long-copied-passages-start-sooner-087)).
 
 ### Fixed
 

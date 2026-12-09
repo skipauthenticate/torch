@@ -580,6 +580,29 @@ request):
 With the earlier draft layer (0.8.4, shard 1's) the sampled rewrite kept 40.6 tokens a window and ran at 277.0 tok/s;
 with Qwen's updated layer it keeps 28.4.
 
+#### Long copied passages start sooner (0.8.7)
+
+With Qwen's updated draft layer (0.8.5) the sampled rewrite kept 28.4 tokens a window where shard 1's layer kept 40.6.
+The same wide checks ran, but later in the passage: a passage that reached the prompt's end-of-turn token was not
+copied at all (218 tokens in 27 short windows), a draft window started the count of windows that continue a passage
+again, and a check that began a few tokens before the file's first change lost and doubled the gate. From 0.8.7 a
+passage is cut before its first stop id instead of skipped, the windows whose tokens continue it count whether they
+drafted or copied, and the gate starts at 24 copied tokens instead of 48 (it still doubles after a check that loses).
+Only which windows run changes: every request generates the same tokens.
+
+| UD-Q6_K_XL | 0.8.6 | 0.8.7 |
+| --- | ---: | ---: |
+| Rewrite a 2,300-token Python file with a function renamed, sampled | 239.4 (28.4) | 303.5 (65.4) |
+| The same through a `write_file` tool call, sampled | 225.5 (26.2) | 282.3 (54.3) |
+| The same, greedy | 249.7 (28.4) | 320.0 (65.4) |
+| Add type hints to a 1,100-token file, sampled | 130.1 (8.1) | 148.1 (15.3) |
+| Write new code, 500 tokens, sampled | 87.0 (4.5) | 87.4 (4.5) |
+| Think about a file at high effort, 700 tokens, sampled | 52.4 (2.3) | 52.9 (2.3) |
+
+Tokens per second through the server (tokens per window), both builds in one stop of the board. The race prompts
+generate the same tokens at the same speed: code review 70.1, prose 66.6 and repetition 142.9 tok/s (0.8.6: 69.8,
+65.8 and 143.2).
+
 #### Where a sampled window's time goes (0.8.2)
 
 A sampled window on the prose prompt (seed 7, the server's settings) takes 34.0 ms: 32.1 verifying and accepting, 2.0

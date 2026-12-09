@@ -40,8 +40,8 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 <sub>Generated tokens per second for three kinds of answer, then prompt tokens per second: 4,096-token prompts and
 256-token greedy answers, each number the median of three requests. Code review and prose are what most answers look
 like; repetition shows the most the draft layer can add. An answer that copies a passage of its prompt goes faster
-still: rewriting a 2,300-token file runs at 240 tok/s through the server
-([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.6). Qwen4-35B-A3B is
+still: rewriting a 2,300-token file runs at 303 tok/s through the server
+([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7). Qwen4-35B-A3B is
 measured with Torch 0.8.6, Qwen3.8-Flash-Next with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
