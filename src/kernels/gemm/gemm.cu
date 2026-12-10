@@ -2200,7 +2200,21 @@ __global__ void __launch_bounds__(kBfThreads, 1)
     }
 }
 
+int bw_blocks() {  // gemm_bf16_wide_kernel's: a block an SM
+    static const int sms = [] {
+        int device = 0, count = 0;
+        TORCH_CUDA_CHECK(cudaGetDevice(&device));
+        TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+        return count;
+    }();
+    return sms;
+}
+
 }  // namespace
+
+size_t gemm_bf16_workspace_bytes(int rows, int cols) {
+    return static_cast<size_t>((rows + kBfRows - 1) / kBfRows) * kBfRows * cols * 2 + bw_blocks() * kBwDeepBytes + 16;
+}
 
 void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, int columns, float silu_scale,
                cudaStream_t stream, const uint8_t* w2, int rows2, float* y2, void* workspace, size_t workspace_bytes) {
@@ -2220,12 +2234,7 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
     const dim3 grid(static_cast<unsigned>((columns + kBfCols - 1) / kBfCols),
                     static_cast<unsigned>((a.end + kBfRows - 1) / kBfRows));
     const size_t weight_bytes = size_t{grid.y} * kBfRows * cols * 2;
-    static const int sms = [] {
-        int device = 0, count = 0;
-        TORCH_CUDA_CHECK(cudaGetDevice(&device));
-        TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-        return count;
-    }();
+    const int sms = bw_blocks();
     const size_t deep_bytes = sms * kBwDeepBytes + 16;
     if (columns >= 256 && workspace && weight_bytes + deep_bytes <= workspace_bytes) {
         auto* weights = static_cast<uint4*>(workspace);
