@@ -1485,8 +1485,16 @@ struct Model::Impl {
                                               c.mixed, c.q8, E, stream);
                 });
             } else {
-                matvec(up, c.lo, c.hc_gate, false, columns);
-                kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                bool collapsed = false;  // a chunk's BF16 up rows and the collapse in one launch, no gate
+                if (prefilling && up.type == Type::BF16)
+                    stage(kBf16, [&] {
+                        collapsed = kernels::gemm_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8,
+                                                                columns, stream);
+                    });
+                if (!collapsed) {
+                    matvec(up, c.lo, c.hc_gate, false, columns);
+                    kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                }
             }
         }
         each_column(columns, [&] {

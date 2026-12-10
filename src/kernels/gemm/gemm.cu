@@ -2071,41 +2071,53 @@ __global__ void __launch_bounds__(kBfThreads, 1)
     }
 }
 
-// Rows of 320 values (40 chunks: a mixer's up projection), whose passes are one or two chunks, so that the tree's
-// folds weigh: pass 4 g runs lane l = bitrev3(g) (chunks l and l + 32), passes 4 g + 1, + 2, + 3 lanes l + 16, l + 8,
-// l + 24 (one chunk each). A block keeps its 64-row tile's weights in shared memory and runs every 128-column tile in
-// turn, a group of 4 passes (5 chunks) a stage; 4 x 8 a thread as gemm_bf16_wide_kernel lays out 8 x 8, levels 0 to 2
-// in registers (the folds inside a group fixed), 3 and 4 in shared memory.
-constexpr int kBuChunks = 40, kBuCols = 128;
-struct BuShared {
-    uint4 w[kBuChunks][kBfRows];
-    float4 x[2][5][2][kBuCols];       // a group's chunks, two stages
-    float deep[2][32][kBfThreads];    // levels 3 and 4
+// A mixer's up projection with hc_collapse as its epilogue: rows of 320 values (40 chunks), hc == 4. A block owns 32
+// elements of the 4 streams (128 rows, row r element r % 32 of stream r / 32), so a column's 32 mixed values and their
+// Q8 block come from one block and the gate never leaves shared memory. Each output's sum runs as gemm_bf16's: passes
+// of one or two chunks, so the tree's folds weigh: pass 4 g runs lane l = bitrev3(g) (chunks l and l + 32), passes
+// 4 g + 1, + 2, + 3 lanes l + 16, l + 8, l + 24 (one chunk each). The block keeps its weights in shared memory and
+// runs every 64-column tile in turn, a group of 4 passes (5 chunks) a stage; 4 x 8 a thread as gemm_bf16_wide_kernel
+// lays out 8 x 8, levels 0 to 2 and 4 in registers (the folds inside a group fixed), 3 in shared memory.
+constexpr int kBuChunks = 40, kBcRows = 128, kBcCols = 64, kBcPitch = kBcCols + 1;
+struct BcShared {
+    uint4 w[kBuChunks][kBcRows];
+    float4 x[2][5][2][kBcCols];  // a group's chunks, two stages
+    float deep[kBcRows * kBcPitch];  // level 3 (32 a thread), then a column tile's gate
 };
+static_assert(kBcRows * kBcPitch >= 32 * kBfThreads, "level 3 fits where the gate goes");
 
-__global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
+__global__ void __launch_bounds__(kBfThreads, 1)
+    gemm_bf16_collapse_kernel(const uint8_t* w, const float* x, const float* xn, float* mixed, BlockQ8* q8, int n,
+                              int columns) {
     extern __shared__ uint4 bf_shared[];
-    BuShared& sh = *reinterpret_cast<BuShared*>(bf_shared);
+    BcShared& sh = *reinterpret_cast<BcShared*>(bf_shared);
     const int t = static_cast<int>(threadIdx.x), lane = t % kWarp, warp = t / kWarp;
-    const int r0 = (warp % 2) * 32 + lane % 8, c0 = (warp / 2) * 32 + lane / 8;
-    const int tile = static_cast<int>(blockIdx.x), groups = (a.columns + kBuCols - 1) / kBuCols * 8;
-    const uint4* const wsrc = a.packed + int64_t{tile} * kBuChunks * kBfRows;
-    for (int i = t; i < kBuChunks * kBfRows; i += kBfThreads)
-        copy16(&sh.w[0][0] + i, wsrc + i);
+    const int r0 = (warp % 4) * 32 + lane % 8, c0 = (warp / 4) * 32 + lane / 8;
+    const int e0 = static_cast<int>(blockIdx.x) * 32, groups = (columns + kBcCols - 1) / kBcCols * 8;
+    for (int i = t; i < kBuChunks * kBcRows; i += kBfThreads) {
+        const int r = i / kBuChunks, c = i % kBuChunks;
+        const uint8_t* const row = w + (int64_t{r / 32} * n + e0 + r % 32) * kBuChunks * 16;
+        copy16(&sh.w[c][r], reinterpret_cast<const uint4*>(row) + c);
+    }
     const auto lane_of = [](int g) { return static_cast<int>(__brev(static_cast<unsigned>(g)) >> 29); };
-    const auto load = [&](int G) {  // group G % 8 of column tile G / 8: half t % 2 of column t / 2
+    const auto load = [&](int G) {  // group G % 8 of column tile G / 8: chunk m, half i % 2 of column i / 2 % 64
         if (G < groups) {
-            const int col = min(G / 8 * kBuCols + t / 2, a.columns - 1), l = lane_of(G % 8);
-            const float4* const src = reinterpret_cast<const float4*>(a.x + int64_t{col} * kBuChunks * 8) + t % 2;
-            constexpr int offset[5] = {0, 32, 16, 8, 24};
+            const int l = lane_of(G % 8);
 #pragma unroll
-            for (int m = 0; m < 5; ++m)
-                copy16(&sh.x[G % 2][m][t % 2][t / 2], src + 2 * (l + offset[m]));
+            for (int k = 0; k < 3; ++k) {
+                const int i = t + k * kBfThreads, m = i / (2 * kBcCols);
+                if (i < 5 * 2 * kBcCols) {
+                    const int col = min(G / 8 * kBcCols + i / 2 % kBcCols, columns - 1);
+                    const int chunk = l + (m == 0 ? 0 : m == 1 ? 32 : m == 2 ? 16 : m == 3 ? 8 : 24);
+                    copy16(&sh.x[G % 2][m][i % 2][i / 2 % kBcCols],
+                           reinterpret_cast<const float4*>(x + int64_t{col} * kBuChunks * 8) + i % 2 + 2 * chunk);
+                }
+            }
         }
         copy_commit();
     };
     load(0);  // with the weights
-    float n0[4][8], n1[4][8], n2[4][8], acc[4][8];
+    float n0[4][8], n1[4][8], n2[4][8], n3[4][8], acc[4][8];
     const auto settle = [&](float (&n)[4][8], bool add) {  // a pass's sum into level 0 or (add) level 1
 #pragma unroll
         for (int i = 0; i < 4; ++i)
@@ -2113,12 +2125,15 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
             for (int j = 0; j < 8; ++j)
                 n[i][j] = add ? n0[i][j] + acc[i][j] : acc[i][j];
     };
-    float* const deep = &sh.deep[0][0][t];
+    float* const d = &sh.deep[t];
     for (int G = 0; G < groups; ++G) {
         copy_wait<0>();
         __syncthreads();  // group G is in; every thread is past group G - 1, whose buffer the next load takes
         load(G + 1);
         const int s = G % 2, g = G % 8, l = lane_of(g);
+        if (g == 0)  // the epilogue's xn (4 x 128 B a column) into L2, 7 groups before it reads them
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                xn + (int64_t{min(G / 8 * kBcCols + t / 4, columns - 1)} * 4 + t % 4) * n + e0));
         bw_chunk<true>(sh.w[l], sh.x[s][0], r0, c0, acc);
         bw_chunk(sh.w[l + 32], sh.x[s][1], r0, c0, acc);
         settle(n0, false);
@@ -2133,7 +2148,6 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 acc[i][j] = n1[i][j] + (n0[i][j] + acc[i][j]);
-        float* const d = deep;
         switch (g) {
             case 0: case 2: case 4: case 6:
                 settle(n2, false);
@@ -2146,15 +2160,42 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
             case 3:
 #pragma unroll
                 for (int o = 0; o < 32; ++o)
-                    d[(32 + o) * kBfThreads] = d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]);
+                    n3[o / 8][o % 8] = d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]);
                 break;
-            default:
+            default: {
+                // hc_collapse's: a warp a column, a lane an element (8 columns a warp), xn's loads all in flight
+                const int col0 = G / 8 * kBcCols + warp * 8;
+                float v[8][4];
+#pragma unroll
+                for (int c = 0; c < 8; ++c)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        v[c][k] = xn[(int64_t{min(col0 + c, columns - 1)} * 4 + k) * n + e0 + lane];
 #pragma unroll
                 for (int o = 0; o < 32; ++o)
-                    acc[o / 8][o % 8] =
-                        d[(32 + o) * kBfThreads] + (d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]));
-                bw_store(a, tile * kBfRows + r0, G / 8 * kBuCols + c0, acc);
+                    acc[o / 8][o % 8] = n3[o / 8][o % 8] + (d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]));
+                __syncthreads();  // every thread has read its level 3; the gate takes its place
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        sh.deep[(r0 + 8 * i) * kBcPitch + c0 + 4 * j] = acc[i][j];
+                __syncthreads();
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int64_t col = col0 + c;
+                    if (col >= columns)
+                        break;
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        sum += v[c][k] * sigmoid(sh.deep[(k * 32 + lane) * kBcPitch + warp * 8 + c]);
+                    const float m = sum * (1.0f / 4.0f);
+                    mixed[col * n + e0 + lane] = m;
+                    quantize_q8_block(m, q8 + col * (n / 32) + blockIdx.x);
+                }
                 break;
+            }
         }
     }
 }
@@ -2179,14 +2220,13 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
     const dim3 grid(static_cast<unsigned>((columns + kBfCols - 1) / kBfCols),
                     static_cast<unsigned>((a.end + kBfRows - 1) / kBfRows));
     const size_t weight_bytes = size_t{grid.y} * kBfRows * cols * 2;
-    const bool up = a.chunks == kBuChunks;
     static const int sms = [] {
         int device = 0, count = 0;
         TORCH_CUDA_CHECK(cudaGetDevice(&device));
         TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
         return count;
     }();
-    const size_t deep_bytes = up ? 0 : sms * kBwDeepBytes + 16;
+    const size_t deep_bytes = sms * kBwDeepBytes + 16;
     if (columns >= 256 && workspace && weight_bytes + deep_bytes <= workspace_bytes) {
         auto* weights = static_cast<uint4*>(workspace);
         pack_bf16_tiles<<<dim3((a.chunks + 15) / 16, grid.y * (kBfRows / 16)), 256, 0, stream>>>(a, weights);
@@ -2195,17 +2235,13 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
             TORCH_CUDA_CHECK(
                 cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
         };
-        static const bool allowed = (shared_for(reinterpret_cast<const void*>(gemm_bf16_up_kernel), sizeof(BuShared)),
-                                     shared_for(reinterpret_cast<const void*>(gemm_bf16_wide_kernel),
-                                                kBwStages * sizeof(BwStage)),
-                                     true);
+        static const bool allowed =
+            (shared_for(reinterpret_cast<const void*>(gemm_bf16_wide_kernel), kBwStages * sizeof(BwStage)), true);
         (void)allowed;
-        if (up)  // a block a row tile, over every column tile
-            gemm_bf16_up_kernel<<<grid.y, kBfThreads, sizeof(BuShared), stream>>>(a);
-        else  // a block an SM, each with its own tree region
-            gemm_bf16_wide_kernel<<<sms, kBfThreads, kBwStages * sizeof(BwStage), stream>>>(
-                a, reinterpret_cast<float*>(static_cast<uint8_t*>(workspace) + (weight_bytes + 15) / 16 * 16),
-                static_cast<int>(grid.y), (columns + kBwCols - 1) / kBwCols);
+        // a block an SM, each with its own tree region
+        gemm_bf16_wide_kernel<<<sms, kBfThreads, kBwStages * sizeof(BwStage), stream>>>(
+            a, reinterpret_cast<float*>(static_cast<uint8_t*>(workspace) + (weight_bytes + 15) / 16 * 16),
+            static_cast<int>(grid.y), (columns + kBwCols - 1) / kBwCols);
     } else {
         static size_t allowed = 0;
         if (shared > allowed) {
@@ -2215,6 +2251,20 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
         }
         gemm_bf16_kernel<<<grid, kBfThreads, shared, stream>>>(a);
     }
+}
+
+bool gemm_bf16_collapse(const uint8_t* w, int n, int hc, int cols, const float* x, const float* xn, float* mixed,
+                        BlockQ8* q8, int columns, cudaStream_t stream) {
+    if (hc != 4 || n % 32 != 0 || cols != kBuChunks * 8 || columns < 256)
+        return false;
+    static const bool allowed = [] {
+        TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_bf16_collapse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              static_cast<int>(sizeof(BcShared))));
+        return true;
+    }();
+    (void)allowed;
+    gemm_bf16_collapse_kernel<<<n / 32, kBfThreads, sizeof(BcShared), stream>>>(w, x, xn, mixed, q8, n, columns);
+    return true;
 }
 
 int expert_slots(int n_expert, int routes) {
