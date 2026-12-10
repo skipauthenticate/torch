@@ -376,8 +376,8 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
                                 want2.get() + static_cast<size_t>(c) * static_cast<size_t>(rows2), nullptr, silu_scale,
                                 1);
     const size_t weight_bytes = static_cast<size_t>((total + 63) / 64) * 64 * cols * 2;
-    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + (size_t{8} << 20) : 1);  // packed rows, the tree's
-                                                                                          // levels an SM (16 x 1 MiB)
+    // packed rows, the tree's levels a block (an SM's: 16 x 256 KiB)
+    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + (size_t{8} << 20) : 1);
     kernels::gemm_bf16(dw.get(), rows, cols, x.get(), got.get(), columns, silu_scale, nullptr, w2, rows2, got2.get(),
                        packed.get(), packed.bytes());
     std::vector<float> a = want.download(), b = got.download();
@@ -528,6 +528,7 @@ int main() {
         check_bf16(10240, 320, 300, 0.0f, 508u);      // a chunk's up projection (its own kernel)
         check_bf16(100, 320, 600, 0.0f, 509u);        // the same with rows short of a tile, 5 column tiles
         check_bf16(512, 2560, 257, 0.0f, 510u, 1);    // a chunk's router
+        check_bf16(2560, 2560, 300, 0.0f, 511u);      // 80 tiles: a block runs several, its tree region reused
         check_expert_h();
         for (int columns : {9, 64, 300, 4096})
             for (bool recompute : {false, true})  // Qwen4's mixer up rows
