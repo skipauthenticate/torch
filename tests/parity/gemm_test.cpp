@@ -496,6 +496,14 @@ int main() {
         check_shape(Type::Q8_0, 100, 2048, 257, 731u);
         check_shape(Type::Q8_0, 1100, 4096, 260, 732u);
         check_shape(Type::Q8_0, 100, 8192, 300, 733u);
+        // Q4_K, Q5_K, Q6_K and IQ4_XS rows of 2,560 and 6,144 values from 256 columns (gemm_wide_k_kernel): a short
+        // last item, columns split into ranges with a ragged last pass, and a whole column range an item
+        for (const Type t : {Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS}) {
+            check_shape(t, 160, 2560, 300, 741u);
+            check_shape(t, 96, 6144, 260, 742u);
+        }
+        check_shape(Type::Q6_K, 1088, 2560, 520, 743u);
+        check_shape(Type::Q4_K, 1056, 6144, 300, 744u);
         // K <= 512 in whole 128-row items (gemm_short_kernel): Qwen4's shared expert down and mixer up, and K-quants
         check_shape(Type::Q8_0, 2048, 512, 131, 721u);
         check_shape(Type::Q8_0, 8192, 256, 70, 722u);
