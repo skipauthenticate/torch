@@ -3,6 +3,17 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.12] - 2026-12-09
+
+### Changed
+
+- Faster Qwen4-35B-A3B prompts, with the same results (the logits of a 4,107-token prompt and 16 generated tokens are
+  byte-identical, and the race prompts generate the same tokens): on UD-Q6_K_XL a 4,107-token code review prompt is
+  read in 3.92 s (0.8.11: 4.18), and 8,192- and 65,536-token prompts at 1,029 and 946 tok/s (981 and 902). The PLE
+  gate runs as one launch a chunk instead of one a token; the mixers' norm writes the quantized input the down and
+  inject products read; a mixer's up projection and collapse run in one launch, its inputs fetched ahead into L2; and
+  chunks under 1,536 tokens run the routed experts' gate, up and SwiGLU as separate launches, which is faster there.
+
 ## [0.8.11] - 2026-12-09
 
 ### Added
