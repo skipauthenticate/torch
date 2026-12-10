@@ -3042,7 +3042,7 @@ void Model::reclaim(int n) {
     if (m.lend_regions.empty() || m.lend_mark >= n)
         return;
     TORCH_CUDA_CHECK(cudaStreamSynchronize(m.stream));  // nothing still reads the lent experts
-    m.store->before_window();                            // swaps still queued land first
+    m.store->before_window();                           // swaps still queued land first
     while (m.lend_mark < std::min(n, m.context))
         m.unlend();
 }

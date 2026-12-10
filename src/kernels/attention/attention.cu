@@ -540,7 +540,7 @@ constexpr int kColumnThreads = 128;
 constexpr int kColumnSegments = kHeadDim / 32;  // 8-dimension segments of a piece; also 4-cell steps of a V group
 constexpr int kColumnRing = 4;                  // K or V reads held in registers: one in use, the rest in flight
 constexpr int kColumnAhead = kColumnRing - 1;
-template <int kG>  // query heads a block
+template <int kG>                 // query heads a block
 constexpr size_t kColumnShared =  // query, weights, maxima, sums, merge scales, merged sums, blocks
     sizeof(float) * (kG * kHeadDim + kCellChunks * kG * (kChunk + 3) + kG) + sizeof(int) * kIndexTopBlocks;
 

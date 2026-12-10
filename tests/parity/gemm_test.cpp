@@ -525,13 +525,13 @@ int main() {
             for (const int columns : {23, 1, 5, 19})
                 for (const bool every : {false, true})
                     check_experts(t, 2048, 512, true, columns, 410u, every);
-        check_bf16(320, 10240, 37, 0.25f, 500u);     // a mixer's down projection, its SiLU
-        check_bf16(320, 10240, 70, 0.25f, 501u, 4);  // with its inject rows paired in
-        check_bf16(10240, 320, 9, 0.0f, 502u);       // up (the short-row kernel's shape)
-        check_bf16(512, 2560, 130, 0.0f, 503u);      // the router
-        check_bf16(512, 2560, 70, 0.0f, 505u, 1);    // with the shared expert's gate row: one row past the tiles
-        check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
-        check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
+        check_bf16(320, 10240, 37, 0.25f, 500u);      // a mixer's down projection, its SiLU
+        check_bf16(320, 10240, 70, 0.25f, 501u, 4);   // with its inject rows paired in
+        check_bf16(10240, 320, 9, 0.0f, 502u);        // up (the short-row kernel's shape)
+        check_bf16(512, 2560, 130, 0.0f, 503u);       // the router
+        check_bf16(512, 2560, 70, 0.0f, 505u, 1);     // with the shared expert's gate row: one row past the tiles
+        check_bf16(78, 264, 257, 0.25f, 506u, 3);     // packed weights with incomplete tiles and a second matrix
+        check_bf16(48, 264, 5, 0.0f, 504u);           // 33 chunks: lane 0's pass has two; rows short of a tile
         check_bf16(320, 10240, 300, 0.25f, 507u, 4);  // a chunk's down projection: an incomplete column tile
         check_bf16(10240, 320, 300, 0.0f, 508u);      // a chunk's up projection (its own kernel)
         check_bf16(100, 320, 600, 0.0f, 509u);        // the same with rows short of a tile, 5 column tiles

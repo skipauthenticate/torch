@@ -1320,10 +1320,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_k_kernel(GemmArgs a
                     const int l = task % kWarp, uu = task / kWarp % kMine, m = task / kWarp / kMine;
                     const int gg = l / 4, tt = l % 4, cu = 2 * uu + h, s = cu % 8, du = c * kMine + uu;
                     const int ia = 16 * m + gg, ib = ia + 8;
-                    const uint8_t* ra = ring + ia * kPitch + (reinterpret_cast<uintptr_t>(run_of(ia)) & 15) +
-                                        cu / 8 * F::kBytes;
-                    const uint8_t* rb = ring + ib * kPitch + (reinterpret_cast<uintptr_t>(run_of(ib)) & 15) +
-                                        cu / 8 * F::kBytes;
+                    const uint8_t* ra =
+                        ring + ia * kPitch + (reinterpret_cast<uintptr_t>(run_of(ia)) & 15) + cu / 8 * F::kBytes;
+                    const uint8_t* rb =
+                        ring + ib * kPitch + (reinterpret_cast<uintptr_t>(run_of(ib)) & 15) + cu / 8 * F::kBytes;
                     uint32_t a0, a1, a2, a3;
                     F::words(ra, s, tt, a0, a2);
                     F::words(rb, s, tt, a1, a3);
@@ -1952,7 +1952,7 @@ struct BfArgs {
     const float* x;
     float *y, *y2;
     int columns;
-    float silu_scale;  // non-zero: w's rows store silu(silu_scale * sum)
+    float silu_scale;               // non-zero: w's rows store silu(silu_scale * sum)
     const uint4* packed = nullptr;  // pack_bf16_tiles's weights
 };
 
@@ -2374,8 +2374,8 @@ __global__ void __launch_bounds__(kBfThreads, 1)
 constexpr int kBuChunks = 40, kBuCols = 128;
 struct BuShared {
     uint4 w[kBuChunks][kBfRows];
-    float4 x[2][5][2][kBuCols];       // a group's chunks, two stages
-    float deep[2][32][kBfThreads];    // levels 3 and 4
+    float4 x[2][5][2][kBuCols];     // a group's chunks, two stages
+    float deep[2][32][kBfThreads];  // levels 3 and 4
 };
 
 __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
@@ -2401,7 +2401,7 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
     };
     load(0);  // with the weights
     float n0[4][8], n1[4][8], n2[4][8], acc[4][8];
-    const auto settle = [&](float (&n)[4][8], bool add) {  // a pass's sum into level 0 or (add) level 1
+    const auto settle = [&](float(&n)[4][8], bool add) {  // a pass's sum into level 0 or (add) level 1
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -2430,10 +2430,14 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
                 acc[i][j] = n1[i][j] + (n0[i][j] + acc[i][j]);
         float* const d = deep;
         switch (g) {
-            case 0: case 2: case 4: case 6:
+            case 0:
+            case 2:
+            case 4:
+            case 6:
                 settle(n2, false);
                 break;
-            case 1: case 5:
+            case 1:
+            case 5:
 #pragma unroll
                 for (int o = 0; o < 32; ++o)
                     d[o * kBfThreads] = n2[o / 8][o % 8] + acc[o / 8][o % 8];
@@ -2490,10 +2494,9 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
             TORCH_CUDA_CHECK(
                 cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
         };
-        static const bool allowed = (shared_for(reinterpret_cast<const void*>(gemm_bf16_up_kernel), sizeof(BuShared)),
-                                     shared_for(reinterpret_cast<const void*>(gemm_bf16_wide_kernel),
-                                                kBwStages * sizeof(BwStage)),
-                                     true);
+        static const bool allowed =
+            (shared_for(reinterpret_cast<const void*>(gemm_bf16_up_kernel), sizeof(BuShared)),
+             shared_for(reinterpret_cast<const void*>(gemm_bf16_wide_kernel), kBwStages * sizeof(BwStage)), true);
         (void)allowed;
         if (up)  // a block a row tile, over every column tile
             gemm_bf16_up_kernel<<<grid.y, kBfThreads, sizeof(BuShared), stream>>>(a);
