@@ -1927,8 +1927,9 @@ __device__ __forceinline__ void bw_fold(float (&node)[kLevels][kR][kC], float* d
 }
 
 // A chunk's products for rows r0 + 8 i and columns c0 + 4 j: its 8 values in order, each the lane's next FMA (as
-// gemv's bf16_chunk), from w[r] (the row's 8 BF16 values) and x[h][c] (the column's values 4 h .. 4 h + 3).
-template <int h, int kR, int kC, int kCols>
+// gemv's bf16_chunk), from w[r] (the row's 8 BF16 values) and x[h][c] (the column's values 4 h .. 4 h + 3). kFresh:
+// the chunk starts a pass, its first FMA adds to 0 (as the zeroed accumulator would), with no zeroing to run.
+template <int h, bool kFresh, int kR, int kC, int kCols>
 __device__ __forceinline__ void bw_half(const uint4 (&wv)[kR], const float4 (*x)[kCols], int c0, float (&acc)[kR][kC]) {
     float4 xv[kC];
 #pragma unroll
@@ -1941,19 +1942,21 @@ __device__ __forceinline__ void bw_half(const uint4 (&wv)[kR], const float4 (*x)
             const uint32_t word = e < 2 ? (h == 0 ? wv[i].x : wv[i].z) : (h == 0 ? wv[i].y : wv[i].w);
             const float w = __uint_as_float(e % 2 == 0 ? word << 16 : word & 0xffff0000u);
 #pragma unroll
-            for (int j = 0; j < kC; ++j)
-                acc[i][j] += w * (e == 0 ? xv[j].x : e == 1 ? xv[j].y : e == 2 ? xv[j].z : xv[j].w);
+            for (int j = 0; j < kC; ++j) {
+                const float v = e == 0 ? xv[j].x : e == 1 ? xv[j].y : e == 2 ? xv[j].z : xv[j].w;
+                acc[i][j] = __fmaf_rn(w, v, kFresh && h == 0 && e == 0 ? 0.0f : acc[i][j]);
+            }
         }
 }
-template <int kR, int kC, int kCols>
+template <bool kFresh = false, int kR, int kC, int kCols>
 __device__ __forceinline__ void bw_chunk(const uint4* w, const float4 (*x)[kCols], int r0, int c0,
                                          float (&acc)[kR][kC]) {
     uint4 wv[kR];
 #pragma unroll
     for (int i = 0; i < kR; ++i)
         wv[i] = w[r0 + 8 * i];
-    bw_half<0>(wv, x, c0, acc);  // two calls: the compiler keeps a loop over the halves, moving the accumulators
-    bw_half<1>(wv, x, c0, acc);
+    bw_half<0, kFresh>(wv, x, c0, acc);  // two calls: the compiler keeps a loop over the halves, moving the sums
+    bw_half<1, kFresh>(wv, x, c0, acc);
 }
 
 template <int kR, int kC>
@@ -1978,7 +1981,7 @@ __device__ __forceinline__ void bw_store(const BfArgs& a, int row0, int col0, co
 // registers; levels 1 to 4, written at most once a pass, wait in global memory, a region per SM (`deep`, kBwDeepBytes
 // each: the registers and the stages' shared memory, over half an SM's, keep one block an SM). Weight chunks are 8
 // consecutive rows' 16 bytes, input chunks two 16-byte halves.
-constexpr int kBwCols = 256, kBwStage = 2, kBwStages = 6, kBwSms = 32;
+constexpr int kBwCols = 256, kBwStage = 2, kBwStages = 6;
 struct BwStage {
     uint4 w[kBwStage][kBfRows];
     float4 x[kBwStage][2][kBwCols];
@@ -2097,13 +2100,13 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
         copy_commit();
     };
     load(0);  // with the weights
-    float n0[4][8], n1[4][8], n2[4][8], acc[4][8] = {};
+    float n0[4][8], n1[4][8], n2[4][8], acc[4][8];
     const auto settle = [&](float (&n)[4][8], bool add) {  // a pass's sum into level 0 or (add) level 1
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                n[i][j] = add ? n0[i][j] + acc[i][j] : acc[i][j], acc[i][j] = 0.0f;
+                n[i][j] = add ? n0[i][j] + acc[i][j] : acc[i][j];
     };
     float* const deep = &sh.deep[0][0][t];
     for (int G = 0; G < groups; ++G) {
@@ -2111,44 +2114,42 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_up_kernel(BfArgs a) {
         __syncthreads();  // group G is in; every thread is past group G - 1, whose buffer the next load takes
         load(G + 1);
         const int s = G % 2, g = G % 8, l = lane_of(g);
-        bw_chunk(sh.w[l], sh.x[s][0], r0, c0, acc);
+        bw_chunk<true>(sh.w[l], sh.x[s][0], r0, c0, acc);
         bw_chunk(sh.w[l + 32], sh.x[s][1], r0, c0, acc);
         settle(n0, false);
-        bw_chunk(sh.w[l + 16], sh.x[s][2], r0, c0, acc);
+        bw_chunk<true>(sh.w[l + 16], sh.x[s][2], r0, c0, acc);
         settle(n1, true);
-        bw_chunk(sh.w[l + 8], sh.x[s][3], r0, c0, acc);
+        bw_chunk<true>(sh.w[l + 8], sh.x[s][3], r0, c0, acc);
         settle(n0, false);
-        bw_chunk(sh.w[l + 24], sh.x[s][4], r0, c0, acc);
-        const int level = 1 + __ffs(g + 1);  // pass 4 g + 3 completes levels 0 .. level - 1
+        bw_chunk<true>(sh.w[l + 24], sh.x[s][4], r0, c0, acc);
+        // pass 4 g + 3 completes levels 0 .. 1 + trailing zeros of g + 1: a branch the whole block takes
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float* const d = deep + (8 * i + j) * kBfThreads;
-                float v = n1[i][j] + (n0[i][j] + acc[i][j]);
-                acc[i][j] = 0.0f;
-                if (level == 2) {
-                    n2[i][j] = v;
-                    continue;
-                }
-                v = n2[i][j] + v;
-                if (level == 3) {
-                    d[0] = v;
-                    continue;
-                }
-                v = d[0] + v;
-                if (level == 4)
-                    d[32 * kBfThreads] = v;
-                else
-                    acc[i][j] = d[32 * kBfThreads] + v;
-            }
-        if (g == 7) {
-            bw_store(a, tile * kBfRows + r0, G / 8 * kBuCols + c0, acc);
+            for (int j = 0; j < 8; ++j)
+                acc[i][j] = n1[i][j] + (n0[i][j] + acc[i][j]);
+        float* const d = deep;
+        switch (g) {
+            case 0: case 2: case 4: case 6:
+                settle(n2, false);
+                break;
+            case 1: case 5:
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+                for (int o = 0; o < 32; ++o)
+                    d[o * kBfThreads] = n2[o / 8][o % 8] + acc[o / 8][o % 8];
+                break;
+            case 3:
 #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    acc[i][j] = 0.0f;
+                for (int o = 0; o < 32; ++o)
+                    d[(32 + o) * kBfThreads] = d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]);
+                break;
+            default:
+#pragma unroll
+                for (int o = 0; o < 32; ++o)
+                    acc[o / 8][o % 8] =
+                        d[(32 + o) * kBfThreads] + (d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]));
+                bw_store(a, tile * kBfRows + r0, G / 8 * kBuCols + c0, acc);
+                break;
         }
     }
 }
@@ -2174,14 +2175,14 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
                     static_cast<unsigned>((a.end + kBfRows - 1) / kBfRows));
     const size_t weight_bytes = size_t{grid.y} * kBfRows * cols * 2;
     const bool up = a.chunks == kBuChunks;
-    const size_t deep_bytes = up ? 0 : kBwSms * kBwDeepBytes;
-    static const int sms = [] {
+    static const int sms = [] {  // the Orin's SM ids are 0 .. count - 1
         int device = 0, count = 0;
         TORCH_CUDA_CHECK(cudaGetDevice(&device));
         TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
         return count;
     }();
-    if (columns >= 256 && workspace && weight_bytes + deep_bytes <= workspace_bytes && sms <= kBwSms) {
+    const size_t deep_bytes = up ? 0 : sms * kBwDeepBytes + 16;
+    if (columns >= 256 && workspace && weight_bytes + deep_bytes <= workspace_bytes) {
         auto* weights = static_cast<uint4*>(workspace);
         pack_bf16_tiles<<<dim3((a.chunks + 15) / 16, grid.y * (kBfRows / 16)), 256, 0, stream>>>(a, weights);
         a.packed = weights;

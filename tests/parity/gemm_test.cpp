@@ -377,7 +377,7 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
                                 1);
     const size_t weight_bytes = static_cast<size_t>((total + 63) / 64) * 64 * cols * 2;
     DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + (size_t{8} << 20) : 1);  // packed rows, the tree's
-                                                                                          // levels a block an SM
+                                                                                          // levels an SM (16 x 1 MiB)
     kernels::gemm_bf16(dw.get(), rows, cols, x.get(), got.get(), columns, silu_scale, nullptr, w2, rows2, got2.get(),
                        packed.get(), packed.bytes());
     std::vector<float> a = want.download(), b = got.download();
