@@ -15,10 +15,13 @@ namespace torch::kernels {
 
 // Per stream s: v = (sum_i key_n[s * n + i] * query[s * n + i]) * (1.0f / sqrtf(n));
 // gate[s] = sigmoid(sign(v) * sqrtf(fmaxf(fabsf(v), 1e-6f))), with sign(0) = 0. The sum runs in a fixed block order.
-void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream);
+void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream, int columns = 1);
 
 // gated[s * n + e] = value[e] * gate[s].
-void ple_gated_value(const float* value, const float* gate, float* gated, int n, int hc, cudaStream_t stream);
+// Both take `columns` tokens one after the other (hc * n key, query and gated values, n values and hc gates a column),
+// each bitwise a one-column call.
+void ple_gated_value(const float* value, const float* gate, float* gated, int n, int hc, cudaStream_t stream,
+                     int columns = 1);
 
 // channels = hc * n. hist is a ring of 9 rows [9][channels]; the row of position p is p % 9. With back(b) = 0 when
 // *pos - b < 0 and hist[((*pos - b) % 9) * channels + c] otherwise:

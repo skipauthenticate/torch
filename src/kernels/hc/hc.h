@@ -30,9 +30,11 @@ void hc_combine(float* res, const float* out, const float* inject, int n, int hc
 
 // hc_combine, then xn = rms_norm(res) per stream with weight w (hc * n floats): what the next mixer starts with, in one
 // launch, bitwise the same as hc_combine followed by rms_norm(res, n, w, n, ..., xn, n, n, hc, eps). n <= 4,096. With
-// q8 (n % 32 == 0), xn also as Q8 blocks, bitwise those quantize_q8 writes of it.
+// q8 (n % 32 == 0), xn also as Q8 blocks, bitwise those quantize_q8 writes of it. With scales too, xn itself is not
+// written: each stream's norm scale goes to scales[column * hc + s], so that xn = res * scale * w can be recomputed
+// bitwise from the residual (gemm_q8_collapse).
 void hc_combine_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                     float eps, cudaStream_t stream, int columns = 1, BlockQ8* q8 = nullptr);
+                     float eps, cudaStream_t stream, int columns = 1, BlockQ8* q8 = nullptr, float* scales = nullptr);
 
 // res[s * n + e] = x[e]: the first layer's input starts every stream equal.
 void hc_broadcast(const float* x, float* res, int n, int hc, cudaStream_t stream, int columns = 1);

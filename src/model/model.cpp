@@ -1412,9 +1412,21 @@ struct Model::Impl {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
         const bool q8_down = !prefilling && down.type == Type::Q8_0;
-        BlockQ8* const xq = q8_down ? q8_of(c.xn) : nullptr;  // xn's Q8 blocks for a Q8_0 down projection
+        // xn's Q8 blocks for a Q8_0 down projection, or a chunk's quantized one (the products then skip quantize_q8)
+        BlockQ8* const xq = q8_down || (prefilling && combine && down.type != Type::BF16) ? q8_of(c.xn) : nullptr;
+        // A chunk's Q8_0 up rows: the product and the collapse in one launch, no 4-stream gate written or read. When
+        // the down and inject rows read xn's Q8 blocks only, xn itself is not written: the collapse recomputes it from
+        // the residual and the norm's scales (kept where the gate would be).
+        const bool fused_up = prefilling && columns > kMaxColumns &&
+                              kernels::gemm_q8_can_run(up.type, up.cols, columns) &&
+                              kernels::gemm_q8_collapse_supports(up.type, up.cols, E, cfg.hc);
+        float* const scales =
+            fused_up && xq && combine && inject && !dumping && inject->type != Type::BF16 && inject->cols == down.cols
+                ? c.hc_gate
+                : nullptr;
         if (combine)
-            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq);
+            kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq,
+                                     scales);
         else
             kernels::rms_norm(c.res, E, norm, E, nullptr, 0, c.xn, E, E, cfg.hc, cfg.eps, stream, columns);
         // A BF16 down projection applies the low-rank SiLU as it stores; BF16 inject rows read the same input, so
@@ -1450,21 +1462,32 @@ struct Model::Impl {
                                    stream);
         } else {
             if (together)
-                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, false, columns);
+                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, xq != nullptr, columns);
             else
-                matvec(down, c.xn, c.lo, false, columns);
+                matvec(down, c.xn, c.lo, xq != nullptr, columns);
             kernels::silu_scale(c.lo, cfg.hc_rank, scale, stream, columns);
         }
         if (inject && !paired && !together)
-            matvec(*inject, c.xn, c.inject, false, columns);
+            matvec(*inject, c.xn, c.inject, xq != nullptr && inject->type != Type::BF16, columns);
         // A window's up projection and collapse share one launch, bitwise the two (gemv_bf16_collapse).
         if (!prefilling && up.type == Type::Q8_0 && (up.cols == 320 || up.cols == 256) && cfg.hc == 4 && E % 32 == 0)
             kernels::mixer_up_q8(up.data, E, up.cols, c.lo, c.xn, c.mixed, c.q8, columns, stream);
         else if (prefilling || up.type != Type::BF16 ||
                  !kernels::gemv_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8, stream,
                                               columns)) {
-            matvec(up, c.lo, c.hc_gate, false, columns);
-            kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+            if (fused_up) {
+                BlockQ8* const lq = q8_of(c.lo);
+                kernels::quantize_q8(c.lo, int64_t{up.cols} * columns, lq, stream);
+                const kernels::Q8Columns xc = kernels::q8_columns_at(ops->q8_columns, up.cols / 32, columns);
+                kernels::q8_to_columns(lq, xc, stream);
+                stage(kDense, [&] {
+                    kernels::gemm_q8_collapse(up.data, up.cols, xc, scales ? nullptr : c.xn, {c.res, norm, scales},
+                                              c.mixed, c.q8, E, stream);
+                });
+            } else {
+                matvec(up, c.lo, c.hc_gate, false, columns);
+                kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+            }
         }
         each_column(columns, [&] {
             dump("hc_norm", layer_, b.xn, cfg.hc * E);
@@ -1485,11 +1508,8 @@ struct Model::Impl {
         kernels::rms_norm(c.key, E, L.ple_norm_key, E, nullptr, 0, c.key_n, E, E, cfg.hc, cfg.eps, stream, columns);
         kernels::rms_norm(c.res, E, L.ple_norm_query, E, nullptr, 0, c.query, E, E, cfg.hc, cfg.eps, stream, columns);
         const int64_t HCD = int64_t{cfg.hc} * E;
-        for (int t = 0; t < columns; ++t) {
-            kernels::ple_gate(c.key_n + t * HCD, c.query + t * HCD, c.ple_gate + t * cfg.hc, E, cfg.hc, stream);
-            kernels::ple_gated_value(c.value + int64_t{t} * E, c.ple_gate + t * cfg.hc, c.gated + t * HCD, E, cfg.hc,
-                                     stream);
-        }
+        kernels::ple_gate(c.key_n, c.query, c.ple_gate, E, cfg.hc, stream, columns);
+        kernels::ple_gated_value(c.value, c.ple_gate, c.gated, E, cfg.hc, stream, columns);
         kernels::rms_norm(c.gated, E, L.ple_norm_conv, E, nullptr, 0, c.ple_x, E, E, cfg.hc, cfg.eps, stream, columns);
         for (const Segment& g : segs) {  // each sequence's ring
             const int64_t at = g.first * HCD;
@@ -1726,6 +1746,7 @@ struct Model::Impl {
     // a window's (each route bitwise the window kernels' product). Non-resident experts are read into the staging
     // buffers kGateSlots at a time: each pass runs gate, up and down for its experts (the first pass also for the
     // resident ones), waiting for the GPU before the next pass's reads reuse the buffers.
+    static constexpr int kSwigluColumns = 2048;  // chunks from which routed_experts fuses gate, up and h
     void routed_experts(const Layer& L, int il, int columns) {
         const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert, NE = cfg.n_expert;
         const Buffers& c = *ops;
@@ -1807,7 +1828,10 @@ struct Model::Impl {
                 cudaMemcpyAsync(bk.list, list, sizeof(int32_t) * pass.size(), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaMemcpyAsync(bk.n_list, list + NE, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaEventRecord(table_copied[static_cast<size_t>(slot)], stream));
-            if (L.gate_exps.type != L.up_exps.type ||
+            // Short chunks run gate, up and h as three launches: the fused kernel decodes each row block once for
+            // all its slots, which pays only when the buckets are large (one layer, Orin: 1,024 columns 10.4 ms fused
+            // against 9.7, 4,096 columns 18.3 against 22.8).
+            if (L.gate_exps.type != L.up_exps.type || columns < kSwigluColumns ||
                 !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E, xg,
                                                 hc, stream)) {
                 kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr, c.gate_routes,
