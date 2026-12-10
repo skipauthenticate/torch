@@ -376,8 +376,8 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
                                 want2.get() + static_cast<size_t>(c) * static_cast<size_t>(rows2), nullptr, silu_scale,
                                 1);
     const size_t weight_bytes = static_cast<size_t>((total + 63) / 64) * 64 * cols * 2;
-    const size_t input_bytes = static_cast<size_t>((columns + 63) / 64) * 64 * cols * sizeof(float);
-    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + input_bytes : 1);
+    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + (size_t{8} << 20) : 1);  // packed rows, the tree's
+                                                                                          // levels a block an SM
     kernels::gemm_bf16(dw.get(), rows, cols, x.get(), got.get(), columns, silu_scale, nullptr, w2, rows2, got2.get(),
                        packed.get(), packed.bytes());
     std::vector<float> a = want.download(), b = got.download();
@@ -524,6 +524,10 @@ int main() {
         check_bf16(512, 2560, 70, 0.0f, 505u, 1);    // with the shared expert's gate row: one row past the tiles
         check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
         check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
+        check_bf16(320, 10240, 300, 0.25f, 507u, 4);  // a chunk's down projection: an incomplete column tile
+        check_bf16(10240, 320, 300, 0.0f, 508u);      // a chunk's up projection (its own kernel)
+        check_bf16(100, 320, 600, 0.0f, 509u);        // the same with rows short of a tile, 5 column tiles
+        check_bf16(512, 2560, 257, 0.0f, 510u, 1);    // a chunk's router
         check_expert_h();
         for (int columns : {9, 64, 300, 4096})
             for (bool recompute : {false, true})  // Qwen4's mixer up rows
