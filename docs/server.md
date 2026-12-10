@@ -22,7 +22,9 @@ a time without a draft file) and the draft head's vocabulary (81,920 rows; 40,96
 none` turns the placement off.
 The UD-IQ3_XXS file takes the same draft file. `--swaps` (experts made resident after each window) defaults to 128 and `--prefill` to 4,096. A window whose
 misses fill the expert staging swaps the ones it holds in at that point; `TORCH_SWAP_WHEN_FULL=0` in the environment
-turns that off (and `--lend-kv` does). `python -m torch_server --help` lists every option.
+turns that off (and `--lend-kv` does). For those two files, with one slot and no `--kv-tokens`, the server also
+lends the KV cache's unused tail to more experts by default (`--lend-kv`: about 4,000 more resident at 4,096 tokens,
+the same tokens; `--no-lend-kv` turns it off). `python -m torch_server --help` lists every option.
 
 **Qwen4-35B-A3B.** `--draft` names Qwen's updated draft layer, `mtp-Qwen4-35B-A3B-Q8_0.gguf` (shard 1 also works:
 it carries the earlier layer, which is accepted less often), and `--vision` its vision encoder for [images](#images):
@@ -221,9 +223,9 @@ The files contain conversation state. They are private to the process and disapp
 close. A failed read or checksum makes the engine try a shorter prefix or feed the whole prompt.
 See [Security](../SECURITY.md).
 
-With `--lend-kv`, the engine uses idle attention rows to hold experts. It limits extra checkpoints to the first
-16,384 tokens. Later positions are fed again. With both extra tiers off, the original single-turn slot still
-supports an immediate follow-up.
+With KV lending (`--lend-kv`), the engine uses idle attention rows to hold experts. A checkpoint restore takes the
+rows it needs back first, so checkpoints of any length work as without it. With both extra tiers off, the original
+single-turn slot still supports an immediate follow-up.
 
 ## Several requests at once
 

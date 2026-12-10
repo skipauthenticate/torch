@@ -3036,8 +3036,15 @@ void Model::rewind() {
     impl_->rewind(impl_->at(slot_));
 }
 
-int Model::checkpoint_limit() const noexcept {
-    return impl_->lend_step > 0 ? impl_->lend_step : impl_->at(slot_).context;
+void Model::reclaim(int n) {
+    const std::lock_guard on(impl_->gpu);
+    auto& m = *impl_;
+    if (m.lend_regions.empty() || m.lend_mark >= n)
+        return;
+    TORCH_CUDA_CHECK(cudaStreamSynchronize(m.stream));  // nothing still reads the lent experts
+    m.store->before_window();                            // swaps still queued land first
+    while (m.lend_mark < std::min(n, m.context))
+        m.unlend();
 }
 
 int Model::context() const noexcept {
@@ -3078,7 +3085,7 @@ std::span<uint8_t> Model::checkpoint_residual() const noexcept {
 }
 
 void Model::checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>& out) const {
-    if (first < 0 || end < first || end > checkpoint_limit())
+    if (first < 0 || end < first || end > context())
         throw Error("The checkpoint exceeds the active cache rows.");
     const auto& s = impl_->at(slot_);
     const auto& b = s.st;
@@ -3109,7 +3116,7 @@ void Model::checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>&
 }
 
 void Model::restore_checkpoint(std::span<const int32_t> ids) {
-    if (ids.empty() || ids.size() > static_cast<size_t>(checkpoint_limit()))
+    if (ids.empty() || ids.size() > static_cast<size_t>(context()))
         throw Error("The checkpoint position exceeds the active cache rows.");
     auto& s = impl_->at(slot_);
     s.history.assign(ids.begin(), ids.end());

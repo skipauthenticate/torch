@@ -242,7 +242,9 @@ public:
     // Error when there is no prefill to go back to.
     void rewind();
     // Checkpoint data on the model stream. Only complete index blocks have a pooled key.
-    int checkpoint_limit() const noexcept;
+    // With Options::lend_from: positions [0, n) of the KV cache become the sequence's again (the experts lent there
+    // stop being resident), so a checkpoint's rows can be written there.
+    void reclaim(int n);
     std::span<uint8_t> checkpoint_state() const noexcept;
     std::span<uint8_t> checkpoint_residual() const noexcept;
     void checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>& out) const;
