@@ -33,7 +33,7 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **69.8** | **65.8** | **143.2** | **933** | **978** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **69.8** | **66.6** | **143.3** | **955** | **1,002** |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 36.9 | 33.2 | 70.2 | 304 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
@@ -41,8 +41,9 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 256-token greedy answers, each number the median of three requests. Code review and prose are what most answers look
 like; repetition shows the most the draft layer can add. An answer that copies a passage of its prompt goes faster
 still: rewriting a 2,300-token file runs at 303 tok/s through the server
-([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7). Qwen4-35B-A3B is
-measured with Torch 0.8.6, Qwen3.8-Flash-Next with Torch 0.5.0.
+([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
+once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
+Qwen4-35B-A3B is measured with Torch 0.8.12, Qwen3.8-Flash-Next with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -86,8 +87,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Streaming, thinking (returned as `reasoning_content`), stop strings, seeds, multi-turn conversations that don't
 read the earlier turns again, and tool calls for agent clients (the server runs no tool; your client does) are all
-supported. The server answers one request at a time (or several at once with `--slots`) and listens only on your
-machine unless you give it an API key.
+supported. The server listens only on your machine unless you give it an API key.
 With `--prefix-memory-gib 2` it also keeps saved prompts, so conversations that share a system prompt start faster
 and a conversation resumes its last turn after a client's title request. [Server guide](docs/server.md)
 
@@ -95,6 +95,12 @@ With Qwen4-35B-A3B the server also reads images: send them in a user message as 
 URL (PNG, JPEG, WebP, GIF or BMP), as the OpenAI chat API does. Each image is resized to at most 1,024 tokens of
 32 x 32 pixels (`--vision-max-tokens`); a photo of 640 x 488 pixels gets its first answer token in about a second.
 [Images](docs/server.md#images)
+
+The server answers one request at a time by default. `--slots 4` runs four at once, each with exactly the tokens it
+would get alone: with Qwen4-35B-A3B they decode about 100 tok/s together, against about 64 for one request. Slots can
+differ in size (`--contexts 262144,65536,65536,65536`), and `--kv-tokens N` shares one pool of KV memory between them, so
+`--slots 4 --context 262144 --kv-tokens 131072` fits in the memory of four 65,536-token slots. Qwen3.8-Flash-Next runs
+several slots too. [Several requests at once](docs/server.md#several-requests-at-once)
 
 `--fast-prefill` cuts the wait for the first token of a 4,096-token prompt by about a fifth (13.5 -> 10.5 s on code
 review with the IQ3_S file) by rounding the prompt's activations to BF16 on the tensor cores; answers can then differ
