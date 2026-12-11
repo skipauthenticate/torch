@@ -160,6 +160,14 @@ struct State {
     }
 };
 
+// A chunk's product workspace (Buffers::q8_columns): Q8 columns of hc * n_embd values, and room for a BF16 PLE key
+// projection's (hc * n_embd rows of n_embd values) packed weights.
+size_t chunk_workspace_bytes(const Config& c, int chunk) {
+    const int HCD = c.hc * c.n_embd;
+    const size_t q8 = kernels::q8_columns_bytes(HCD / 32, chunk);
+    return c.ple_ngram > 0 ? std::max(q8, kernels::gemm_bf16_workspace_bytes(HCD, c.n_embd)) : q8;
+}
+
 // Everything else the forward pass keeps on the GPU: the windows' activations, which the slots' windows share, and a
 // prefill chunk's.
 struct Buffers {
@@ -225,7 +233,7 @@ struct Buffers {
         res = d.cols<float>(HCD), mixed = d.cols<float>(E), inject = d.cols<float>(static_cast<size_t>(c.hc));
         out = d.cols<float>(E), embd = d.cols<float>(E), ple_embd = d.cols<float>(E), ple_x = d.cols<float>(HCD);
         q8 = d.cols<BlockQ8>(E / 32), q8_x = d.cols<BlockQ8>(std::max(V, HD) / 32), q8_wide = d.cols<BlockQ8>(HCD / 32);
-        q8_columns = d.take<uint8_t>(kernels::q8_columns_bytes(static_cast<int>(HCD / 32), chunk));
+        q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, chunk));
         logits = d.take<float>(static_cast<size_t>(c.n_vocab));  // the head runs for the chunk's last column only
         argmax = d.take<kernels::ArgmaxResult>(1),
         argmax_scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
@@ -1400,7 +1408,7 @@ struct Model::Impl {
                     const uint8_t* w2, int rows2, float* y2) {
         if (!fast_prefill || !kernels::gemm_bf16_tc(w, rows, width, x, y, columns, silu_scale, stream, w2, rows2, y2))
             kernels::gemm_bf16(w, rows, width, x, y, columns, silu_scale, stream, w2, rows2, y2, ops->q8_columns,
-                               kernels::q8_columns_bytes(cfg.hc * cfg.n_embd / 32, chunk_cap));
+                               chunk_workspace_bytes(cfg, chunk_cap));
     }
 
     // A hyper-connection mixer over the window's columns: the hc streams of each column's residual, normalized, mixed
@@ -1485,8 +1493,16 @@ struct Model::Impl {
                                               c.mixed, c.q8, E, stream);
                 });
             } else {
-                matvec(up, c.lo, c.hc_gate, false, columns);
-                kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                bool collapsed = false;  // a chunk's BF16 up rows and the collapse in one launch, no gate
+                if (prefilling && up.type == Type::BF16)
+                    stage(kBf16, [&] {
+                        collapsed = kernels::gemm_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8,
+                                                                columns, stream);
+                    });
+                if (!collapsed) {
+                    matvec(up, c.lo, c.hc_gate, false, columns);
+                    kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                }
             }
         }
         each_column(columns, [&] {

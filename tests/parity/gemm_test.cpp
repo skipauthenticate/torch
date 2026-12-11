@@ -395,6 +395,39 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
     CHECK(differ == 0);
 }
 
+// A chunk's BF16 up projection with the collapse (gemm_bf16_collapse): mixed and its Q8 bitwise gemv_bf16 then
+// hc_collapse.
+void check_bf16_collapse(int n_embd, int columns, uint32_t seed) {
+    constexpr int kHc = 4, kCols = 320;
+    const int rows = kHc * n_embd;
+    const size_t n = static_cast<size_t>(columns), streams = static_cast<size_t>(rows) * n;
+    std::vector<uint8_t> w(static_cast<size_t>(rows) * kCols * 2);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 0.05f);
+    for (size_t i = 0; i < w.size() / 2; ++i) {
+        const uint16_t h = static_cast<uint16_t>(std::bit_cast<uint32_t>(normal(rng)) >> 16);
+        std::memcpy(w.data() + 2 * i, &h, 2);
+    }
+    DeviceBuffer<uint8_t> dw(w);
+    DeviceBuffer<float> x(test::random_floats(kCols * n, -3.0f, 3.0f, seed + 1)),
+        xn(test::random_floats(streams, -2.0f, 2.0f, seed + 2)), gate(streams), want(n_embd * n), got(n_embd * n);
+    DeviceBuffer<BlockQ8> want_q(n_embd / 32 * n), got_q(n_embd / 32 * n);
+    for (size_t c = 0; c < n; ++c)
+        kernels::gemv_bf16_pair(dw.get(), rows, nullptr, 0, kCols, x.get() + c * kCols, gate.get() + c * rows, nullptr,
+                                nullptr, 0.0f, 1);
+    kernels::hc_collapse(xn.get(), gate.get(), want.get(), want_q.get(), n_embd, kHc, nullptr, columns);
+    CHECK(kernels::gemm_bf16_collapse(dw.get(), n_embd, kHc, kCols, x.get(), xn.get(), got.get(), got_q.get(), columns,
+                                      nullptr));
+    const auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    const bool ok = same(want.download(), got.download()) && same(want_q.download(), got_q.download());
+    const std::string what =
+        "gemm_bf16_collapse " + std::to_string(rows) + "x320 at " + std::to_string(columns) + " columns";
+    std::printf("%-44s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    CHECK(ok);
+}
+
 // gemm_bf16_tc (--fast-prefill) against the exact sum in double: every output within gemm.h's bound, 2^-8 x
 // sum_k |w_k x_k| before the SiLU (after it, x 1.1 x the scale: the SiLU's slope is at most 1.0998); a second launch
 // gives the same bits, and so does a launch of one column (the result does not depend on the column count).
@@ -536,6 +569,8 @@ int main() {
         check_bf16(10240, 320, 300, 0.0f, 508u);      // a chunk's up projection (its own kernel)
         check_bf16(100, 320, 600, 0.0f, 509u);        // the same with rows short of a tile, 5 column tiles
         check_bf16(512, 2560, 257, 0.0f, 510u, 1);    // a chunk's router
+        check_bf16_collapse(2560, 300, 512u);         // a chunk's mixer up rows and collapse: a short column tile
+        check_bf16_collapse(64, 600, 513u);           // two blocks, 10 column tiles
         check_bf16(2560, 2560, 300, 0.0f, 511u);      // 80 tiles: a block runs several, its tree region reused
         check_expert_h();
         for (int columns : {9, 64, 300, 4096})

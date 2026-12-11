@@ -158,10 +158,16 @@ void upload_gemm_tables();
 inline bool gemm_bf16_wins(int cols) {
     return cols >= 256;
 }
-// For long prompts an optional 16-byte-aligned scratch buffer holds the reordered weights and inputs that fit.
+// For long prompts an optional 16-byte-aligned scratch buffer holds the reordered weights and inputs that fit:
+// gemm_bf16_workspace_bytes(rows + rows2, cols) always do.
+size_t gemm_bf16_workspace_bytes(int rows, int cols);
 void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, int columns, float silu_scale,
                cudaStream_t stream, const uint8_t* w2 = nullptr, int rows2 = 0, float* y2 = nullptr,
                void* workspace = nullptr, size_t workspace_bytes = 0);
+// A chunk's mixer up projection and collapse in one launch: gemv_bf16_collapse's outputs (gemv/gemv.h), bitwise, for
+// 256 or more columns and rows of 320 values; returns false, launching nothing, otherwise.
+bool gemm_bf16_collapse(const uint8_t* w, int n, int hc, int cols, const float* x, const float* xn, float* mixed,
+                        BlockQ8* q8, int columns, cudaStream_t stream);
 
 // gemm_bf16's products on the tensor cores, for --fast-prefill (gemm_bf16_tc.cu): the same outputs and epilogues, but
 // the activations are rounded to BF16 before the products, which accumulate in F32 in a tensor-core order. Not bitwise
