@@ -33,10 +33,11 @@ public:
     };
     std::vector<Read> reads;
 
-    struct Convert {  // an F16 vector read into the arena, converted to F32 after the reads
-        const uint8_t* f16;
+    struct Convert {  // an F16 or BF16 vector read into the arena, converted to F32 after the reads
+        const uint8_t* raw;
         float* f32;
         int64_t n;
+        bool bf16;
     };
     std::vector<Convert> converts;
 
@@ -82,13 +83,13 @@ public:
         const Type type = static_cast<Type>(t.type);
         if (type == Type::F32)
             return reinterpret_cast<const float*>(place(t, t.nbytes));
-        if (type != Type::F16)
+        if (type != Type::F16 && type != Type::BF16)
             throw Error("Tensor " + name + " is " + std::string(type_info(t.type)->name) +
-                        ", but the engine expects F32 or F16; use the supported model file.");
+                        ", but the engine expects F32, F16 or BF16; use the supported model file.");
         const uint8_t* raw = place(t, t.nbytes);
         float* out = reinterpret_cast<float*>(room(static_cast<uint64_t>(n) * sizeof(float)));
         if (arena_)
-            converts.push_back({raw, out, n});
+            converts.push_back({raw, out, n, type == Type::BF16});
         return out;
     }
 
@@ -236,8 +237,10 @@ uint8_t* load_arena(const gguf::File& f, const runtime::DirectFile& file, runtim
             file.read(r.file_offset, r.bytes, r.dst);
         });
         for (const WeightLoader::Convert& c : loader.converts) {
-            for (int64_t i = 0; i < c.n; ++i)
-                c.f32[i] = fp16_to_f32(load_u16(c.f16 + 2 * i));
+            for (int64_t i = 0; i < c.n; ++i) {
+                const uint16_t h = load_u16(c.raw + 2 * i);
+                c.f32[i] = c.bf16 ? bf16_to_f32(h) : fp16_to_f32(h);  // both exact in F32
+            }
         }
         // Forward in place: BF16 value i (bytes 2i, 2i + 1) never overwrites an F32 value not yet read.
         for (const WeightLoader::Narrow& m : loader.narrows) {
