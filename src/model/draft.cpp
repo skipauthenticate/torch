@@ -223,7 +223,8 @@ struct Draft::Impl {
             void* hd = nullptr;
             TORCH_CUDA_CHECK(cudaHostAlloc(&hd, rb * static_cast<uint64_t>(rows), cudaHostAllocMapped));
             head_data.reset(static_cast<uint8_t*>(hd), [](uint8_t* p) { cudaFreeHost(p); });
-            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols);
+            // a pass of the slots' drafts is a launch of up to slot_count() columns (run_jobs)
+            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols, trunk.slot_count());
             for (int i = 0; i < rows; ++i) {
                 const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
                 if (planar)

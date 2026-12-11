@@ -176,8 +176,9 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
 // and 32-value unit the low four bits of its values (16 bytes; byte i of word m holds those of values 8m + i and
 // 8m + 4 + i, low nibble first), their high two bits (8 bytes; byte i of word h holds those of values 16h + i,
 // 16h + 4 + i, 16h + 8 + i and 16h + 12 + i at bits 0, 2, 4 and 6) and the unit's two int8 scales, then each 256-value
-// block's F16 d: the Q6_K rows' bytes, each unit a few aligned loads. Rows of 2,048 or 2,560 values.
-bool q6k_planar_supports(int cols);
+// block's F16 d: the Q6_K rows' bytes, each unit a few aligned loads. Rows of 2,048 values, or of 2,560 for launches
+// of fewer than 8 columns (`columns`: the most a launch takes).
+bool q6k_planar_supports(int cols, int columns = 1);
 // Writes row `row` (Q6_K, host memory) into the re-laid matrix of `rows` rows at out.
 void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* out);
 // y[r] = W[r] . x for the first `count` of a re-laid matrix's `rows` rows, bitwise gemv_q8 on the Q6_K rows: 178
