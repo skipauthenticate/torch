@@ -13,6 +13,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   projection and collapse run in one launch, and the PLE key product fits the chunk workspace; K-quant and IQ4_XS
   dense products of 256 or more columns decode each row's scales once; and prompt attention runs Qwen3.8's 24 heads in
   launches of 8 and 4.
+- Faster Qwen3.8-Flash-Next decoding, with the same tokens: a window's routed down products, shared expert down and
+  combine run in one launch (the MoE stage of a 1- to 6-column window: 9.4 to 8.8 ms at 1, 32.7 to 27.9 ms at 6), and
+  the draft head reads its 2,560-wide rows from the planar layout below 8 slots. Qwen4-35B-A3B runs the same kernels
+  as 0.8.12.
 - KV lending (`torch_server --lend-kv`) is on by default for the shipped Qwen3.8-Flash-Next files with one slot and no
   `--kv-tokens`: the KV cache's unused tail holds about 4,000 more experts (17,037 resident in the race prompts, 21,094 to 21,750 lent). `--no-lend-kv` turns it off. Prefix
   checkpoints now work at any length with lending: a restore takes back the lent rows it needs.
