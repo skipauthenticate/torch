@@ -3,6 +3,14 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.14] - 2026-12-11
+
+### Added
+
+- Model files whose vector tensors (norms, a PLE convolution) are stored as BF16 now load: the engine widens them to
+  F32 at load, exactly, as it does F16 ones. Before, such a file stopped with "the engine expects F32 or F16". The
+  shipped files have no BF16 vectors and load and run as in 0.8.13.
+
 ## [0.8.13] - 2026-12-10
 
 ### Changed
