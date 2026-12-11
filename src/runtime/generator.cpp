@@ -129,7 +129,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
         for (const auto& [at, kind] : boundaries)
             if (!at || at > prefilled || (kind != PrefixKind::block && kind != PrefixKind::turn))
                 throw Error("A checkpoint must be a block or turn inside the stable prompt.");
-        std::erase_if(boundaries, [&](const auto& v) { return v.first > static_cast<size_t>(m_.checkpoint_limit()); });
+        std::erase_if(boundaries, [&](const auto& v) { return v.first > static_cast<size_t>(m_.context()); });
         std::sort(boundaries.begin(), boundaries.end());
         boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
     }

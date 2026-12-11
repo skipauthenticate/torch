@@ -160,6 +160,14 @@ struct State {
     }
 };
 
+// A chunk's product workspace (Buffers::q8_columns): Q8 columns of hc * n_embd values, and room for a BF16 PLE key
+// projection's (hc * n_embd rows of n_embd values) packed weights.
+size_t chunk_workspace_bytes(const Config& c, int chunk) {
+    const int HCD = c.hc * c.n_embd;
+    const size_t q8 = kernels::q8_columns_bytes(HCD / 32, chunk);
+    return c.ple_ngram > 0 ? std::max(q8, kernels::gemm_bf16_workspace_bytes(HCD, c.n_embd)) : q8;
+}
+
 // Everything else the forward pass keeps on the GPU: the windows' activations, which the slots' windows share, and a
 // prefill chunk's.
 struct Buffers {
@@ -225,7 +233,7 @@ struct Buffers {
         res = d.cols<float>(HCD), mixed = d.cols<float>(E), inject = d.cols<float>(static_cast<size_t>(c.hc));
         out = d.cols<float>(E), embd = d.cols<float>(E), ple_embd = d.cols<float>(E), ple_x = d.cols<float>(HCD);
         q8 = d.cols<BlockQ8>(E / 32), q8_x = d.cols<BlockQ8>(std::max(V, HD) / 32), q8_wide = d.cols<BlockQ8>(HCD / 32);
-        q8_columns = d.take<uint8_t>(kernels::q8_columns_bytes(static_cast<int>(HCD / 32), chunk));
+        q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, chunk));
         logits = d.take<float>(static_cast<size_t>(c.n_vocab));  // the head runs for the chunk's last column only
         argmax = d.take<kernels::ArgmaxResult>(1),
         argmax_scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
@@ -1400,7 +1408,7 @@ struct Model::Impl {
                     const uint8_t* w2, int rows2, float* y2) {
         if (!fast_prefill || !kernels::gemm_bf16_tc(w, rows, width, x, y, columns, silu_scale, stream, w2, rows2, y2))
             kernels::gemm_bf16(w, rows, width, x, y, columns, silu_scale, stream, w2, rows2, y2, ops->q8_columns,
-                               kernels::q8_columns_bytes(cfg.hc * cfg.n_embd / 32, chunk_cap));
+                               chunk_workspace_bytes(cfg, chunk_cap));
     }
 
     // A hyper-connection mixer over the window's columns: the hc streams of each column's residual, normalized, mixed
@@ -1485,8 +1493,18 @@ struct Model::Impl {
                                               c.mixed, c.q8, E, stream);
                 });
             } else {
-                matvec(up, c.lo, c.hc_gate, false, columns);
-                kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                // a chunk's BF16 up rows and the collapse in one launch, no gate; --fast-prefill keeps gemm_bf16_tc for
+                // every chunk, so its rows do not depend on where a chunk starts (a restored checkpoint's tail)
+                bool collapsed = false;
+                if (prefilling && !fast_prefill && up.type == Type::BF16)
+                    stage(kBf16, [&] {
+                        collapsed = kernels::gemm_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8,
+                                                                columns, stream);
+                    });
+                if (!collapsed) {
+                    matvec(up, c.lo, c.hc_gate, false, columns);
+                    kernels::hc_collapse(c.xn, c.hc_gate, c.mixed, c.q8, E, cfg.hc, stream, columns);
+                }
             }
         }
         each_column(columns, [&] {
@@ -1668,8 +1686,8 @@ struct Model::Impl {
             kernels::quantize_q8(c.h, int64_t{columns} * K * FF, c.q8_h, stream);
             mark(dQuantize);
             kernels::moe_down(L.down_exps.type, gt.table + 2 * runtime::kGateSlots, gt.columns, gt.rank, gt.count,
-                              gate_slots, K, L.shared_down.data, E, FF, cfg.n_ff_shared, c.q8_h, c.shared_h, c.weights,
-                              c.shared_gate, c.out, columns, stream);
+                              gate_slots, K, L.shared_down.type, L.shared_down.data, E, FF, cfg.n_ff_shared, c.q8_h,
+                              c.shared_h, c.weights, c.shared_gate, c.out, columns, stream);
             mark(dDown);
             return;
         }
@@ -1686,6 +1704,7 @@ struct Model::Impl {
         // in one request (a chunk: per group of columns, in order).
         const runtime::GateTables gt = store->gate_tables(il);
         const int FF = cfg.n_ff_expert;
+        const bool fused_down = moe_fused_down(L, columns);  // the shared expert's down and the combine in it
         stage(kExperts, [&] {
             groups(columns, [&](int g, int n) {
                 const int64_t routes = int64_t{g} * K;
@@ -1704,6 +1723,8 @@ struct Model::Impl {
                 // launch, +0.15-0.3 ms a token against 0.14 ms of quantize_q8; branch m3-gemv-q8-epilogues).
                 kernels::quantize_q8(h, int64_t{n} * K * FF, q8_h, stream);
                 mark(dQuantize);
+                if (fused_down)
+                    return;
                 // Q2_0's down measured faster per (column, rank) route (105 against 112 us at T = 3); both bitwise
                 // equal.
                 if (n == 1 || L.down_exps.type == Type::Q2_0)
@@ -1716,8 +1737,16 @@ struct Model::Impl {
                 mark(dDown);
             });
         });
-        shared_expert(L, columns);
+        shared_expert(L, columns, !fused_down);
         mark(dShared);
+        if (fused_down) {
+            kernels::moe_down(L.down_exps.type, gt.table + 2 * runtime::kGateSlots, gt.columns, gt.rank, gt.count,
+                              std::min(columns * K, runtime::kGateSlots), K, L.shared_down.type, L.shared_down.data, E,
+                              FF, cfg.n_ff_shared, c.q8_h, c.shared_h, c.weights, c.shared_gate, c.out, columns,
+                              stream);
+            mark(dDown);
+            return;
+        }
         kernels::moe_combine(c.y, c.weights, K, c.shared_y, c.shared_gate, c.out, E, stream, columns);
         mark(dCombine);
         each_column(columns, [&] {
@@ -1739,6 +1768,17 @@ struct Model::Impl {
                aligned(L.shared_up.data) && aligned(L.shared_down.data) &&
                kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type,
                                            cfg.n_embd, cfg.n_ff_expert, cfg.n_ff_shared, cfg.n_expert_used);
+    }
+
+    // True when a window runs the layer's routed and shared down projections and the combine as kernels::moe_down
+    // after separate gate and up launches (Qwen3.8-Flash-Next: 2,560 x 640 IQ4_NL or Q2_0 experts, IQ4_NL shared), as
+    // moe_fused decides for the down matrices. Faster at every width 1-6 (all 48 layers' formats, ms a window: 1
+    // column 9.47 -> 8.84, 4 columns 23.4 -> 20.3, 6 columns 32.8 -> 28.6).
+    bool moe_fused_down(const Layer& L, int columns) const {
+        return !dumping && !prefilling && L.down_exps.file_offset % 16 == 0 && L.down_exps.slice_bytes % 16 == 0 &&
+               reinterpret_cast<uintptr_t>(L.shared_down.data) % 16 == 0 &&
+               kernels::moe_down_supports(L.down_exps.type, L.shared_down.type, cfg.n_embd, cfg.n_ff_expert,
+                                          cfg.n_ff_shared, cfg.n_expert_used, columns);
     }
 
     // A chunk's routed experts, grouped by expert (kernels/gemm): the routes' buckets; each slot's input; gate and up
@@ -1849,8 +1889,9 @@ struct Model::Impl {
         }
     }
 
-    // The shared expert of the window's columns: gate and up with their SwiGLU in one launch, then down.
-    void shared_expert(const Layer& L, int columns) {
+    // The shared expert of the window's columns: gate and up with their SwiGLU in one launch, then down (with `down`
+    // false only c.shared_h, for moe_down).
+    void shared_expert(const Layer& L, int columns, bool down = true) {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
         const Matrix &sg = L.shared_gate, &su = L.shared_up;
@@ -1877,7 +1918,8 @@ struct Model::Impl {
             for (int t = 0; t < columns; ++t)
                 kernels::swiglu(c.shared_g + t * SH, c.shared_u + t * SH, c.shared_h + t * SH, cfg.n_ff_shared, stream);
         }
-        matvec(L.shared_down, c.shared_h, c.shared_y, false, columns);
+        if (down)
+            matvec(L.shared_down, c.shared_h, c.shared_y, false, columns);
     }
 
     // Runs `f` once per window column with `b` pointing at that column's buffers, columns in order. Each op of the
@@ -3036,8 +3078,15 @@ void Model::rewind() {
     impl_->rewind(impl_->at(slot_));
 }
 
-int Model::checkpoint_limit() const noexcept {
-    return impl_->lend_step > 0 ? impl_->lend_step : impl_->at(slot_).context;
+void Model::reclaim(int n) {
+    const std::lock_guard on(impl_->gpu);
+    auto& m = *impl_;
+    if (m.lend_regions.empty() || m.lend_mark >= n)
+        return;
+    TORCH_CUDA_CHECK(cudaStreamSynchronize(m.stream));  // nothing still reads the lent experts
+    m.store->before_window();                           // swaps still queued land first
+    while (m.lend_mark < std::min(n, m.context))
+        m.unlend();
 }
 
 int Model::context() const noexcept {
@@ -3078,7 +3127,7 @@ std::span<uint8_t> Model::checkpoint_residual() const noexcept {
 }
 
 void Model::checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>& out) const {
-    if (first < 0 || end < first || end > checkpoint_limit())
+    if (first < 0 || end < first || end > context())
         throw Error("The checkpoint exceeds the active cache rows.");
     const auto& s = impl_->at(slot_);
     const auto& b = s.st;
@@ -3109,7 +3158,7 @@ void Model::checkpoint_rows(int first, int end, std::vector<std::span<uint8_t>>&
 }
 
 void Model::restore_checkpoint(std::span<const int32_t> ids) {
-    if (ids.empty() || ids.size() > static_cast<size_t>(checkpoint_limit()))
+    if (ids.empty() || ids.size() > static_cast<size_t>(context()))
         throw Error("The checkpoint position exceeds the active cache rows.");
     auto& s = impl_->at(slot_);
     s.history.assign(ids.begin(), ids.end());

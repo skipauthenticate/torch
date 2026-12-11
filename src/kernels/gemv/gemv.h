@@ -148,6 +148,11 @@ void gemv_q8_experts_down_window(Type type, const uint8_t* const* down, const ui
 bool moe_fused_supports(Type routed_gate_up, Type routed_down, Type shared_gate_up, Type shared_down, int n_embd,
                         int n_ff, int n_ff_shared, int k);
 
+// True when moe_down takes a window of `window` columns with these down formats and sizes: routed experts Q6_K, Q8_0,
+// IQ4_NL or Q2_0 of `rows` rows of `cols` values, a shared expert's Q8_0 or IQ4_NL of shared_cols, k routes a column.
+// Qwen3.8-Flash-Next runs its gate and up as separate launches, then moe_down.
+bool moe_down_supports(Type routed, Type shared, int rows, int cols, int shared_cols, int k, int window);
+
 // For a window of `window` columns (1 to kMaxColumns) and the window gate's tables, as gemv_q8_experts_window takes
 // them (unique expert u < *count of gate[u], up[u], its columns mask and ranks): h[(t * k + rank) * rows + i] =
 // silu(G_u[i] . x_t) * (U_u[i] . x_t) for each column t that routed u, and shared_h[t * shared_rows + i] =
@@ -163,16 +168,17 @@ void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* 
 // (shared_down . shared_h[t], quantized here) under sigmoid(shared_gate[t]), for every column t and e < rows: bitwise
 // gemv_q8_experts_down_window, quantize_q8 and gemv_q8 of the shared expert, then moe_combine.
 void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
-              int slots, int k, const uint8_t* shared_down, int rows, int cols, int shared_cols, const BlockQ8* q8_h,
-              const float* shared_h, const float* weights, const float* shared_gate, float* out, int window,
-              cudaStream_t stream);
+              int slots, int k, Type shared_type, const uint8_t* shared_down, int rows, int cols, int shared_cols,
+              const BlockQ8* q8_h, const float* shared_h, const float* weights, const float* shared_gate, float* out,
+              int window, cudaStream_t stream);
 
 // Q6_K rows re-laid for one-column products (the draft layer's head rows): four sections over all `rows` rows, per row
 // and 32-value unit the low four bits of its values (16 bytes; byte i of word m holds those of values 8m + i and
 // 8m + 4 + i, low nibble first), their high two bits (8 bytes; byte i of word h holds those of values 16h + i,
 // 16h + 4 + i, 16h + 8 + i and 16h + 12 + i at bits 0, 2, 4 and 6) and the unit's two int8 scales, then each 256-value
-// block's F16 d: the Q6_K rows' bytes, each unit a few aligned loads. Rows of 2,048 values (q6k_planar_supports).
-bool q6k_planar_supports(int cols);
+// block's F16 d: the Q6_K rows' bytes, each unit a few aligned loads. Rows of 2,048 values, or of 2,560 for launches
+// of fewer than 8 columns (`columns`: the most a launch takes).
+bool q6k_planar_supports(int cols, int columns = 1);
 // Writes row `row` (Q6_K, host memory) into the re-laid matrix of `rows` rows at out.
 void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* out);
 // y[r] = W[r] . x for the first `count` of a re-laid matrix's `rows` rows, bitwise gemv_q8 on the Q6_K rows: 178

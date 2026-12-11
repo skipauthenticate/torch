@@ -1177,20 +1177,315 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
     }
 }
 
-// gemm_wide_kernel, one block an SM. Matrices of few row items split the columns, so that every SM has an item.
-template <int kU>
-void launch_wide(GemmArgs a, cudaStream_t stream) {
+// ---- Wide Q4_K, Q5_K, Q6_K and IQ4_XS rows (K = 2,560 and 6,144: Qwen3.8's dense matrices) ----
+//
+// gemm_wide_kernel's scheme for the formats with sub-block scales, always in two halves of the canonical lanes: an
+// item's rows keep their half's fragments and records (Fmt<T>::record split per row: 8 bytes a row and unit) resident
+// for the whole column range, and Q4_K's and Q5_K's activation sums ride in the ring beside the scales. A lane's units
+// are those of its canonical lane below kU (K = 2,560: lanes 0-15 sum three, 16-31 two), each step one unit. Items of
+// 64 rows for 40 resident units (K = 2,560), 32 for 96 (K = 6,144); raw rows go through the rings a block (or two) at a
+// time, each row at its own offset in 16 bytes. Measured (Orin, 4,096 columns, ms, gemm_kernel / this): Q6_K 10240x2560
+// 22.7 / 19.4, Q4_K 27.2 / 24.3, IQ4_XS 20.0 / 17.6, Q6_K 2560x6144 13.1 / 11.1. The steps are bound by the formula's
+// integer and F32 work per output (Q8_0's formula in its place: 14 ms), not by the ring (4 to 12 stages the same).
+// A row's record as the wide kernel keeps it: three words (d as F32, then the format's own), decoded once per item so
+// that the steps extract nothing, and the per-unit formula of Fmt<T>::value over them, written the same way.
+template <Type T>
+struct WideRow;
+template <>
+struct WideRow<Type::Q6_K> {
+    __device__ static uint3 of(const uint4& r, int i) {
+        const uint32_t sc = r.z >> 16 * i;
+        return make_uint3(__float_as_uint(f16_to_f32(static_cast<uint16_t>(i == 0 ? r.x : r.y))),
+                          static_cast<uint32_t>(static_cast<int8_t>(sc & 0xff)),
+                          static_cast<uint32_t>(static_cast<int8_t>(sc >> 8 & 0xff)));
+    }
+    __device__ static float value(const uint3& w, int h0, int h1, float dx, int) {
+        return __uint_as_float(w.x) * dx * static_cast<float>(static_cast<int>(w.y) * h0 + static_cast<int>(w.z) * h1);
+    }
+};
+template <Type T>
+struct WideRowK {
+    __device__ static uint3 of(const uint4& r, int i) {
+        const uint32_t dd = i == 0 ? r.x : r.y, sm = r.z >> 16 * i;
+        return make_uint3(__float_as_uint(f16_to_f32(static_cast<uint16_t>(dd & 0xffff))),
+                          __float_as_uint(f16_to_f32(static_cast<uint16_t>(dd >> 16))),
+                          (sm & 0xff) | (sm & 0xff00) << 8);  // scale | min << 16
+    }
+    __device__ static float value(const uint3& w, int sum, int, float dx, int xsum) {
+        const int scale = static_cast<int>(w.z & 0xffff), min = static_cast<int>(w.z >> 16);
+        return dx * (__uint_as_float(w.x) * static_cast<float>(sum * scale) -
+                     __uint_as_float(w.y) * static_cast<float>(xsum * min));
+    }
+};
+template <>
+struct WideRow<Type::Q4_K> : WideRowK<Type::Q4_K> {};
+template <>
+struct WideRow<Type::Q5_K> : WideRowK<Type::Q5_K> {};
+template <>
+struct WideRow<Type::IQ4_XS> {
+    __device__ static uint3 of(const uint4& r, int i) {
+        return make_uint3(__float_as_uint(f16_to_f32(static_cast<uint16_t>(i == 0 ? r.x : r.y))),
+                          static_cast<uint32_t>(static_cast<int>(r.z >> 16 * i & 0xffff) - 32), 0);
+    }
+    __device__ static float value(const uint3& w, int sum, int, float dx, int) {
+        return __uint_as_float(w.x) * dx * static_cast<float>(sum * static_cast<int>(w.y));
+    }
+};
+
+__host__ __device__ constexpr int brev3(int b) {  // bitrev5 of b < 8
+    return (b & 1) << 4 | (b & 2) << 2 | (b & 4);
+}
+template <Type T, int kU>
+struct WideK {
+    static constexpr int kRes = kU / 2, kRows = kRes <= 48 ? 64 : 32, kRG = kRows / 32, kPass = 16 * 8 / kRG;
+    static constexpr int kSteps = kRes / 2;                  // a group's (8 lanes') steps
+    static constexpr int kSlot = Fmt<T>::kSums ? 608 : 576;  // a unit of 16 columns: q, d, then the sums
+    // stages in a column group's ring: a divisor of a run's stages (a pass, a group, four lanes), so that every step's
+    // stage is known when compiled
+    static constexpr int kStages = kSteps / kRG % 4 == 0 ? 4 : 5;
+    static constexpr int kFrag = kRows * kRes * 32, kRec = kRows * kRes * 12, kRing = 8 * kStages * kSlot;
+    static constexpr int kChunk = kRows == 64 ? 1 : 2;  // blocks a raw chunk
+    static constexpr int kRawPitch = (kChunk * Fmt<T>::kBytes + 15 + 15) / 16 * 16 + 16;
+    static constexpr int kShared = kFrag + kRec + kU * 8 + kRing;
+    static_assert(kRows * kRawPitch <= kRing && kU % (8 * kChunk) == 0 && kU % 4 == 0);
+    static_assert(kSteps % kRG == 0);
+    __host__ __device__ static constexpr int units(int b) {  // lane bitrev5(b) + lo's units (lo < 4)
+        return (kU - brev3(b) + 31) / 32;
+    }
+    __host__ __device__ static constexpr int before(int b) {  // the group's steps before lane b's
+        return b == 0 ? 0 : before(b - 1) + units(b - 1);
+    }
+};
+
+template <Type T, int kU>
+__global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_k_kernel(GemmArgs a) {
+    using F = Fmt<T>;
+    using W = WideK<T, kU>;
+    constexpr int kRes = W::kRes, kRows = W::kRows, kRG = W::kRG, kPass = W::kPass, kSlot = W::kSlot;
+    constexpr int kPitch = W::kRawPitch;
+    static_assert(W::kSteps % (kRG * W::kStages) == 0);
+    extern __shared__ uint4 smem[];
+    uint8_t* const frag = reinterpret_cast<uint8_t*>(smem);  // [rg][half's unit][m-tile][32 lanes][16 B]
+    uint8_t* const rec = frag + W::kFrag;  // [rg][half's unit][g][m-tile][rows g, g + 8]: WideRow (12 B)
+    uint32_t* const table = reinterpret_cast<uint32_t*>(rec + W::kRec);
+    uint8_t* const ring = reinterpret_cast<uint8_t*>(table + 2 * kU);
+    const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
+    const int rg = warp % kRG, cg = warp / kRG;
+    // Step k of half h, group gl (lanes bitrev5(b) + lo, lo = bitrev2(2 h + gl)) is that group's lanes' units in order:
+    // their activations' offset, twice (the second time a pass on, for the issues ahead of the next pass)
+    if (threadIdx.x < 4) {
+        const int ga = threadIdx.x, lo = (ga >> 1) | (ga & 1) << 1;
+        int k = ga / 2 * 2 * kRes + ga % 2 * W::kSteps;
+        for (int b = 0; b < 8; ++b)
+            for (int p = 0; p < W::units(b); ++p, ++k) {
+                table[k] = static_cast<uint32_t>(brev3(b) + lo + 32 * p) * static_cast<uint32_t>(a.x.stride);
+                table[k + kRes] = table[k] + kPass;
+            }
+    }
+    const int row_items = (a.rows + kRows - 1) / kRows;
+    const int items = row_items * ((a.x.columns + a.range - 1) / a.range);
+    uint8_t* const pring = ring + cg * (W::kStages * kRG * kSlot);
+    const uint8_t* const fw = frag + rg * kRes * 1024 + 16 * lane;
+    const uint8_t* const rw = rec + rg * kRes * 384 + 48 * g;
+    const auto sync_group = [&] {
+        if constexpr (kRG == 2)
+            asm volatile("bar.sync %0, 64;" ::"r"(1 + cg));
+        else
+            __syncwarp();
+    };
+    for (int item = blockIdx.x; item < items; item += gridDim.x) {
+        const int row0 = item % row_items * kRows, first = item / row_items * a.range;  // range % kPass == 0
+        const int last = min(first + a.range, a.x.columns);
+        const int passes = (last - first + kPass - 1) / kPass, steps = passes * kRes;
+        for (int h = 0; h < 2; ++h) {
+            __syncthreads();  // the table (first item); the half before is done with the rows and the rings
+            // ---- this half's units (u % 2 == h, kept as u / 2) of the item's rows, kChunk blocks at a time
+            for (int c = 0; c < kU / (8 * W::kChunk); ++c) {
+                const auto run_of = [&](int i) {
+                    return a.w + int64_t{min(row0 + i, a.rows - 1)} * a.row_bytes + c * W::kChunk * F::kBytes;
+                };
+                for (int f = threadIdx.x; f < kRows * (kPitch / 16); f += kWideThreads) {
+                    const int i = f / (kPitch / 16), j = f % (kPitch / 16);
+                    const uint8_t* run = run_of(i);
+                    const auto* src =
+                        reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(run) & ~uintptr_t{15}) + 16 * j;
+                    if (src < run + W::kChunk * F::kBytes)
+                        copy16(ring + i * kPitch + 16 * j, src);
+                }
+                copy_commit();
+                copy_wait<0>();
+                __syncthreads();
+                constexpr int kMine = 4 * W::kChunk;
+                for (int task = threadIdx.x; task < kRows / 16 * kMine * kWarp; task += kWideThreads) {
+                    const int l = task % kWarp, uu = task / kWarp % kMine, m = task / kWarp / kMine;
+                    const int gg = l / 4, tt = l % 4, cu = 2 * uu + h, s = cu % 8, du = c * kMine + uu;
+                    const int ia = 16 * m + gg, ib = ia + 8;
+                    const uint8_t* ra =
+                        ring + ia * kPitch + (reinterpret_cast<uintptr_t>(run_of(ia)) & 15) + cu / 8 * F::kBytes;
+                    const uint8_t* rb =
+                        ring + ib * kPitch + (reinterpret_cast<uintptr_t>(run_of(ib)) & 15) + cu / 8 * F::kBytes;
+                    uint32_t a0, a1, a2, a3;
+                    F::words(ra, s, tt, a0, a2);
+                    F::words(rb, s, tt, a1, a3);
+                    *reinterpret_cast<uint4*>(frag + ((m / 2 * kRes + du) * 2 + m % 2) * 512 + 16 * l) =
+                        make_uint4(a0, a1, a2, a3);
+                    if (tt == 0) {
+                        const uint4 r = F::record(ra, rb, s);
+                        auto* to = reinterpret_cast<uint3*>(rec + ((m / 2 * kRes + du) * 8 + gg) * 48 + m % 2 * 24);
+                        to[0] = WideRow<T>::of(r, 0), to[1] = WideRow<T>::of(r, 1);
+                    }
+                }
+                __syncthreads();  // the next chunk (or the rings) takes the raw rows' memory
+            }
+            // ---- the group's ring: stage S holds the half's steps kRG S .., this warp copying step kRG S + rg
+            const uint8_t* const qb = a.x.q + (int64_t{first} + 16 * cg) * 32 + 16 * lane;
+            const float* const db = a.x.d + first + 16 * cg + 4 * t;
+            const int16_t* const xb16 = a.x.sum + first + 16 * cg + 8 * (lane % 2);
+            const uint32_t* const ht = table + h * 2 * kRes;
+            // stage S (stage `stage` of the ring) of pass `pass` (S < 2 kRes / kRG: up to the next pass's)
+            const auto issue = [&](int pass, int S, int stage) {
+                const int at = S * kRG + rg;
+                const uint32_t cell = ht[at] + static_cast<uint32_t>(pass * kPass);
+                uint8_t* slot = pring + stage * (kRG * kSlot) + rg * kSlot;
+                // a pass's last column groups past the columns are not read (past the padding, the sums' end)
+                const bool in = pass * kRes + at < steps && first + (pass + at / kRes) * kPass + 16 * cg < last;
+                copy16_if(slot + 16 * lane, qb + int64_t{cell} * 32, in);
+                copy16_if(slot + 512 + 16 * t, db + cell, in && lane < 4);
+                if constexpr (F::kSums)
+                    copy16_if(slot + 576 + 16 * (lane % 2), xb16 + cell, in && lane / 2 == 2);
+                copy_commit();
+            };
+#pragma unroll
+            for (int S = 0; S < W::kStages; ++S)
+                issue(0, S, S);
+            copy_wait<W::kStages - 1>();
+            sync_group();
+            for (int pass = 0; pass < passes; ++pass) {
+                const int col0 = first + pass * kPass;
+                const auto out_at = [&](int o) {  // y's index of output o of this thread (-1: past the rows or columns)
+                    const int row = row0 + 32 * rg + 16 * (o / 8) + g + 8 * (o % 4 / 2);
+                    const int col = col0 + 16 * cg + 8 * (o / 4 % 2) + 2 * t + o % 2;
+                    return row < a.rows && col < last ? int64_t{col} * a.rows + row : int64_t{-1};
+                };
+                // [level][m-tile * 2 + n-tile][q]: the tree's pending nodes (short_fold), and a lane's sum
+                float node[5][4][4], s[4][4];
+                if (h == 1)  // the even lanes' subtree waits at level 4
+#pragma unroll
+                    for (int o = 0; o < 16; ++o) {
+                        const int64_t at = out_at(o);
+                        node[4][o / 4][o % 4] = at >= 0 ? a.y[at] : 0.0f;
+                    }
+#pragma unroll 1
+                for (int gl = 0; gl < 2; ++gl) {
+                    const int ga = 2 * h + gl, lo = (ga >> 1) | (ga & 1) << 1;
+                    const uint8_t* const fl = fw + lo / 2 * 1024;
+                    const uint8_t* const rl = rw + lo / 2 * 384;
+                    const int s0 = gl * (W::kSteps / kRG);  // the group's first stage in the pass
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+#pragma unroll
+                        for (int o = 0; o < 16; ++o)
+                            s[o / 4][o % 4] = 0.0f;
+#pragma unroll(kRG == 1 ? 1 : 3)
+                        for (int p = 0; p < W::units(b); ++p) {  // the lane's unit bitrev5(b) + lo + 32 p
+                            const int k = W::before(b) + p, du = (brev3(b) + 32 * p) / 2;
+                            const uint8_t* st = pring + k / kRG % W::kStages * (kRG * kSlot) + k % kRG * kSlot;
+                            const uint4 a0 = *reinterpret_cast<const uint4*>(fl + du * 1024);
+                            const uint4 a1 = *reinterpret_cast<const uint4*>(fl + du * 1024 + 512);
+                            uint3 w[4];  // rows g, g + 8, g + 16, g + 24
+                            {
+                                const uint4* rp = reinterpret_cast<const uint4*>(rl + du * 384);
+                                const uint4 r0 = rp[0], r1 = rp[1], r2 = rp[2];
+                                w[0] = make_uint3(r0.x, r0.y, r0.z), w[1] = make_uint3(r0.w, r1.x, r1.y);
+                                w[2] = make_uint3(r1.z, r1.w, r2.x), w[3] = make_uint3(r2.y, r2.z, r2.w);
+                            }
+                            uint2 xb[2];
+                            float2 dx[2];
+                            int xs[2][2] = {};
+#pragma unroll
+                            for (int n = 0; n < 2; ++n) {
+                                xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
+                                dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
+                                if constexpr (F::kSums) {
+                                    const uint32_t two =
+                                        *reinterpret_cast<const uint32_t*>(st + 576 + (8 * n + 2 * t) * 2);
+                                    xs[n][0] = static_cast<int16_t>(two & 0xffff);
+                                    xs[n][1] = static_cast<int16_t>(two >> 16);
+                                }
+                            }
+                            int h0[2][2][4], h1[2][2][4] = {};
+#pragma unroll
+                            for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+                                for (int n = 0; n < 2; ++n) {
+                                    const uint4 fr = mm == 0 ? a0 : a1;
+                                    if constexpr (F::kHalves) {
+                                        mma16(h0[mm][n], fr.x, fr.y, xb[n].x);
+                                        mma16(h1[mm][n], fr.z, fr.w, xb[n].y);
+                                    } else {
+                                        mma32(h0[mm][n], fr, xb[n]);
+                                    }
+                                }
+                            if (k % kRG == kRG - 1) {  // the stage is read: wait for the next one
+                                copy_wait<W::kStages - 2>();
+                                sync_group();
+                                issue(pass, s0 + k / kRG + W::kStages, k / kRG % W::kStages);
+                            }
+#pragma unroll
+                            for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+                                for (int n = 0; n < 2; ++n)
+#pragma unroll
+                                    for (int q = 0; q < 4; ++q) {
+                                        s[mm * 2 + n][q] +=
+                                            WideRow<T>::value(w[mm * 2 + q / 2], h0[mm][n][q], h1[mm][n][q],
+                                                              q % 2 == 0 ? dx[n].x : dx[n].y, xs[n][q % 2]);
+                                    }
+                        }
+                        // lane 8 ga + b completes its trailing ones' levels: b's, and at b == 7 ga's above them
+                        constexpr int kLevels[8] = {0, 1, 0, 2, 0, 1, 0, 3};
+                        if (kLevels[b] == 0)
+                            short_fold<0>(node, s);
+                        else if (kLevels[b] == 1)
+                            short_fold<1>(node, s);
+                        else if (kLevels[b] == 2)
+                            short_fold<2>(node, s);
+                        else if (ga == 1)
+                            short_fold<4>(node, s);
+                        else if (ga == 3)
+                            short_fold<5>(node, s);  // s: the butterfly's total
+                        else
+                            short_fold<3>(node, s);
+                    }
+                }
+#pragma unroll
+                for (int o = 0; o < 16; ++o) {
+                    const int64_t at = out_at(o);
+                    if (at >= 0)
+                        a.y[at] = h == 0 ? node[4][o / 4][o % 4] : s[o / 4][o % 4];
+                }
+            }
+            copy_wait<0>();
+        }
+    }
+}
+
+// A wide kernel, one block an SM. Matrices of few row items split the columns, so that every SM has an item.
+template <typename W>
+void launch_wide(void (*kernel)(GemmArgs), GemmArgs a, cudaStream_t stream) {
     static int sms = 0;
     if (sms == 0) {
         TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-        TORCH_CUDA_CHECK(
-            cudaFuncSetAttribute(gemm_wide_kernel<kU>, cudaFuncAttributeMaxDynamicSharedMemorySize, Wide<kU>::kShared));
+        TORCH_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, W::kShared));
     }
-    using W = Wide<kU>;
     const int row_items = (a.rows + W::kRows - 1) / W::kRows, ranges = (sms + row_items - 1) / row_items;
     a.range = (a.x.columns + ranges - 1) / ranges;
     a.range = (a.range + W::kPass - 1) / W::kPass * W::kPass;
-    gemm_wide_kernel<kU><<<sms, kWideThreads, W::kShared, stream>>>(a);
+    kernel<<<sms, kWideThreads, W::kShared, stream>>>(a);
+}
+template <Type T, int kU>
+void launch_wide_k(const GemmArgs& a, cudaStream_t stream) {
+    launch_wide<WideK<T, kU>>(gemm_wide_k_kernel<T, kU>, a, stream);
 }
 
 // ---- Routed experts' gate and up with their SwiGLU in one launch (Q6_K rows of 2,048 values) ----
@@ -1657,26 +1952,21 @@ struct BfArgs {
     const float* x;
     float *y, *y2;
     int columns;
-    float silu_scale;  // non-zero: w's rows store silu(silu_scale * sum)
-    const uint4* packed = nullptr;
-    const float4* packed_x = nullptr;
+    float silu_scale;               // non-zero: w's rows store silu(silu_scale * sum)
+    const uint4* packed = nullptr;  // pack_bf16_tiles's weights
 };
 
-// Store the same 16-byte chunks in the order the product reads them across rows or input columns.
-template <bool kInput>
+// Store the same 16-byte chunks in the order the product reads them across rows: a 64-row tile's chunk j is 64
+// consecutive chunks.
 __global__ void pack_bf16_tiles(BfArgs a, uint4* out) {
-    constexpr int tile = 16, pitch = kInput ? kBfCols : kBfRows;
+    constexpr int tile = 16, pitch = kBfRows;
     __shared__ uint4 values[tile][tile + 1];
     const int x = threadIdx.x % tile, y = threadIdx.x / tile;
     const int chunk0 = blockIdx.x * tile, row0 = blockIdx.y * tile;
-    const int width = kInput ? a.chunks * 2 : a.chunks;
-    const int row = min(row0 + y, (kInput ? a.columns : a.total) - 1);
-    const uint4* src;
-    if constexpr (kInput)
-        src = reinterpret_cast<const uint4*>(a.x) + int64_t{row} * width;
-    else
-        src = row < a.rows ? reinterpret_cast<const uint4*>(a.w) + int64_t{row} * width
-                           : reinterpret_cast<const uint4*>(a.w2) + int64_t{row - a.rows} * width;
+    const int width = a.chunks;
+    const int row = min(row0 + y, a.total - 1);
+    const uint4* const src = row < a.rows ? reinterpret_cast<const uint4*>(a.w) + int64_t{row} * width
+                                          : reinterpret_cast<const uint4*>(a.w2) + int64_t{row - a.rows} * width;
     if (chunk0 + x < width)
         values[y][x] = src[chunk0 + x];
     __syncthreads();
@@ -1732,10 +2022,8 @@ __device__ __forceinline__ void bf_fold(float (&node)[5][4][4], float (&acc)[4][
 // flight while the current one is multiplied), multiplied in chunk then value order into one accumulator per output. At
 // a pass's last chunk its sums join the tree: a binary counter over the passes, level t combining when 2^(t + 1) passes
 // are done, which with the bit-reversed order pairs lanes l and l ^ 16 first, then ^ 8, ^ 4, ^ 2, ^ 1, as warp_sum
-// does. Every lane has a chunk (chunks >= 32), so no pass is empty.
-enum class BfLayout { Original, Weights, WeightsAndInput };
-
-template <BfLayout layout>
+// does. Every lane has a chunk (chunks >= 32), so no pass is empty. Short chunks only: longer ones take the kernels
+// below.
 __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_kernel(BfArgs a) {
     extern __shared__ uint4 bf_shared[];
     BfStage* stage = reinterpret_cast<BfStage*>(bf_shared);
@@ -1766,27 +2054,16 @@ __global__ void __launch_bounds__(kBfThreads, 1) gemm_bf16_kernel(BfArgs a) {
         for (int k = 0; k < 2; ++k) {
             const int j = (static_cast<int>(threadIdx.x) + k * kBfThreads) / kBfRows;
             const int chunk = j < n ? order[f0 + j] & ~kBfLast : 0;
-            if constexpr (layout != BfLayout::Original) {
-                const int row = (threadIdx.x + k * kBfThreads) % kBfRows;
-                l.w[k] =
-                    j < n ? a.packed[(int64_t{blockIdx.y} * a.chunks + chunk) * kBfRows + row] : make_uint4(0, 0, 0, 0);
-            } else
-                l.w[k] = j < n ? wrow[k][chunk] : make_uint4(0, 0, 0, 0);
+            l.w[k] = j < n ? wrow[k][chunk] : make_uint4(0, 0, 0, 0);
         }
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int f = static_cast<int>(threadIdx.x) + k * kBfThreads, c = f % kBfCols, j = f / kBfCols / 2,
                       h = f / kBfCols % 2;
-            if constexpr (layout == BfLayout::WeightsAndInput) {
-                const int vector = j < n ? (order[f0 + j] & ~kBfLast) * 2 + h : 0;
-                l.x[k] = j < n ? a.packed_x[(int64_t{blockIdx.x} * a.chunks * 2 + vector) * kBfCols + c]
-                               : make_float4(0, 0, 0, 0);
-            } else {
-                const int col = min(col0 + c, a.columns - 1);
-                l.x[k] = j < n ? *reinterpret_cast<const float4*>(
-                                     a.x + (int64_t{col} * a.chunks + (order[f0 + j] & ~kBfLast)) * 8 + 4 * h)
-                               : make_float4(0, 0, 0, 0);
-            }
+            const int col = min(col0 + c, a.columns - 1);
+            l.x[k] = j < n ? *reinterpret_cast<const float4*>(
+                                 a.x + (int64_t{col} * a.chunks + (order[f0 + j] & ~kBfLast)) * 8 + 4 * h)
+                           : make_float4(0, 0, 0, 0);
         }
     };
     const auto store = [&](const BfLoads& l, BfStage& st) {
@@ -1921,7 +2198,322 @@ __global__ void __launch_bounds__(kBfThreads) gemm_bf16_few_kernel(BfArgs a) {
     }
 }
 
+// Chunks of at least 256 columns read packed weight tiles (pack_bf16_tiles) and the input as it is, copied into
+// shared-memory stages with cp.async, and run the same passes and tree as gemm_bf16_kernel with larger register
+// tiles: per value staged, more products for each shared-memory load (measured on a 4,096-token chunk, 2026-12-10:
+// loads, not products, bound the 4 x 4 tile).
+template <int L, int kLevels, int kR, int kC>
+__device__ __forceinline__ void bw_fold(float (&node)[kLevels][kR][kC], float* deep, int pitch, float (&acc)[kR][kC]) {
+#pragma unroll
+    for (int i = 0; i < kR; ++i)
+#pragma unroll
+        for (int j = 0; j < kC; ++j) {
+            float* const d = deep + (kC * i + j) * kBfThreads;  // level kLevels + l at d[l * pitch]
+            float v = acc[i][j];
+#pragma unroll
+            for (int t = 0; t < L; ++t)
+                v = (t < kLevels ? node[t][i][j] : d[(t - kLevels) * pitch]) + v;
+            if constexpr (L < kLevels)
+                node[L][i][j] = v;
+            else if constexpr (L < 5)
+                d[(L - kLevels) * pitch] = v;
+            acc[i][j] = L < 5 ? 0.0f : v;
+        }
+}
+
+// A chunk's products for rows r0 + 8 i and columns c0 + 4 j: its 8 values in order, each the lane's next FMA (as
+// gemv's bf16_chunk), from w[r] (the row's 8 BF16 values) and x[h][c] (the column's values 4 h .. 4 h + 3). kFresh:
+// the chunk starts a pass, its first FMA adds to 0 (as the zeroed accumulator would), with no zeroing to run.
+template <int h, bool kFresh, int kR, int kC, int kCols>
+__device__ __forceinline__ void bw_half(const uint4 (&wv)[kR], const float4 (*x)[kCols], int c0, float (&acc)[kR][kC]) {
+    float4 xv[kC];
+#pragma unroll
+    for (int j = 0; j < kC; ++j)
+        xv[j] = x[h][c0 + 4 * j];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+#pragma unroll
+        for (int i = 0; i < kR; ++i) {
+            const uint32_t word = e < 2 ? (h == 0 ? wv[i].x : wv[i].z) : (h == 0 ? wv[i].y : wv[i].w);
+            const float w = __uint_as_float(e % 2 == 0 ? word << 16 : word & 0xffff0000u);
+#pragma unroll
+            for (int j = 0; j < kC; ++j) {
+                const float v = e == 0 ? xv[j].x : e == 1 ? xv[j].y : e == 2 ? xv[j].z : xv[j].w;
+                acc[i][j] = __fmaf_rn(w, v, kFresh && h == 0 && e == 0 ? 0.0f : acc[i][j]);
+            }
+        }
+}
+template <bool kFresh = false, int kR, int kC, int kCols>
+__device__ __forceinline__ void bw_chunk(const uint4* w, const float4 (*x)[kCols], int r0, int c0,
+                                         float (&acc)[kR][kC]) {
+    uint4 wv[kR];
+#pragma unroll
+    for (int i = 0; i < kR; ++i)
+        wv[i] = w[r0 + 8 * i];
+    bw_half<0, kFresh>(wv, x, c0, acc);  // two calls: the compiler keeps a loop over the halves, moving the sums
+    bw_half<1, kFresh>(wv, x, c0, acc);
+}
+
+template <int kR, int kC>
+__device__ __forceinline__ void bw_store(const BfArgs& a, int row0, int col0, const float (&acc)[kR][kC]) {
+#pragma unroll
+    for (int i = 0; i < kR; ++i)
+#pragma unroll
+        for (int j = 0; j < kC; ++j) {
+            const int row = row0 + 8 * i, col = col0 + 4 * j;
+            if (row >= a.end || col >= a.columns)
+                continue;
+            if (row < a.rows)
+                a.y[int64_t{col} * a.rows + row] =
+                    a.silu_scale != 0.0f ? silu(acc[i][j] * a.silu_scale) : acc[i][j];  // as gemv_bf16_pair
+            else
+                a.y2[int64_t{col} * (a.total - a.rows) + row - a.rows] = acc[i][j];
+        }
+}
+
+// Long rows: a 64 x 256 tile, 8 x 8 a thread (rows ty + 8 i, columns 32 w + tx + 4 j for lane (ty, tx) = (% 8, / 8)
+// of warp w): per chunk 24 shared-memory loads for 512 products. The accumulator and the tree's level 0 stay in
+// registers; levels 1 to 4, written at most once a pass, wait in global memory, a region per block (`deep`,
+// kBwDeepBytes each: the registers and the stages' shared memory, over half an SM's, keep one block an SM, so the grid
+// is a block an SM, each running tiles in turn). Weight chunks are 8 consecutive rows' 16 bytes, input chunks two
+// 16-byte halves.
+constexpr int kBwCols = 256, kBwStage = 2, kBwStages = 6;
+struct BwStage {
+    uint4 w[kBwStage][kBfRows];
+    float4 x[kBwStage][2][kBwCols];
+};
+constexpr size_t kBwDeepBytes = size_t{4} * 64 * kBfThreads * sizeof(float);
+
+__global__ void __launch_bounds__(kBfThreads, 1)
+    gemm_bf16_wide_kernel(BfArgs a, float* deep_all, int row_tiles, int col_tiles) {
+    extern __shared__ uint4 bf_shared[];
+    BwStage* stage = reinterpret_cast<BwStage*>(bf_shared);
+    float* const deep = deep_all + blockIdx.x * (kBwDeepBytes / sizeof(float)) + threadIdx.x;
+    const int t = static_cast<int>(threadIdx.x), lane = t % kWarp;
+    const int r0 = lane % 8, c0 = t / kWarp * 32 + lane / 8;
+    const int q = a.chunks / 32, extra = a.chunks % 32;  // pass p runs lane bitrev5(p): q chunks, one more below extra
+    const auto lane_of = [](int p) { return static_cast<int>(__brev(static_cast<unsigned>(p)) >> 27); };
+    const auto count = [&](int p) { return q + (lane_of(p) < extra ? 1 : 0); };
+    // copies: weight row t % 64 of slot t / 64 (threads below 128), and halves t % 2 of columns t / 2 and t / 2 + 128
+    // of every slot (a warp's copies are whole 32-byte sectors)
+    // a column tile's row tiles in turn, so its inputs are read from memory once
+    for (int i = static_cast<int>(blockIdx.x); i < row_tiles * col_tiles; i += static_cast<int>(gridDim.x)) {
+        const int tile = i % row_tiles, col0 = i / row_tiles * kBwCols;
+        const uint4* const wsrc = a.packed + int64_t{tile} * a.chunks * kBfRows + t % kBfRows;
+        const float4* xsrc[2];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+            xsrc[m] = reinterpret_cast<const float4*>(
+                          a.x + int64_t{min(col0 + t / 2 + m * kBfThreads / 2, a.columns - 1)} * a.chunks * 8) +
+                      t % 2;
+        int lp = 0, lj = 0;  // the next stage's first chunk: its pass, its index in the pass
+        const auto load = [&](int f0, BwStage& st) {
+#pragma unroll
+            for (int s = 0; s < kBwStage; ++s) {
+                if (f0 + s < a.chunks) {
+                    const int c = lane_of(lp) + 32 * lj;
+                    copy16_if(&st.w[s][t % kBfRows], wsrc + int64_t{c} * kBfRows, s == t / kBfRows);
+#pragma unroll
+                    for (int m = 0; m < 2; ++m)
+                        copy16(&st.x[s][t % 2][t / 2 + m * kBfThreads / 2], xsrc[m] + 2 * c);
+                }
+                if (++lj == count(lp))
+                    ++lp, lj = 0;
+            }
+            copy_commit();
+        };
+#pragma unroll
+        for (int s = 0; s < kBwStages - 1; ++s)
+            load(s * kBwStage, stage[s]);
+        float node[1][8][8];
+        float acc[8][8] = {};
+        constexpr int pitch = 64 * kBfThreads;
+        int f = 0;
+        for (int pass = 0; pass < 32; ++pass) {
+            for (int j = count(pass); j > 0; --j, ++f) {  // the pass's chunks in order: the lane's FMA chain
+                if (f % kBwStage == 0) {
+                    copy_wait<kBwStages - 2>();
+                    __syncthreads();  // stage f is in; every thread is past the stage whose buffer the next load takes
+                    load(f + (kBwStages - 1) * kBwStage, stage[(f / kBwStage + kBwStages - 1) % kBwStages]);
+                }
+                const BwStage& st = stage[f / kBwStage % kBwStages];
+                bw_chunk(st.w[f % kBwStage], st.x[f % kBwStage], r0, c0, acc);
+            }
+            // as gemm_bf16_kernel: the levels pass + 1 completes, the same for the block
+            switch (__ffs(pass + 1) - 1) {
+                case 0:
+                    bw_fold<0>(node, deep, pitch, acc);
+                    break;
+                case 1:
+                    bw_fold<1>(node, deep, pitch, acc);
+                    break;
+                case 2:
+                    bw_fold<2>(node, deep, pitch, acc);
+                    break;
+                case 3:
+                    bw_fold<3>(node, deep, pitch, acc);
+                    break;
+                case 4:
+                    bw_fold<4>(node, deep, pitch, acc);
+                    break;
+                default:
+                    bw_fold<5>(node, deep, pitch, acc);
+                    break;
+            }
+        }
+        bw_store(a, tile * kBfRows + r0, col0 + c0, acc);
+        __syncthreads();  // every thread is past the stages before the next tile's first loads
+    }
+}
+
+// A mixer's up projection with hc_collapse as its epilogue: rows of 320 values (40 chunks), hc == 4. A block owns 32
+// elements of the 4 streams (128 rows, row r element r % 32 of stream r / 32), so a column's 32 mixed values and their
+// Q8 block come from one block and the gate never leaves shared memory. Each output's sum runs as gemm_bf16's: passes
+// of one or two chunks, so the tree's folds weigh: pass 4 g runs lane l = bitrev3(g) (chunks l and l + 32), passes
+// 4 g + 1, + 2, + 3 lanes l + 16, l + 8, l + 24 (one chunk each). The block keeps its weights in shared memory and
+// runs every 64-column tile in turn, a group of 4 passes (5 chunks) a stage; 4 x 8 a thread as gemm_bf16_wide_kernel
+// lays out 8 x 8, levels 0 to 2 and 4 in registers (the folds inside a group fixed), 3 in shared memory.
+constexpr int kBuChunks = 40, kBcRows = 128, kBcCols = 64, kBcPitch = kBcCols + 1;
+struct BcShared {
+    uint4 w[kBuChunks][kBcRows];
+    float4 x[2][5][2][kBcCols];      // a group's chunks, two stages
+    float deep[kBcRows * kBcPitch];  // level 3 (32 a thread), then a column tile's gate
+};
+static_assert(kBcRows * kBcPitch >= 32 * kBfThreads, "level 3 fits where the gate goes");
+
+__global__ void __launch_bounds__(kBfThreads, 1)
+    gemm_bf16_collapse_kernel(const uint8_t* w, const float* x, const float* xn, float* mixed, BlockQ8* q8, int n,
+                              int columns) {
+    extern __shared__ uint4 bf_shared[];
+    BcShared& sh = *reinterpret_cast<BcShared*>(bf_shared);
+    const int t = static_cast<int>(threadIdx.x), lane = t % kWarp, warp = t / kWarp;
+    const int r0 = (warp % 4) * 32 + lane % 8, c0 = (warp / 4) * 32 + lane / 8;
+    const int e0 = static_cast<int>(blockIdx.x) * 32, groups = (columns + kBcCols - 1) / kBcCols * 8;
+    for (int i = t; i < kBuChunks * kBcRows; i += kBfThreads) {
+        const int r = i / kBuChunks, c = i % kBuChunks;
+        const uint8_t* const row = w + (int64_t{r / 32} * n + e0 + r % 32) * kBuChunks * 16;
+        copy16(&sh.w[c][r], reinterpret_cast<const uint4*>(row) + c);
+    }
+    const auto lane_of = [](int g) { return static_cast<int>(__brev(static_cast<unsigned>(g)) >> 29); };
+    const auto load = [&](int G) {  // group G % 8 of column tile G / 8: chunk m, half i % 2 of column i / 2 % 64
+        if (G < groups) {
+            const int l = lane_of(G % 8);
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                const int i = t + k * kBfThreads, m = i / (2 * kBcCols);
+                if (i < 5 * 2 * kBcCols) {
+                    const int col = min(G / 8 * kBcCols + i / 2 % kBcCols, columns - 1);
+                    const int chunk = l + (m == 0 ? 0 : m == 1 ? 32 : m == 2 ? 16 : m == 3 ? 8 : 24);
+                    copy16(&sh.x[G % 2][m][i % 2][i / 2 % kBcCols],
+                           reinterpret_cast<const float4*>(x + int64_t{col} * kBuChunks * 8) + i % 2 + 2 * chunk);
+                }
+            }
+        }
+        copy_commit();
+    };
+    load(0);  // with the weights
+    float n0[4][8], n1[4][8], n2[4][8], n3[4][8], acc[4][8];
+    const auto settle = [&](float(&n)[4][8], bool add) {  // a pass's sum into level 0 or (add) level 1
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                n[i][j] = add ? n0[i][j] + acc[i][j] : acc[i][j];
+    };
+    float* const d = &sh.deep[t];
+    for (int G = 0; G < groups; ++G) {
+        copy_wait<0>();
+        __syncthreads();  // group G is in; every thread is past group G - 1, whose buffer the next load takes
+        load(G + 1);
+        const int s = G % 2, g = G % 8, l = lane_of(g);
+        if (g == 0)  // the epilogue's xn (4 x 128 B a column) into L2, 7 groups before it reads them
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                xn + (int64_t{min(G / 8 * kBcCols + t / 4, columns - 1)} * 4 + t % 4) * n + e0));
+        bw_chunk<true>(sh.w[l], sh.x[s][0], r0, c0, acc);
+        bw_chunk(sh.w[l + 32], sh.x[s][1], r0, c0, acc);
+        settle(n0, false);
+        bw_chunk<true>(sh.w[l + 16], sh.x[s][2], r0, c0, acc);
+        settle(n1, true);
+        bw_chunk<true>(sh.w[l + 8], sh.x[s][3], r0, c0, acc);
+        settle(n0, false);
+        bw_chunk<true>(sh.w[l + 24], sh.x[s][4], r0, c0, acc);
+        // pass 4 g + 3 completes levels 0 .. 1 + trailing zeros of g + 1: a branch the whole block takes
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                acc[i][j] = n1[i][j] + (n0[i][j] + acc[i][j]);
+        switch (g) {
+            case 0:
+            case 2:
+            case 4:
+            case 6:
+                settle(n2, false);
+                break;
+            case 1:
+            case 5:
+#pragma unroll
+                for (int o = 0; o < 32; ++o)
+                    d[o * kBfThreads] = n2[o / 8][o % 8] + acc[o / 8][o % 8];
+                break;
+            case 3:
+#pragma unroll
+                for (int o = 0; o < 32; ++o)
+                    n3[o / 8][o % 8] = d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]);
+                break;
+            default: {
+                // hc_collapse's: a warp a column, a lane an element (8 columns a warp), xn's loads all in flight
+                const int col0 = G / 8 * kBcCols + warp * 8;
+                float v[8][4];
+#pragma unroll
+                for (int c = 0; c < 8; ++c)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        v[c][k] = xn[(int64_t{min(col0 + c, columns - 1)} * 4 + k) * n + e0 + lane];
+#pragma unroll
+                for (int o = 0; o < 32; ++o)
+                    acc[o / 8][o % 8] = n3[o / 8][o % 8] + (d[o * kBfThreads] + (n2[o / 8][o % 8] + acc[o / 8][o % 8]));
+                __syncthreads();  // every thread has read its level 3; the gate takes its place
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        sh.deep[(r0 + 8 * i) * kBcPitch + c0 + 4 * j] = acc[i][j];
+                __syncthreads();
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int64_t col = col0 + c;
+                    if (col >= columns)
+                        break;
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        sum += v[c][k] * sigmoid(sh.deep[(k * 32 + lane) * kBcPitch + warp * 8 + c]);
+                    const float m = sum * (1.0f / 4.0f);
+                    mixed[col * n + e0 + lane] = m;
+                    quantize_q8_block(m, q8 + col * (n / 32) + blockIdx.x);
+                }
+                break;
+            }
+        }
+    }
+}
+
+int bw_blocks() {  // gemm_bf16_wide_kernel's: a block an SM
+    static const int sms = [] {
+        int device = 0, count = 0;
+        TORCH_CUDA_CHECK(cudaGetDevice(&device));
+        TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+        return count;
+    }();
+    return sms;
+}
+
 }  // namespace
+
+size_t gemm_bf16_workspace_bytes(int rows, int cols) {
+    return static_cast<size_t>((rows + kBfRows - 1) / kBfRows) * kBfRows * cols * 2 + bw_blocks() * kBwDeepBytes + 16;
+}
 
 void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, int columns, float silu_scale,
                cudaStream_t stream, const uint8_t* w2, int rows2, float* y2, void* workspace, size_t workspace_bytes) {
@@ -1940,31 +2532,47 @@ void gemm_bf16(const uint8_t* w, int rows, int cols, const float* x, float* y, i
     const size_t shared = 2 * sizeof(BfStage) + sizeof(uint16_t) * static_cast<size_t>(a.chunks);
     const dim3 grid(static_cast<unsigned>((columns + kBfCols - 1) / kBfCols),
                     static_cast<unsigned>((a.end + kBfRows - 1) / kBfRows));
-    const auto run = [&]<BfLayout layout>() {
+    const size_t weight_bytes = size_t{grid.y} * kBfRows * cols * 2;
+    const int sms = bw_blocks();
+    const size_t deep_bytes = sms * kBwDeepBytes + 16;
+    if (columns >= 256 && workspace && weight_bytes + deep_bytes <= workspace_bytes) {
+        auto* weights = static_cast<uint4*>(workspace);
+        pack_bf16_tiles<<<dim3((a.chunks + 15) / 16, grid.y * (kBfRows / 16)), 256, 0, stream>>>(a, weights);
+        a.packed = weights;
+        const auto shared_for = [](const void* kernel, size_t bytes) {
+            TORCH_CUDA_CHECK(
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+        };
+        static const bool allowed =
+            (shared_for(reinterpret_cast<const void*>(gemm_bf16_wide_kernel), kBwStages * sizeof(BwStage)), true);
+        (void)allowed;
+        // a block an SM, each with its own tree region
+        gemm_bf16_wide_kernel<<<sms, kBfThreads, kBwStages * sizeof(BwStage), stream>>>(
+            a, reinterpret_cast<float*>(static_cast<uint8_t*>(workspace) + (weight_bytes + 15) / 16 * 16),
+            static_cast<int>(grid.y), (columns + kBwCols - 1) / kBwCols);
+    } else {
         static size_t allowed = 0;
         if (shared > allowed) {
-            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_bf16_kernel<layout>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                   static_cast<int>(shared)));
             allowed = shared;
         }
-        gemm_bf16_kernel<layout><<<grid, kBfThreads, shared, stream>>>(a);
-    };
-    const size_t weight_bytes = size_t{grid.y} * kBfRows * cols * 2;
-    if (columns >= 256 && workspace && weight_bytes <= workspace_bytes) {
-        auto* weights = static_cast<uint4*>(workspace);
-        pack_bf16_tiles<false><<<dim3((a.chunks + 15) / 16, grid.y * (kBfRows / 16)), 256, 0, stream>>>(a, weights);
-        a.packed = weights;
-        const size_t input_bytes = size_t{grid.x} * kBfCols * cols * sizeof(float);
-        if (input_bytes <= workspace_bytes - weight_bytes) {
-            auto* input = reinterpret_cast<uint4*>(static_cast<uint8_t*>(workspace) + weight_bytes);
-            pack_bf16_tiles<true>
-                <<<dim3((2 * a.chunks + 15) / 16, grid.x * (kBfCols / 16)), 256, 0, stream>>>(a, input);
-            a.packed_x = reinterpret_cast<const float4*>(input);
-            run.template operator()<BfLayout::WeightsAndInput>();
-        } else
-            run.template operator()<BfLayout::Weights>();
-    } else
-        run.template operator()<BfLayout::Original>();
+        gemm_bf16_kernel<<<grid, kBfThreads, shared, stream>>>(a);
+    }
+}
+
+bool gemm_bf16_collapse(const uint8_t* w, int n, int hc, int cols, const float* x, const float* xn, float* mixed,
+                        BlockQ8* q8, int columns, cudaStream_t stream) {
+    if (hc != 4 || n % 32 != 0 || cols != kBuChunks * 8 || columns < 256)
+        return false;
+    static const bool allowed = [] {
+        TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_bf16_collapse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              static_cast<int>(sizeof(BcShared))));
+        return true;
+    }();
+    (void)allowed;
+    gemm_bf16_collapse_kernel<<<n / 32, kBfThreads, sizeof(BcShared), stream>>>(w, x, xn, mixed, q8, n, columns);
+    return true;
 }
 
 int expert_slots(int n_expert, int routes) {
@@ -2137,9 +2745,24 @@ void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x
     // 32x2048: 105 / 295).
     if (type == Type::Q8_0 && (cols == 2048 || cols == 4096 || cols == 8192) && x.columns >= 256 &&
         rows >= (cols == 8192 ? Wide<256>::kRows : Wide<64>::kRows))
-        return cols == 2048   ? launch_wide<64>(a, stream)
-               : cols == 4096 ? launch_wide<128>(a, stream)
-                              : launch_wide<256>(a, stream);
+        return cols == 2048   ? launch_wide<Wide<64>>(gemm_wide_kernel<64>, a, stream)
+               : cols == 4096 ? launch_wide<Wide<128>>(gemm_wide_kernel<128>, a, stream)
+                              : launch_wide<Wide<256>>(gemm_wide_kernel<256>, a, stream);
+    if ((cols == 2560 || cols == 6144) && x.columns >= 256 && rows >= 64) {
+        const bool k = cols == 2560;
+        switch (type) {
+            case Type::Q6_K:
+                return k ? launch_wide_k<Type::Q6_K, 80>(a, stream) : launch_wide_k<Type::Q6_K, 192>(a, stream);
+            case Type::Q5_K:
+                return k ? launch_wide_k<Type::Q5_K, 80>(a, stream) : launch_wide_k<Type::Q5_K, 192>(a, stream);
+            case Type::Q4_K:
+                return k ? launch_wide_k<Type::Q4_K, 80>(a, stream) : launch_wide_k<Type::Q4_K, 192>(a, stream);
+            case Type::IQ4_XS:
+                return k ? launch_wide_k<Type::IQ4_XS, 80>(a, stream) : launch_wide_k<Type::IQ4_XS, 192>(a, stream);
+            default:
+                break;
+        }
+    }
     if (direct) {
         const int blocks = (rows + 15) / 16 * blocks_for(x.columns, range);
         gemm_kernel<Type::Q8_0, 256, true><<<blocks, 256, kRing256<Type::Q8_0>, stream>>>(a);

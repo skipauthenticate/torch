@@ -3,6 +3,25 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.13] - 2026-12-10
+
+### Changed
+
+- Faster Qwen3.8-Flash-Next prompts, with the same results (the logits of three warm 4,096-token prompts and 16
+  generated tokens are byte-identical, and the race prompts generate the same tokens): on IQ3_S a 4,096-token code
+  review prompt is read in 11.7 s (0.8.12: 13.3). The BF16 products of a chunk run on wider tiles, a mixer's up
+  projection and collapse run in one launch, and the PLE key product fits the chunk workspace; K-quant and IQ4_XS
+  dense products of 256 or more columns decode each row's scales once; and prompt attention runs Qwen3.8's 24 heads in
+  launches of 8 and 4.
+- Faster Qwen3.8-Flash-Next decoding, with the same tokens: a window's routed down products, shared expert down and
+  combine run in one launch (the MoE stage of a 1- to 6-column window: 9.4 to 8.8 ms at 1, 32.7 to 27.9 ms at 6), and
+  the draft head reads its 2,560-wide rows from the planar layout below 8 slots. Qwen4-35B-A3B runs the same kernels
+  as 0.8.12.
+- KV lending (`torch_server --lend-kv`) is on by default for the shipped Qwen3.8-Flash-Next files with one slot and no
+  `--kv-tokens`: the KV cache's unused tail holds about 4,000 more experts (17,037 resident in the race prompts, 21,094 to 21,750 lent). `--no-lend-kv` turns it off. Prefix
+  checkpoints now work at any length with lending: a restore takes back the lent rows it needs.
+- Qwen4-35B-A3B prompts are slightly faster (its BF16 indexer and PLE products use the new kernels), same results.
+
 ## [0.8.12] - 2026-12-09
 
 ### Changed

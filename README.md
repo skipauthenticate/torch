@@ -34,7 +34,7 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **69.8** | **66.6** | **143.3** | **955** | **1,002** |
-| Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 36.9 | 33.2 | 70.2 | 304 | 391 |
+| Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
 <sub>Generated tokens per second for three kinds of answer, then prompt tokens per second: 4,096-token prompts and
@@ -43,7 +43,8 @@ like; repetition shows the most the draft layer can add. An answer that copies a
 still: rewriting a 2,300-token file runs at 303 tok/s through the server
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
 once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
-Qwen4-35B-A3B is measured with Torch 0.8.12, Qwen3.8-Flash-Next with Torch 0.5.0.
+Qwen4-35B-A3B is measured with Torch 0.8.12 (0.8.13 runs the same decode kernels for it); Qwen3.8-Flash-Next IQ3_S
+with Torch 0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -101,6 +102,10 @@ would get alone: with Qwen4-35B-A3B they decode about 100 tok/s together, agains
 differ in size (`--contexts 262144,65536,65536,65536`), and `--kv-tokens N` shares one pool of KV memory between them, so
 `--slots 4 --context 262144 --kv-tokens 131072` fits in the memory of four 65,536-token slots. Qwen3.8-Flash-Next runs
 several slots too. [Several requests at once](docs/server.md#several-requests-at-once)
+
+With one slot and no `--kv-tokens`, the server lends the unused tail of Qwen3.8-Flash-Next's KV cache to its experts
+(`--lend-kv`, on by default; `--no-lend-kv` turns it off): about 4,000 more experts stay in memory and the tokens are
+the same. [The server](docs/server.md)
 
 `--fast-prefill` cuts the wait for the first token of a 4,096-token prompt by about a fifth (13.5 -> 10.5 s on code
 review with the IQ3_S file) by rounding the prompt's activations to BF16 on the tensor cores; answers can then differ

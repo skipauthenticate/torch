@@ -272,6 +272,7 @@ struct PrefixCache::Impl {
             auto& e = index.entries.at(key);
             auto tier = PrefixTier::arena;
             bool failed = false;
+            seat.model.reclaim(static_cast<int>(e.ids.size()));  // lent rows hold experts until taken back
             for (auto k : {e.block, key}) {
                 if (!k || (index.entries.at(k).live & seat.bit))
                     continue;
@@ -329,7 +330,7 @@ struct PrefixCache::Impl {
     void save(const Seat& seat, std::span<const int32_t> ids, PrefixKind kind) {
         if (kind == PrefixKind::block)  // saved or not, the others need not wait for it
             finish(seat.bit, ids.size());
-        if (ids.empty() || ids.size() > static_cast<size_t>(seat.model.checkpoint_limit()))
+        if (ids.empty() || ids.size() > static_cast<size_t>(seat.model.context()))
             return;
         PrefixKey previous = 0;
         for (auto& [k, e] : index.entries) {

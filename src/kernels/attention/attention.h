@@ -74,8 +74,8 @@ void attention_decode(const float* q, const float* gate, int64_t q_stride, const
 // cells of its list, as attention_decode does to rows 0..*pos + t, in chunks of 128 cells merged in ascending order.
 // For a list that is every position in order the result is bitwise attention_decode's. A window splits each column's
 // chunks over blocks and merges them through scratch (attention_cells_scratch_floats floats, per column); more columns
-// than a window with 8 query heads per KV head take a whole column per block and need none. With pages, the rows are
-// read where the page table puts them.
+// than a window with 8 or 12 query heads per KV head take a whole column per block (12: 8 and 4 in two launches) and
+// need none. With pages, the rows are read where the page table puts them.
 int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns);
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,

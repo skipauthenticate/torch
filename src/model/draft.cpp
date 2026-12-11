@@ -223,7 +223,8 @@ struct Draft::Impl {
             void* hd = nullptr;
             TORCH_CUDA_CHECK(cudaHostAlloc(&hd, rb * static_cast<uint64_t>(rows), cudaHostAllocMapped));
             head_data.reset(static_cast<uint8_t*>(hd), [](uint8_t* p) { cudaFreeHost(p); });
-            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols);
+            // a pass of the slots' drafts is a launch of up to slot_count() columns (run_jobs)
+            planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols, trunk.slot_count());
             for (int i = 0; i < rows; ++i) {
                 const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
                 if (planar)
@@ -394,8 +395,8 @@ struct Draft::Impl {
         kernels::moe_gate_up(L.gate_exps.type, table, table + K, b.columns, b.rank, b.count, K, K, FF,
                              L.shared_gate.data, L.shared_up.data, SH, E, q8, hx, sh, 1, stream);
         kernels::quantize_q8(hx, int64_t{K} * FF, q8_h, stream);
-        kernels::moe_down(L.down_exps.type, table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data, E, FF,
-                          SH, q8_h, sh, weights, gate, out, 1, stream);
+        kernels::moe_down(L.down_exps.type, table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.type,
+                          L.shared_down.data, E, FF, SH, q8_h, sh, weights, gate, out, 1, stream);
     }
 
     // Several slots' full passes can run at once (run_jobs): the experts' fused launches and a BF16 router.
@@ -422,8 +423,9 @@ struct Draft::Impl {
                                  L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E, b.q8, b.hx, b.shared_h, 1,
                                  stream);
             kernels::quantize_q8(b.hx, int64_t{K} * FF, b.q8_h, stream);
-            kernels::moe_down(L.down_exps.type, b.table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data,
-                              E, FF, cfg.n_ff_shared, b.q8_h, b.shared_h, b.weights, b.shared_gate, b.out, 1, stream);
+            kernels::moe_down(L.down_exps.type, b.table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.type,
+                              L.shared_down.data, E, FF, cfg.n_ff_shared, b.q8_h, b.shared_h, b.weights, b.shared_gate,
+                              b.out, 1, stream);
             return;
         }
         // the routed and the shared experts' gate and up read b.mixed as hc_collapse quantized it

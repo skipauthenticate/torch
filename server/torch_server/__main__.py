@@ -55,7 +55,9 @@ def main(argv=None):
                         "taken as requests grow, so slots may be larger than the pool shares; an idle slot's pages go "
                         "to others when needed (0: each slot's own)")
     p.add_argument("--prefill", type=int, default=4096, help="the widest prefill chunk (1 to 4,096)")
-    p.add_argument("--lend-kv", action="store_true", help="the KV cache's unused tail holds experts until needed")
+    p.add_argument("--lend-kv", action=argparse.BooleanOptionalAction,
+                   help="the KV cache's unused tail holds experts until needed (default: on for a shipped model whose "
+                        "experts do not all fit, with one slot and no --kv-tokens)")
     p.add_argument("--fast-prefill", action="store_true",
                    help="prompts' BF16 products on the tensor cores, the activations rounded to BF16: a shorter time to "
                         "the first token, but a greedy answer can differ from the default's")
@@ -110,6 +112,8 @@ def main(argv=None):
             with open(vocab) as f:
                 rows = sum(1 for _ in f)
             a.draft_vocab, a.draft_head_rows = str(vocab), a.draft_head_rows or min(81920, rows)
+    if a.lend_kv is None:  # lending needs one slot and its own KV rows; a file whose experts all fit has no use for it
+        a.lend_kv = bool(calibration and (calibration / "calib-g.txt").is_file() and a.slots == 1 and not a.kv_tokens)
     if a.placement == "none":
         a.placement = None
     loopback = a.host == "localhost" or ipaddress.ip_address(a.host).is_loopback

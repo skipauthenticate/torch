@@ -376,8 +376,8 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
                                 want2.get() + static_cast<size_t>(c) * static_cast<size_t>(rows2), nullptr, silu_scale,
                                 1);
     const size_t weight_bytes = static_cast<size_t>((total + 63) / 64) * 64 * cols * 2;
-    const size_t input_bytes = static_cast<size_t>((columns + 63) / 64) * 64 * cols * sizeof(float);
-    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + input_bytes : 1);
+    // packed rows, the tree's levels a block (an SM's: 16 x 256 KiB)
+    DeviceBuffer<uint8_t> packed(columns >= 256 ? weight_bytes + (size_t{8} << 20) : 1);
     kernels::gemm_bf16(dw.get(), rows, cols, x.get(), got.get(), columns, silu_scale, nullptr, w2, rows2, got2.get(),
                        packed.get(), packed.bytes());
     std::vector<float> a = want.download(), b = got.download();
@@ -393,6 +393,39 @@ void check_bf16(int rows, int cols, int columns, float silu_scale, uint32_t seed
                              (rows2 > 0 ? " + " + std::to_string(rows2) + " paired" : "");
     std::printf("%-44s %s (%zu of %zu differ)\n", what.c_str(), differ == 0 ? "ok" : "FAIL", differ, a.size());
     CHECK(differ == 0);
+}
+
+// A chunk's BF16 up projection with the collapse (gemm_bf16_collapse): mixed and its Q8 bitwise gemv_bf16 then
+// hc_collapse.
+void check_bf16_collapse(int n_embd, int columns, uint32_t seed) {
+    constexpr int kHc = 4, kCols = 320;
+    const int rows = kHc * n_embd;
+    const size_t n = static_cast<size_t>(columns), streams = static_cast<size_t>(rows) * n;
+    std::vector<uint8_t> w(static_cast<size_t>(rows) * kCols * 2);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 0.05f);
+    for (size_t i = 0; i < w.size() / 2; ++i) {
+        const uint16_t h = static_cast<uint16_t>(std::bit_cast<uint32_t>(normal(rng)) >> 16);
+        std::memcpy(w.data() + 2 * i, &h, 2);
+    }
+    DeviceBuffer<uint8_t> dw(w);
+    DeviceBuffer<float> x(test::random_floats(kCols * n, -3.0f, 3.0f, seed + 1)),
+        xn(test::random_floats(streams, -2.0f, 2.0f, seed + 2)), gate(streams), want(n_embd * n), got(n_embd * n);
+    DeviceBuffer<BlockQ8> want_q(n_embd / 32 * n), got_q(n_embd / 32 * n);
+    for (size_t c = 0; c < n; ++c)
+        kernels::gemv_bf16_pair(dw.get(), rows, nullptr, 0, kCols, x.get() + c * kCols, gate.get() + c * rows, nullptr,
+                                nullptr, 0.0f, 1);
+    kernels::hc_collapse(xn.get(), gate.get(), want.get(), want_q.get(), n_embd, kHc, nullptr, columns);
+    CHECK(kernels::gemm_bf16_collapse(dw.get(), n_embd, kHc, kCols, x.get(), xn.get(), got.get(), got_q.get(), columns,
+                                      nullptr));
+    const auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    const bool ok = same(want.download(), got.download()) && same(want_q.download(), got_q.download());
+    const std::string what =
+        "gemm_bf16_collapse " + std::to_string(rows) + "x320 at " + std::to_string(columns) + " columns";
+    std::printf("%-44s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    CHECK(ok);
 }
 
 // gemm_bf16_tc (--fast-prefill) against the exact sum in double: every output within gemm.h's bound, 2^-8 x
@@ -496,6 +529,14 @@ int main() {
         check_shape(Type::Q8_0, 100, 2048, 257, 731u);
         check_shape(Type::Q8_0, 1100, 4096, 260, 732u);
         check_shape(Type::Q8_0, 100, 8192, 300, 733u);
+        // Q4_K, Q5_K, Q6_K and IQ4_XS rows of 2,560 and 6,144 values from 256 columns (gemm_wide_k_kernel): a short
+        // last item, columns split into ranges with a ragged last pass, and a whole column range an item
+        for (const Type t : {Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS}) {
+            check_shape(t, 160, 2560, 300, 741u);
+            check_shape(t, 96, 6144, 260, 742u);
+        }
+        check_shape(Type::Q6_K, 1088, 2560, 520, 743u);
+        check_shape(Type::Q4_K, 1056, 6144, 300, 744u);
         // K <= 512 in whole 128-row items (gemm_short_kernel): Qwen4's shared expert down and mixer up, and K-quants
         check_shape(Type::Q8_0, 2048, 512, 131, 721u);
         check_shape(Type::Q8_0, 8192, 256, 70, 722u);
@@ -517,13 +558,20 @@ int main() {
             for (const int columns : {23, 1, 5, 19})
                 for (const bool every : {false, true})
                     check_experts(t, 2048, 512, true, columns, 410u, every);
-        check_bf16(320, 10240, 37, 0.25f, 500u);     // a mixer's down projection, its SiLU
-        check_bf16(320, 10240, 70, 0.25f, 501u, 4);  // with its inject rows paired in
-        check_bf16(10240, 320, 9, 0.0f, 502u);       // up (the short-row kernel's shape)
-        check_bf16(512, 2560, 130, 0.0f, 503u);      // the router
-        check_bf16(512, 2560, 70, 0.0f, 505u, 1);    // with the shared expert's gate row: one row past the tiles
-        check_bf16(78, 264, 257, 0.25f, 506u, 3);    // packed weights with incomplete tiles and a second matrix
-        check_bf16(48, 264, 5, 0.0f, 504u);          // 33 chunks: lane 0's pass has two; rows short of a tile
+        check_bf16(320, 10240, 37, 0.25f, 500u);      // a mixer's down projection, its SiLU
+        check_bf16(320, 10240, 70, 0.25f, 501u, 4);   // with its inject rows paired in
+        check_bf16(10240, 320, 9, 0.0f, 502u);        // up (the short-row kernel's shape)
+        check_bf16(512, 2560, 130, 0.0f, 503u);       // the router
+        check_bf16(512, 2560, 70, 0.0f, 505u, 1);     // with the shared expert's gate row: one row past the tiles
+        check_bf16(78, 264, 257, 0.25f, 506u, 3);     // packed weights with incomplete tiles and a second matrix
+        check_bf16(48, 264, 5, 0.0f, 504u);           // 33 chunks: lane 0's pass has two; rows short of a tile
+        check_bf16(320, 10240, 300, 0.25f, 507u, 4);  // a chunk's down projection: an incomplete column tile
+        check_bf16(10240, 320, 300, 0.0f, 508u);      // a chunk's up projection (its own kernel)
+        check_bf16(100, 320, 600, 0.0f, 509u);        // the same with rows short of a tile, 5 column tiles
+        check_bf16(512, 2560, 257, 0.0f, 510u, 1);    // a chunk's router
+        check_bf16_collapse(2560, 300, 512u);         // a chunk's mixer up rows and collapse: a short column tile
+        check_bf16_collapse(64, 600, 513u);           // two blocks, 10 column tiles
+        check_bf16(2560, 2560, 300, 0.0f, 511u);      // 80 tiles: a block runs several, its tree region reused
         check_expert_h();
         for (int columns : {9, 64, 300, 4096})
             for (bool recompute : {false, true})  // Qwen4's mixer up rows
