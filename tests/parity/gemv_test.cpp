@@ -698,8 +698,8 @@ void check_experts_down_window(Type t, int rows, int cols) {
 
 // gemv_q6k_planar on re-laid Q6_K rows against gemv_q8 on the rows, byte for byte: all of them, then a prefix (a draft
 // variant that scores fewer head rows).
-void check_q6k_planar() {
-    constexpr int kRows = 1000, kCols = 2048;
+void check_q6k_planar(int kCols) {
+    constexpr int kRows = 1000;
     const std::vector<uint8_t> w = random_matrix(Type::Q6_K, kRows, kCols, 140);
     const uint64_t rb = row_bytes(*type_info(static_cast<uint32_t>(Type::Q6_K)), kCols);
     std::vector<uint8_t> planar(w.size());
@@ -719,7 +719,8 @@ void check_q6k_planar() {
                    [](float x, float y) { return std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(y); }) &&
         std::bit_cast<uint32_t>(c[777]) == 0xffffffffu;
     CHECK(same);
-    std::printf("%-40s %s\n", "q6k planar 1000x2048, prefix 777", same ? "ok" : "FAIL");
+    const std::string what = "q6k planar 1000x" + std::to_string(kCols) + ", prefix 777";
+    std::printf("%-40s %s\n", what.c_str(), same ? "ok" : "FAIL");
     // three columns at once (the draft layer's batched pass), each bitwise its one-column launch
     constexpr int kColumns = 3;
     std::vector<float> xs;
@@ -797,14 +798,60 @@ void check_moe_fused(Type routed) {
         kernels::gemv_q8(shared, dsd.get(), E, SH, q8_sh.get(), ys.get(), nullptr, T);
         kernels::moe_combine(y.get(), w.get(), K, ys.get(), sg.get(), want.get(), E, nullptr, T);
         TORCH_CUDA_CHECK(cudaMemset(got.get(), 0xff, got.bytes()));
-        kernels::moe_down(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, dsd.get(), E, FF, SH,
-                          q8_h.get(), want_sh.get(), w.get(), sg.get(), got.get(), T, nullptr);
+        kernels::moe_down(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, shared, dsd.get(), E, FF,
+                          SH, q8_h.get(), want_sh.get(), w.get(), sg.get(), got.get(), T, nullptr);
         same_down = same_down && same_bits(got.download(), want.download());
     }
     CHECK(same_gate_up);
     CHECK(same_down);
     const std::string what = "moe fused 1-8 " + std::string(type_info(static_cast<uint32_t>(routed))->name) + " + Q8_0";
     std::printf("%-40s gate+up %s, down %s\n", what.c_str(), same_gate_up ? "ok" : "FAIL", same_down ? "ok" : "FAIL");
+}
+
+// moe_down after separate gate and up launches (Qwen3.8-Flash-Next: 2,560 x 640 routed IQ4_NL or Q2_0 experts, 10
+// routes, an IQ4_NL shared expert) against gemv_q8_experts_down_window, quantize_q8 and gemv_q8 of the shared expert,
+// then moe_combine, byte for byte at the windows moe_down_supports takes.
+void check_moe_down(Type routed, Type shared) {
+    constexpr int E = 2560, FF = 640, SH = 640, K = 10, kSlots = WindowRoutes::kSlots;
+    CHECK(kernels::moe_down_supports(routed, shared, E, FF, SH, K, 1));
+    CHECK(!kernels::moe_down_supports(routed, Type::Q4_K, E, FF, SH, K, 1));
+    const uint64_t down_bytes = row_bytes(*type_info(static_cast<uint32_t>(routed)), FF) * E;
+    DeviceBuffer<uint8_t> ddown(random_matrix(routed, E * WindowRoutes::kExperts, FF, 140)),
+        dsd(random_matrix(shared, E, SH, 141));
+    DeviceBuffer<BlockQ8> q8_h(quantize(activations(kernels::kMaxColumns * K * FF, 142)));
+    DeviceBuffer<float> sh(test::random_floats(kernels::kMaxColumns * SH, -2.0f, 2.0f, 143)),
+        w(test::random_floats(kernels::kMaxColumns * K, 0.0f, 0.3f, 144)),
+        sg(test::random_floats(kernels::kMaxColumns, -1.0f, 1.0f, 145));
+    std::mt19937 rng(146);
+    bool same = true;
+    int widths = 0;
+    for (int T = 1; T <= kernels::kMaxColumns && kernels::moe_down_supports(routed, shared, E, FF, SH, K, T); ++T) {
+        widths = T;
+        WindowRoutes win = window_routes(T, rng, K);
+        std::vector<const uint8_t*> d_routes, d_unique;
+        route_tables(win, ddown.get(), down_bytes, d_routes, d_unique);
+        const int slots = std::min(T * K, kSlots);
+        DeviceBuffer<const uint8_t*> ddu(d_unique);
+        DeviceBuffer<uint8_t> dmask(win.mask);
+        DeviceBuffer<int8_t> drank(win.rank);
+        DeviceBuffer<int32_t> dcount(std::vector<int32_t>{static_cast<int32_t>(win.unique.size())});
+        DeviceBuffer<BlockQ8> q8_sh(T * SH / 32);
+        kernels::quantize_q8(sh.get(), int64_t{T} * SH, q8_sh.get(), nullptr);
+        DeviceBuffer<float> y(T * K * E), ys(T * E), want(T * E), got(T * E);
+        kernels::gemv_q8_experts_down_window(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, E, FF,
+                                             q8_h.get(), y.get(), T, nullptr);
+        kernels::gemv_q8(shared, dsd.get(), E, SH, q8_sh.get(), ys.get(), nullptr, T);
+        kernels::moe_combine(y.get(), w.get(), K, ys.get(), sg.get(), want.get(), E, nullptr, T);
+        TORCH_CUDA_CHECK(cudaMemset(got.get(), 0xff, got.bytes()));
+        kernels::moe_down(routed, ddu.get(), dmask.get(), drank.get(), dcount.get(), slots, K, shared, dsd.get(), E, FF,
+                          SH, q8_h.get(), sh.get(), w.get(), sg.get(), got.get(), T, nullptr);
+        same = same && same_bits(got.download(), want.download());
+    }
+    CHECK(same && widths >= 6);
+    const std::string what = "moe down 1-" + std::to_string(widths) + " " +
+                             std::string(type_info(static_cast<uint32_t>(routed))->name) + " + " +
+                             std::string(type_info(static_cast<uint32_t>(shared))->name);
+    std::printf("%-40s %s\n", what.c_str(), same ? "ok" : "FAIL");
 }
 
 int main() {
@@ -884,7 +931,10 @@ int main() {
         // Q8_0 shared expert
         check_moe_fused(Type::Q6_K);
         check_moe_fused(Type::Q8_0);
-        check_q6k_planar();
+        check_moe_down(Type::IQ4_NL, Type::IQ4_NL);
+        check_moe_down(Type::Q2_0, Type::IQ4_NL);
+        check_q6k_planar(2048);
+        check_q6k_planar(2560);
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gemv_test: %s\n", e.what());

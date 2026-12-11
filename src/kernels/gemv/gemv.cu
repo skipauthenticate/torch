@@ -990,11 +990,12 @@ __device__ __forceinline__ void load_tile(uint4 (&r)[kTileChunks], const uint8_t
     }
 }
 
-__device__ __forceinline__ void store_tile(const uint4 (&r)[kTileChunks], uint4* buf) {
+// The tile into a warp's buffer of `tile` chunks.
+__device__ __forceinline__ void store_tile(const uint4 (&r)[kTileChunks], uint4* buf, int tile = kTileBytes / 16) {
     const int lane = threadIdx.x % kWarp;
 #pragma unroll
     for (int j = 0; j < kTileChunks; ++j)
-        if (lane + kWarp * j < kTileBytes / 16)
+        if (lane + kWarp * j < tile)
             buf[lane + kWarp * j] = r[j];
 }
 
@@ -1017,7 +1018,8 @@ __device__ __forceinline__ uint32_t staged_u16(const uint32_t* s, int at) {
     return reinterpret_cast<const uint16_t*>(s)[at >> 1];
 }
 
-// decode_unit<T> of unit u of the row at byte `row` of a staged tile.
+// decode_unit<T> of unit u of the row at byte `row` of a staged tile: Q6_K and Q8_0 through staged_words, the other
+// formats (no IQ grid) by decode_unit itself on the tile.
 template <Type T>
 __device__ __forceinline__ Unit decode_staged(const uint32_t* s, int row, int u) {
     Unit w;
@@ -1033,11 +1035,12 @@ __device__ __forceinline__ Unit decode_staged(const uint32_t* s, int row, int u)
         const uint32_t scales = staged_u16(s, b + 192 + 8 * n + 2 * k);  // two int8
         w.s0 = static_cast<int8_t>(scales & 0xff), w.s1 = static_cast<int8_t>(scales >> 8);
         w.d = f16_to_f32(staged_u16(s, b + 208));
-    } else {
-        static_assert(T == Type::Q8_0, "the fused expert launches take Q6_K and Q8_0");
+    } else if constexpr (T == Type::Q8_0) {
         const int b = row + u * 34;
         staged_words(s, b + 2, reinterpret_cast<uint32_t(&)[8]>(w.w));
         w.d = f16_to_f32(staged_u16(s, b));
+    } else {
+        w = decode_unit<T>(reinterpret_cast<const uint8_t*>(s) + row, u, nullptr);
     }
     return w;
 }
@@ -1169,6 +1172,8 @@ struct MoeDownArgs {
     const float* weights;      // [window][k]
     const float* shared_gate;  // [window]
     float* out;                // [window][rows]
+    int tile;        // moe_down_wide_kernel: a warp's buffer, in 16-byte chunks
+    int block_rows;  // moe_down_wide_kernel: output rows a block takes (a multiple of kMoeDownRows)
 };
 
 // A warp takes kMoeDownRows output rows of every column: each unique expert's down rows, then the shared expert's, a
@@ -1258,6 +1263,108 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDo
         for (int rk = 0; rk < a.k; ++rk)
             acc += a.weights[c * a.k + rk] * kept_row[c * a.k + rk];
         a.out[int64_t{c} * a.rows + first + at] = acc + sigmoid(a.shared_gate[c]) * kept_row[a.window * a.k + c];
+    }
+}
+
+// moe_down_kernel for IQ4_NL or Q2_0 experts of 20 units with an IQ4_NL shared expert (Qwen3.8-Flash-Next). A block
+// takes block_rows output rows of every column, in tiles of kMoeDownRows rows of one matrix: each unique expert's down
+// rows, then the shared expert's. Its warps take the tiles in turn, row group by row group within each
+// matrix (one block an SM, the rows split evenly over the SMs: Qwen3.8-Flash-Next's 2,560 rows as 20 blocks of 128
+// took two waves). Lane 4i + q sums units q, q + 4, ... of row i (canonical lanes q + 4k, short_rows_columns'
+// placement) for each column that routed the expert and row_sum<4> adds them, as gemv_q8_short_kernel (routed) and
+// gemv_q8_direct_kernel (shared) do. The products wait in shared memory (row i's route (c, r) at c * k + r, the shared
+// expert's after the routes) for the combine, which sums each column's in its rank order, as moe_combine_kernel does.
+// The block first quantizes the shared expert's h and stages every activation block.
+template <int kCols, Type TR>  // the window's columns, rounded up as with_moe_columns does; the routed format
+__global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_wide_kernel(MoeDownArgs a) {
+    extern __shared__ uint4 shared[];
+    __shared__ MoeTables tables;
+    const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
+    const int routed = a.window * a.k * a.units, blocks = routed + a.window * a.shared_units;
+    constexpr Type TS = Type::IQ4_NL;
+    const int kept = a.window * a.k + a.window;  // products a row keeps
+    uint4* buf = shared + warp * a.tile;
+    const auto* s = reinterpret_cast<const uint32_t*>(buf);
+    Act* acts = reinterpret_cast<Act*>(shared + kMoeDownWarps * a.tile);
+    float* products = reinterpret_cast<float*>(acts + blocks);
+    auto* q8 = reinterpret_cast<BlockQ8*>(products);  // the shared expert's h quantized, before the products
+    const int count = min(*a.count, a.slots);
+    for (int b = warp; b < a.window * a.shared_units; b += kMoeDownWarps)
+        quantize_q8_block(a.shared_h[b * 32 + lane], q8 + b);
+    stage_tables(tables, a.down, nullptr, a.columns, a.rank, count);
+    __syncthreads();
+    for (int b = threadIdx.x; b < blocks; b += blockDim.x)
+        acts[b] = b < routed ? act_of<TR>(a.q8_h[b]) : act_of<TS>(q8[b - routed]);
+    __syncthreads();
+    const int block_first = blockIdx.x * a.block_rows;
+    const int groups = min(a.block_rows, a.rows - block_first) / kMoeDownRows, tiles = groups * (count + 1);
+    const int n = warp < tiles ? (tiles - 1 - warp) / kMoeDownWarps + 1 : 0;
+    uint4 r[kTileChunks];
+    // The warp's tiles j = warp, warp + kMoeDownWarps, ...: row group g = j % groups of matrix t = j / groups, stepped
+    // without a division (one per tile measured 2% slower).
+    int g = warp % groups, t = warp / groups;
+    const auto load = [&]() {
+        const int rb = t == count ? a.shared_row_bytes : a.row_bytes;
+        const uint8_t* src = (t == count ? a.shared_down : tables.matrices[0][t]) +
+                             int64_t{block_first + g * kMoeDownRows} * rb;
+        load_tile(r, src, kMoeDownRows * rb / 16, src, kMoeDownRows * rb / 16);
+    };
+    if (n > 0)
+        load();  // after the staging: tile registers held across it measured slower
+    const int i = lane / 4, q = lane % 4;
+    // Row i's product for each column of `mask`, each column's activations at xs(c), kept at at(c) of the block's row
+    // `kept_row`.
+    const auto row = [&]<Type T>(int rb, int units, unsigned mask, float* kept_row, auto xs, auto at) {
+        constexpr int kUnits = 5;
+        Unit unit[kUnits];
+#pragma unroll
+        for (int k = 0; k < kUnits; ++k)
+            if (q + 4 * k < units)
+                unit[k] = decode_staged<T>(s, i * rb, q + 4 * k);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+            if ((mask >> c & 1) != 0) {
+                float sums[8] = {};
+#pragma unroll
+                for (int k = 0; k < kUnits; ++k)
+                    if (q + 4 * k < units) {
+                        float v = 0.0f;
+                        v += apply_unit<T>(unit[k], xs(c)[q + 4 * k]);
+                        sums[k] = v;
+                    }
+                const float y = row_sum<4>(sums);
+                if (q == 0)
+                    kept_row[i * kept + at(c)] = y;
+            }
+    };
+    for (int m = 0; m < n; ++m) {
+        __syncwarp();
+        store_tile(r, buf, a.tile);
+        __syncwarp();
+        const int e = t;  // this tile's matrix (count: the shared expert's)
+        float* kept_row = products + g * kMoeDownRows * kept;
+        for (g += kMoeDownWarps; g >= groups; g -= groups)
+            ++t;
+        if (m + 1 < n)
+            load();
+        if (e < count)
+            row.template operator()<TR>(
+                a.row_bytes, a.units, tables.columns[e], kept_row,
+                [&](int c) { return acts + (c * a.k + tables.rank[e][c]) * a.units; },
+                [&](int c) { return c * a.k + tables.rank[e][c]; });
+        else
+            row.template operator()<TS>(
+                a.shared_row_bytes, a.shared_units, (1u << a.window) - 1, kept_row,
+                [&](int c) { return acts + routed + c * a.shared_units; }, [&](int c) { return a.window * a.k + c; });
+    }
+    __syncthreads();
+    for (int p = threadIdx.x; p < groups * kMoeDownRows * a.window; p += blockDim.x) {
+        const int at = p / a.window, c = p % a.window;  // row block_first + at of column c
+        const float* kept_row = products + at * kept;
+        float acc = 0.0f;
+        for (int rk = 0; rk < a.k; ++rk)
+            acc += a.weights[c * a.k + rk] * kept_row[c * a.k + rk];
+        a.out[int64_t{c} * a.rows + block_first + at] = acc + sigmoid(a.shared_gate[c]) * kept_row[a.window * a.k + c];
     }
 }
 
@@ -1686,10 +1793,11 @@ void with_moe_columns(int window, F&& f) {
         with_columns(window, std::forward<F>(f));
 }
 
-// Lets `kernel` take `bytes` of dynamic shared memory: past the 48 KB default only wide rows at many columns ask.
+// Lets `kernel` take `bytes` of dynamic shared memory besides its `static_bytes`: past the 48 KB default only wide
+// rows at many columns ask.
 template <class K>
-void allow_shared(K kernel, size_t bytes) {
-    if (bytes > 48 * 1024)
+void allow_shared(K kernel, size_t bytes, size_t static_bytes = 0) {
+    if (bytes + static_bytes > 48 * 1024)
         TORCH_CUDA_CHECK(
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
 }
@@ -2057,7 +2165,37 @@ size_t moe_down_shared_bytes(int k, int cols, int shared_cols, int window) {
            std::max(kept, sizeof(BlockQ8) * window * static_cast<size_t>(shared_cols / 32));
 }
 
+// moe_down_wide_kernel's rows a block: the rows split evenly over the SMs, in whole tiles.
+int moe_down_block_rows(int rows) {
+    const int sms = resident_blocks(1);
+    return (rows + kMoeDownRows * sms - 1) / (kMoeDownRows * sms) * kMoeDownRows;
+}
+
+// moe_down_wide_kernel's warp buffer (chunks): its largest tile, then the chunk staged_words reads past it.
+int moe_down_tile(Type routed, Type shared, int cols, int shared_cols) {
+    const uint64_t bytes =
+        std::max(tile_bytes(routed, cols, kMoeDownRows), tile_bytes(shared, shared_cols, kMoeDownRows));
+    return static_cast<int>(bytes / 16) + 1;
+}
+
+// moe_down_wide_kernel's dynamic shared memory, as moe_down_shared_bytes counts it.
+size_t moe_down_wide_bytes(int tile, int k, int rows, int cols, int shared_cols, int window) {
+    const size_t acts = sizeof(Act) * window * (k * (cols / 32) + shared_cols / 32);
+    const size_t kept = sizeof(float) * moe_down_block_rows(rows) * (window * k + window);
+    return size_t{kMoeDownWarps} * 16 * tile + acts +
+           std::max(kept, sizeof(BlockQ8) * window * static_cast<size_t>(shared_cols / 32));
+}
+
 }  // namespace
+
+bool moe_down_supports(Type routed, Type shared, int rows, int cols, int shared_cols, int k, int window) {
+    return (routed == Type::IQ4_NL || routed == Type::Q2_0) && shared == Type::IQ4_NL && rows % kMoeDownRows == 0 &&
+           cols % 32 == 0 && cols / 32 <= 20 && shared_cols % 32 == 0 && shared_cols / 32 <= 20 && k >= 1 &&
+           window >= 1 && window <= kMaxColumns && k * window <= kMoeMaxSlots &&
+           tile_bytes(routed, cols, kMoeDownRows) > 0 && tile_bytes(shared, shared_cols, kMoeDownRows) > 0 &&
+           moe_down_wide_bytes(moe_down_tile(routed, shared, cols, shared_cols), k, rows, cols, shared_cols, window) <=
+               kMoeDownMaxShared;
+}
 
 bool moe_fused_supports(Type routed_gate_up, Type routed_down, Type shared_gate_up, Type shared_down, int n_embd,
                         int n_ff, int n_ff_shared, int k) {
@@ -2102,10 +2240,10 @@ void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* 
 }
 
 void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
-              int slots, int k, const uint8_t* shared_down, int rows, int cols, int shared_cols, const BlockQ8* q8_h,
-              const float* shared_h, const float* weights, const float* shared_gate, float* out, int window,
-              cudaStream_t stream) {
-    const MoeDownArgs a{down,
+              int slots, int k, Type shared_type, const uint8_t* shared_down, int rows, int cols, int shared_cols,
+              const BlockQ8* q8_h, const float* shared_h, const float* weights, const float* shared_gate, float* out,
+              int window, cudaStream_t stream) {
+    MoeDownArgs a{down,
                         columns,
                         rank,
                         count,
@@ -2117,12 +2255,28 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
                         shared_cols / 32,
                         window,
                         static_cast<int>(q8_row_bytes(routed, cols)),
-                        static_cast<int>(q8_row_bytes(Type::Q8_0, shared_cols)),
+                        static_cast<int>(q8_row_bytes(shared_type, shared_cols)),
                         q8_h,
                         shared_h,
                         weights,
                         shared_gate,
                         out};
+    if (routed == Type::IQ4_NL || routed == Type::Q2_0) {
+        a.tile = moe_down_tile(routed, shared_type, cols, shared_cols);
+        a.block_rows = moe_down_block_rows(rows);
+        const size_t bytes = moe_down_wide_bytes(a.tile, k, rows, cols, shared_cols, window);
+        with_moe_columns(window, [&]<int C>() {
+            const auto launch = [&](auto kernel) {
+                allow_shared(kernel, bytes, sizeof(MoeTables));
+                kernel<<<blocks_for(rows, a.block_rows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
+            };
+            if (routed == Type::IQ4_NL)
+                launch(moe_down_wide_kernel<C, Type::IQ4_NL>);
+            else
+                launch(moe_down_wide_kernel<C, Type::Q2_0>);
+        });
+        return;
+    }
     const size_t bytes = moe_down_shared_bytes(k, cols, shared_cols, window);
     with_moe(window, routed, [&]<int C, Type TR>() {
         allow_shared(moe_down_kernel<C, TR>, bytes);
@@ -2189,10 +2343,84 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+
+// gemv_q6k_planar_kernel for rows of 80 units, two a warp: lane l loads units l, l + 32 and l + 64 of each and sums
+// them in that order, each activation block read once for both rows (one row a warp: 1.29 against gemv_q8's 1.10 ms at
+// 4 columns on 81,920 rows; the weights unpacked once for every column: 1.18).
+__global__ void __launch_bounds__(kThreads)
+    gemv_q6k_planar_wide_kernel(const uint8_t* __restrict__ w, int rows, int count, const BlockQ8* __restrict__ x,
+                           float* __restrict__ y, int columns) {
+    constexpr int U = 80, R = 2, kPerLane = 3;
+    const int lane = threadIdx.x % kWarp, first = (blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp) * R;
+    if (first >= count)
+        return;
+    const int64_t units = int64_t{rows} * U;
+    uint4 low[R][kPerLane];
+    uint2 high[R][kPerLane];
+    uint16_t scales[R][kPerLane], ds[R][kPerLane];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(first + r, count - 1);  // past count: the last row again, not stored
+        const uint4* lo = reinterpret_cast<const uint4*>(w) + row * U;
+        const uint2* hi = reinterpret_cast<const uint2*>(w + units * 16) + row * U;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(w + units * 24) + row * U;
+        const uint16_t* d = reinterpret_cast<const uint16_t*>(w + units * 26) + row * (U / 8);
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int u = lane + kWarp * i;
+            if (u >= U)
+                break;
+            low[r][i] = __ldg(lo + u), high[r][i] = __ldg(hi + u), scales[r][i] = __ldg(sc + u);
+            ds[r][i] = __ldg(d + u / 8);
+        }
+    }
+    for (int col = 0; col < columns; ++col, x += U, y += count) {  // the rows' weights read once for every column
+        float acc[R] = {};
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            if (lane + kWarp * i >= U)
+                break;
+            const BlockQ8& b = x[lane + kWarp * i];
+            int q[8], offset[2];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                q[k] = reinterpret_cast<const int*>(b.q)[k];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {  // the (q - 32) offset: -32 times the half's activation sum
+                const int half = __dp4a(q[4 * h + 2], 0x01010101, __dp4a(q[4 * h + 3], 0x01010101, 0));
+                offset[h] = -32 * __dp4a(q[4 * h], 0x01010101, __dp4a(q[4 * h + 1], 0x01010101, half));
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sum[2] = {offset[0], offset[1]};
+                const uint32_t lw[4] = {low[r][i].x, low[r][i].y, low[r][i].z, low[r][i].w},
+                               hw[2] = {high[r][i].x, high[r][i].y};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t l4 = (j % 2 == 0 ? lw[j / 2] : lw[j / 2] >> 4) & 0x0f0f0f0fu;
+                    const uint32_t h2 = (hw[j / 4] >> 2 * (j % 4) & 0x03030303u) << 4;
+                    sum[j / 4] = __dp4a(static_cast<int>(l4 | h2), q[j], sum[j / 4]);
+                }
+                const int total = static_cast<int8_t>(scales[r][i] & 0xff) * sum[0] +
+                                  static_cast<int8_t>(scales[r][i] >> 8) * sum[1];
+                acc[r] += __half2float(__ushort_as_half(ds[r][i])) * __half2float(__ushort_as_half(b.d)) *
+                          static_cast<float>(total);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float sum = warp_sum(acc[r]);
+            if (lane == 0 && first + r < count)
+                y[first + r] = sum;
+        }
+    }
+}
+
 }  // namespace
 
-bool q6k_planar_supports(int cols) {
-    return cols == kPlanarUnits * 32;
+bool q6k_planar_supports(int cols, int columns) {
+    // 2,560-value rows at 8 columns: 1.50 against gemv_q8's 1.48 ms on 81,920 rows (1 to 7 columns faster)
+    return cols == kPlanarUnits * 32 || (cols == 2560 && columns < 8);
 }
 
 void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* out) {
@@ -2228,8 +2456,14 @@ void q6k_planar(const uint8_t* q6k_row, int cols, int row, int rows, uint8_t* ou
 void gemv_q6k_planar(const uint8_t* w, int rows, int count, int cols, const BlockQ8* x, float* y, cudaStream_t stream,
                      int columns) {
     if (!q6k_planar_supports(cols) || count > rows || columns < 1 || columns > 8)
-        throw Error("gemv_q6k_planar takes rows of 2,048 values and 1 to 8 columns; this is a bug in the engine.");
-    gemv_q6k_planar_kernel<<<blocks_for(count, kThreads / kWarp), kThreads, 0, stream>>>(w, rows, count, x, y, columns);
+        throw Error("gemv_q6k_planar takes rows of 2,048 or 2,560 values and 1 to 8 columns; this is a bug in the "
+                    "engine.");
+    if (cols == 2560)
+        gemv_q6k_planar_wide_kernel<<<blocks_for(count, kThreads / kWarp * 2), kThreads, 0, stream>>>(w, rows, count, x,
+                                                                                                         y, columns);
+    else
+        gemv_q6k_planar_kernel<<<blocks_for(count, kThreads / kWarp), kThreads, 0, stream>>>(w, rows, count, x, y,
+                                                                                               columns);
 }
 
 }  // namespace torch::kernels

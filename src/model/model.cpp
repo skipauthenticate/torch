@@ -1684,8 +1684,8 @@ struct Model::Impl {
             kernels::quantize_q8(c.h, int64_t{columns} * K * FF, c.q8_h, stream);
             mark(dQuantize);
             kernels::moe_down(L.down_exps.type, gt.table + 2 * runtime::kGateSlots, gt.columns, gt.rank, gt.count,
-                              gate_slots, K, L.shared_down.data, E, FF, cfg.n_ff_shared, c.q8_h, c.shared_h, c.weights,
-                              c.shared_gate, c.out, columns, stream);
+                              gate_slots, K, L.shared_down.type, L.shared_down.data, E, FF, cfg.n_ff_shared, c.q8_h,
+                              c.shared_h, c.weights, c.shared_gate, c.out, columns, stream);
             mark(dDown);
             return;
         }
@@ -1702,6 +1702,7 @@ struct Model::Impl {
         // in one request (a chunk: per group of columns, in order).
         const runtime::GateTables gt = store->gate_tables(il);
         const int FF = cfg.n_ff_expert;
+        const bool fused_down = moe_fused_down(L, columns);  // the shared expert's down and the combine in it
         stage(kExperts, [&] {
             groups(columns, [&](int g, int n) {
                 const int64_t routes = int64_t{g} * K;
@@ -1720,6 +1721,8 @@ struct Model::Impl {
                 // launch, +0.15-0.3 ms a token against 0.14 ms of quantize_q8; branch m3-gemv-q8-epilogues).
                 kernels::quantize_q8(h, int64_t{n} * K * FF, q8_h, stream);
                 mark(dQuantize);
+                if (fused_down)
+                    return;
                 // Q2_0's down measured faster per (column, rank) route (105 against 112 us at T = 3); both bitwise
                 // equal.
                 if (n == 1 || L.down_exps.type == Type::Q2_0)
@@ -1732,8 +1735,16 @@ struct Model::Impl {
                 mark(dDown);
             });
         });
-        shared_expert(L, columns);
+        shared_expert(L, columns, !fused_down);
         mark(dShared);
+        if (fused_down) {
+            kernels::moe_down(L.down_exps.type, gt.table + 2 * runtime::kGateSlots, gt.columns, gt.rank, gt.count,
+                              std::min(columns * K, runtime::kGateSlots), K, L.shared_down.type, L.shared_down.data, E,
+                              FF, cfg.n_ff_shared, c.q8_h, c.shared_h, c.weights, c.shared_gate, c.out, columns,
+                              stream);
+            mark(dDown);
+            return;
+        }
         kernels::moe_combine(c.y, c.weights, K, c.shared_y, c.shared_gate, c.out, E, stream, columns);
         mark(dCombine);
         each_column(columns, [&] {
@@ -1755,6 +1766,17 @@ struct Model::Impl {
                aligned(L.shared_up.data) && aligned(L.shared_down.data) &&
                kernels::moe_fused_supports(L.gate_exps.type, L.down_exps.type, L.shared_gate.type, L.shared_down.type,
                                            cfg.n_embd, cfg.n_ff_expert, cfg.n_ff_shared, cfg.n_expert_used);
+    }
+
+    // True when a window runs the layer's routed and shared down projections and the combine as kernels::moe_down
+    // after separate gate and up launches (Qwen3.8-Flash-Next: 2,560 x 640 IQ4_NL or Q2_0 experts, IQ4_NL shared), as
+    // moe_fused decides for the down matrices. Faster at every width 1-6 (all 48 layers' formats, ms a window: 1
+    // column 9.47 -> 8.84, 4 columns 23.4 -> 20.3, 6 columns 32.8 -> 28.6).
+    bool moe_fused_down(const Layer& L, int columns) const {
+        return !dumping && !prefilling && L.down_exps.file_offset % 16 == 0 && L.down_exps.slice_bytes % 16 == 0 &&
+               reinterpret_cast<uintptr_t>(L.shared_down.data) % 16 == 0 &&
+               kernels::moe_down_supports(L.down_exps.type, L.shared_down.type, cfg.n_embd, cfg.n_ff_expert,
+                                          cfg.n_ff_shared, cfg.n_expert_used, columns);
     }
 
     // A chunk's routed experts, grouped by expert (kernels/gemm): the routes' buckets; each slot's input; gate and up
@@ -1865,8 +1887,9 @@ struct Model::Impl {
         }
     }
 
-    // The shared expert of the window's columns: gate and up with their SwiGLU in one launch, then down.
-    void shared_expert(const Layer& L, int columns) {
+    // The shared expert of the window's columns: gate and up with their SwiGLU in one launch, then down (with `down`
+    // false only c.shared_h, for moe_down).
+    void shared_expert(const Layer& L, int columns, bool down = true) {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
         const Matrix &sg = L.shared_gate, &su = L.shared_up;
@@ -1893,7 +1916,8 @@ struct Model::Impl {
             for (int t = 0; t < columns; ++t)
                 kernels::swiglu(c.shared_g + t * SH, c.shared_u + t * SH, c.shared_h + t * SH, cfg.n_ff_shared, stream);
         }
-        matvec(L.shared_down, c.shared_h, c.shared_y, false, columns);
+        if (down)
+            matvec(L.shared_down, c.shared_h, c.shared_y, false, columns);
     }
 
     // Runs `f` once per window column with `b` pointing at that column's buffers, columns in order. Each op of the
