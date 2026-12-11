@@ -394,8 +394,8 @@ struct Draft::Impl {
         kernels::moe_gate_up(L.gate_exps.type, table, table + K, b.columns, b.rank, b.count, K, K, FF,
                              L.shared_gate.data, L.shared_up.data, SH, E, q8, hx, sh, 1, stream);
         kernels::quantize_q8(hx, int64_t{K} * FF, q8_h, stream);
-        kernels::moe_down(L.down_exps.type, table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data, E, FF,
-                          SH, q8_h, sh, weights, gate, out, 1, stream);
+        kernels::moe_down(L.down_exps.type, table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.type,
+                          L.shared_down.data, E, FF, SH, q8_h, sh, weights, gate, out, 1, stream);
     }
 
     // Several slots' full passes can run at once (run_jobs): the experts' fused launches and a BF16 router.
@@ -422,8 +422,9 @@ struct Draft::Impl {
                                  L.shared_gate.data, L.shared_up.data, cfg.n_ff_shared, E, b.q8, b.hx, b.shared_h, 1,
                                  stream);
             kernels::quantize_q8(b.hx, int64_t{K} * FF, b.q8_h, stream);
-            kernels::moe_down(L.down_exps.type, b.table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.data,
-                              E, FF, cfg.n_ff_shared, b.q8_h, b.shared_h, b.weights, b.shared_gate, b.out, 1, stream);
+            kernels::moe_down(L.down_exps.type, b.table + 2 * K, b.columns, b.rank, b.count, K, K, L.shared_down.type,
+                              L.shared_down.data, E, FF, cfg.n_ff_shared, b.q8_h, b.shared_h, b.weights,
+                              b.shared_gate, b.out, 1, stream);
             return;
         }
         // the routed and the shared experts' gate and up read b.mixed as hc_collapse quantized it
