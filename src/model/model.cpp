@@ -1493,8 +1493,10 @@ struct Model::Impl {
                                               c.mixed, c.q8, E, stream);
                 });
             } else {
-                bool collapsed = false;  // a chunk's BF16 up rows and the collapse in one launch, no gate
-                if (prefilling && up.type == Type::BF16)
+                // a chunk's BF16 up rows and the collapse in one launch, no gate; --fast-prefill keeps gemm_bf16_tc for
+                // every chunk, so its rows do not depend on where a chunk starts (a restored checkpoint's tail)
+                bool collapsed = false;
+                if (prefilling && !fast_prefill && up.type == Type::BF16)
                     stage(kBf16, [&] {
                         collapsed = kernels::gemm_bf16_collapse(up.data, E, cfg.hc, up.cols, c.lo, c.xn, c.mixed, c.q8,
                                                                 columns, stream);
