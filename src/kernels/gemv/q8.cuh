@@ -9,11 +9,9 @@
 
 namespace torch::kernels {
 
-// Blocks out[k * stride] for k < count, called by all 32 lanes of a warp; lane l holds value l of block k in
-// v[kFirst + k], k < kBlocks. The blocks' warp reductions are interleaved, so their latencies overlap.
-template <int kBlocks, int kFirst = 0, int kN>
-__device__ __forceinline__ void quantize_q8_blocks(const float (&v)[kN], BlockQ8* out, int stride,
-                                                   int count = kBlocks) {
+// Each lane supplies its value and the shared scale and sum to the selected output layout.
+template <int kBlocks, int kFirst, int kN, class Store>
+__device__ __forceinline__ void quantize_q8_values(const float (&v)[kN], int count, Store store) {
     static_assert(kFirst + kBlocks <= kN, "blocks past the values");
     const int lane = threadIdx.x % kWarp;
     float amax[kBlocks];
@@ -30,14 +28,23 @@ __device__ __forceinline__ void quantize_q8_blocks(const float (&v)[kN], BlockQ8
         const float d = amax[k] / 127.0f;
         const int q = amax[k] == 0.0f ? 0 : static_cast<int>(roundf(v[kFirst + k] / d));
         const int sum = __reduce_add_sync(0xffffffffu, q);
-        if (k < count) {
-            out[k * stride].q[lane] = static_cast<int8_t>(q);
-            if (lane == 0) {
-                out[k * stride].d = __half_as_ushort(__float2half_rn(d));
-                out[k * stride].sum = static_cast<int16_t>(sum);
-            }
-        }
+        if (k < count)
+            store(k, lane, static_cast<int8_t>(q), __half_as_ushort(__float2half_rn(d)), static_cast<int16_t>(sum));
     }
+}
+
+// Blocks out[k * stride] for k < count, called by all 32 lanes of a warp; lane l holds value l of block k in
+// v[kFirst + k], k < kBlocks. The blocks' warp reductions are interleaved, so their latencies overlap.
+template <int kBlocks, int kFirst = 0, int kN>
+__device__ __forceinline__ void quantize_q8_blocks(const float (&v)[kN], BlockQ8* out, int stride,
+                                                   int count = kBlocks) {
+    quantize_q8_values<kBlocks, kFirst>(v, count, [&](int k, int lane, int8_t q, uint16_t d, int16_t sum) {
+        out[k * stride].q[lane] = q;
+        if (lane == 0) {
+            out[k * stride].d = d;
+            out[k * stride].sum = sum;
+        }
+    });
 }
 
 // Called by all 32 lanes of a warp; lane l holds value l of the block.

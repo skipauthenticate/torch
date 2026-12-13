@@ -36,6 +36,12 @@ void hc_combine(float* res, const float* out, const float* inject, int n, int hc
 void hc_combine_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
                      float eps, cudaStream_t stream, int columns = 1, BlockQ8* q8 = nullptr, float* scales = nullptr);
 
+// Four 2,048-value streams per prompt position. Write hc_combine_norm's Q8 output directly in
+// the layout that the matrix products read, including the half-precision rounding of each scale.
+struct Q8Columns;
+void hc_combine_norm_columns(float* res, const float* out, const float* inject, const float* w, float eps,
+                             const Q8Columns& columns, float* scales, cudaStream_t stream);
+
 // res[s * n + e] = x[e]: the first layer's input starts every stream equal.
 void hc_broadcast(const float* x, float* res, int n, int hc, cudaStream_t stream, int columns = 1);
 

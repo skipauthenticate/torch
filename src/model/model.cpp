@@ -1325,7 +1325,8 @@ struct Model::Impl {
     };
     // With `columns`, x and every y are column 0's pointers of a window, laid out column after column (the matrices'
     // multi-column launches read each weight row once for all columns).
-    void products(const float* x, std::initializer_list<Product> list, bool quantized = false, int columns = 1) {
+    void products(const float* x, std::initializer_list<Product> list, bool quantized = false, int columns = 1,
+                  kernels::Q8Columns xc = {}) {
         Product bf16[4], q8[4];
         kernels::Q8Part parts[4];
         int nb = 0, nq = 0, np = 0;
@@ -1337,7 +1338,6 @@ struct Model::Impl {
         stage(kDense, [&] {
             // A chunk multiplies the formats kernels/gemm has on the tensor cores, from its input re-laid once.
             const bool wide = prefilling && columns > kMaxColumns;
-            kernels::Q8Columns xc{};
             for (int i = 0; i < nq; ++i) {
                 const Matrix& m = *q8[i].m;
                 if (wide && kernels::gemm_q8_can_run(m.type, m.cols, columns)) {
@@ -1432,7 +1432,13 @@ struct Model::Impl {
             fused_up && xq && combine && inject && !dumping && inject->type != Type::BF16 && inject->cols == down.cols
                 ? c.hc_gate
                 : nullptr;
-        if (combine)
+        // When both products read the column layout, omit the intermediate BlockQ8 array and its copy.
+        kernels::Q8Columns packed{};
+        if (scales && E == 2048 && cfg.hc == 4 && down.cols == E * cfg.hc && down.type == Type::Q8_0 &&
+            inject->type == Type::Q8_0 && kernels::gemm_q8_can_run(down.type, down.cols, columns)) {
+            packed = kernels::q8_columns_at(c.q8_columns, down.cols / 32, columns);
+            kernels::hc_combine_norm_columns(c.res, c.out, c.inject, norm, cfg.eps, packed, scales, stream);
+        } else if (combine)
             kernels::hc_combine_norm(c.res, c.out, c.inject, norm, c.xn, E, cfg.hc, cfg.eps, stream, columns, xq,
                                      scales);
         else
@@ -1470,7 +1476,7 @@ struct Model::Impl {
                                    stream);
         } else {
             if (together)
-                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, xq != nullptr, columns);
+                products(c.xn, {{&down, c.lo}, {inject, c.inject}}, xq != nullptr, columns, packed);
             else
                 matvec(down, c.xn, c.lo, xq != nullptr, columns);
             kernels::silu_scale(c.lo, cfg.hc_rank, scale, stream, columns);

@@ -698,6 +698,33 @@ The test `batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens` checks the 
 limit with fixed and adaptive draft counts. It compares each answer with direct generation.
 It tests both greedy selection and sampling with a fixed seed.
 
+### Expert calculations and the prompt mixer on Qwen4
+
+The Q6_K expert weights use 210 bytes for each 256 values. The Q8_0 shared expert uses
+34 bytes for each 32 values. For the 2,048 inputs, 512 outputs and eight routes of Qwen4,
+the first expert calculation can use fixed row sizes of 1,680 and 2,176 bytes.
+The other dimensions and formats still use the general calculation.
+
+During prompt processing, the mixer combines four streams of 2,048 values.
+It can now store the quantized results directly in the column order for the matrix products.
+The scale still rounds to half precision before conversion to a 32-bit float. The test in
+`hc_test` compares the residuals, scales, integer values, sums and padding with the two-step
+calculation at 64, 257 and 4,096 positions.
+
+I tested this change on the Jetson with the nine full prompts and the same settings as above.
+The comparison used 431a5b2 as its starting point. All 2,304 output tokens matched 0.8.14.
+The Jetson also passed `hc_test`, `norm_test`, `gemv_test` and `gemm_test`.
+
+| Median tokens per second | Before | After |
+|---|---:|---:|
+| Fresh prompts | 975.71 | 985.73 |
+| Code review | 69.96 | 70.19 |
+| Prose | 66.57 | 66.51 |
+| Repeated text | 143.18 | 145.20 |
+
+Eight of nine prompts finished faster. Total generation time fell by 0.24 seconds.
+The small drop in the prose median needs further measurements.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

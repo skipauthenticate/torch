@@ -1084,8 +1084,17 @@ struct MoeGateUpArgs {
 // against 94.1 us at one column). For each column c that routed the row's expert (every column for the shared rows),
 // lane l sums units l and l + 32 (canonical lane l) and warp_sum adds the lanes: the routed rows as gemv_q8_kernel's 16
 // lanes do, the shared ones as gemv_q8_group_kernel's.
-template <int kCols, Type TR>  // the window's columns, rounded up as with_moe_columns does; the routed format
+template <int kCols, Type TR, bool kQwen4 = false>
 __global__ void __launch_bounds__(kThreads, 2) moe_gate_up_kernel(MoeGateUpArgs a) {
+    // The host checks the Qwen4 dimensions. Constant strides let the compiler unroll the tile loads
+    // and both 32-unit passes without changing the order of the floating-point sums.
+    if constexpr (kQwen4) {
+        a.rows = a.shared_rows = 512;
+        a.k = 8;
+        a.units = 2048 / 32;
+        a.row_bytes = 2048 / 256 * 210;
+        a.shared_row_bytes = 2048 / 32 * 34;
+    }
     extern __shared__ uint4 shared[];
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
@@ -2232,11 +2241,14 @@ void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* 
                           shared_h};
     const size_t bytes = size_t{kThreads / kWarp} * kTileBytes + sizeof(Act) * window * (cols / 32);
     const int items = slots * rows + shared_rows;  // at most: the unique experts are counted on the GPU
-    with_moe(window, routed, [&]<int C, Type TR>() {
-        allow_shared(moe_gate_up_kernel<C, TR>, bytes);
-        moe_gate_up_kernel<C, TR>
-            <<<std::min(blocks_for(items, kThreads / kWarp), resident_blocks(2)), kThreads, bytes, stream>>>(a);
-    });
+    const auto launch = [&](auto kernel) {
+        allow_shared(kernel, bytes);
+        kernel<<<std::min(blocks_for(items, kThreads / kWarp), resident_blocks(2)), kThreads, bytes, stream>>>(a);
+    };
+    if (routed == Type::Q6_K && cols == 2048 && rows == 512 && shared_rows == 512 && k == 8)
+        with_moe_columns(window, [&]<int C>() { launch(moe_gate_up_kernel<C, Type::Q6_K, true>); });
+    else
+        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_gate_up_kernel<C, TR>); });
 }
 
 void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
