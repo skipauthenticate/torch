@@ -33,17 +33,18 @@ Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **69.8** | **66.6** | **143.3** | **955** | **1,002** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **73.6** | **69.7** | **395.1** | **1,067** | **1,093** |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
 <sub>Generated tokens per second for three kinds of answer, then prompt tokens per second: 4,096-token prompts and
-256-token greedy answers, each number the median of three requests. Code review and prose are what most answers look
-like; repetition shows the most the draft layer can add. An answer that copies a passage of its prompt goes faster
-still: rewriting a 2,300-token file runs at 303 tok/s through the server
+256-token greedy answers, three requests per workload. The rates are medians. Code review and prose are what most
+answers look like. Repetition benefits from long copies within the prompt. In a separate server test, Torch rewrote
+a 2,300-token file at 303 tok/s
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
 once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
-Qwen4-35B-A3B is measured with Torch 0.8.12 (0.8.13 runs the same decode kernels for it); Qwen3.8-Flash-Next IQ3_S
+We measured Qwen4-35B-A3B with [Torch 0.8.15](docs/performance.md#measurements-for-the-new-prompt-calculations-and-score-search)
+on the command line (4,107 tokens after formatting, two runs per request). We measured Qwen3.8-Flash-Next IQ3_S
 with Torch 0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
 
