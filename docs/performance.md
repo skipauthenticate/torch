@@ -641,6 +641,39 @@ shuffles to keep the sums' order, and read the activations four units apart (gat
 rows 1-2% faster); three and four rows a lane group (gate and up 303 and 219 us at T = 3: register spills), and two at
 T = 2 (173 against 155 us).
 
+### Prompt processing in the Qwen4 draft layer
+
+Multi-token prediction (MTP) uses a draft layer to propose tokens for the full model to check.
+During prompt processing, the draft layer already knows the next token. It only needs to store
+attention keys and values. For eight adjacent positions, it can write all eight rows in one operation.
+It uses the original separate writes if a group crosses the end of the circular buffer.
+
+For Qwen4 with the Q8_0 draft layer, each position has four input vectors of 2,048 values.
+One matrix multiplication now processes all 32 vectors together. It uses the space for prediction
+scores while that space is free. The calculation keeps the order of the sums for each vector.
+
+On 2026-12-13, I compared this change with af35b60 on a 64 GB Jetson AGX Orin.
+I used Qwen4-35B-A3B UD-Q6_K_XL with its Q8_0 draft file. Each process ran one warm-up
+and the nine standard 4,107-token prompts. Each answer used 256 greedy tokens.
+The settings were --context 262144, --prefill 4096, --draft-variants stream:40960,
+--spec 5 and --spec-policy adaptive-stop. I reversed the run order for the second comparison.
+
+The table gives median tokens per second for 18 prompts and six answers per type.
+
+| Measurement | Before | After | Change |
+|---|---:|---:|---:|
+| Prompt processing | 962.71 | 979.16 | +1.71% |
+| Code review | 69.625 | 69.565 | -0.09% |
+| Prose | 66.365 | 66.045 | -0.48% |
+| Repeated text | 143.20 | 143.10 | -0.07% |
+
+All 18 prompts took less time. Total prompt time fell from 75.94 to 74.71 seconds.
+The generation medians fell slightly. Total generation time changed from 56.12 to 56.11 seconds.
+These runs did not establish a generation speed improvement.
+
+All 4,608 output token IDs matched. In a separate test on three prompts, I compared the raw
+32-bit scores for 32 positions per prompt with single-token generation. All 95,354,880 bytes matched.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.
