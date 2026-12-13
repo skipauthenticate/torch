@@ -27,6 +27,8 @@
 //       its block checkpoints: board_gates.py agents-dry), which share their blocks. X (greedy) and Z (sampled) fully
 //       prefilled on an empty cache; then Y, X and Z in turn, where X and Z restore the longest block Y saved: their
 //       tokens must equal the fully prefilled ones.
+//   batch_test draft-chunk MODEL CONTEXT DRAFT PROMPT.tokens
+//       Check a prompt's draft cache against the original one-token pass for both normalization modes.
 //   batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens
 //       Short requests must use only the draft positions that can affect the output.
 //   batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...
@@ -245,6 +247,38 @@ struct Engine {
         return r;
     }
 };
+
+int draft_chunk(char** argv) {
+    const auto prompt = read_tokens(argv[5]);
+    expect(prompt.size() >= 4096, "draft-chunk needs at least 4096 input tokens");
+    const std::vector<model::DraftVariant> variants{{false, 0}, {false, 0}, {true, 0}, {true, 0}};
+    const int context = largest(argv[3]);
+    expect(context >= 8192, "draft-chunk needs a context of at least 8192");
+    Slots slots(argv[2], argv[3], 1, false, {model::Draft::reservation(argv[2], argv[4], variants, context)});
+    auto& m = *slots.models[0];
+    model::Draft draft(m, argv[4], variants, {}, context);
+    std::vector<model::Drafted> scratch;
+    int first = 0;
+    for (int length : {256, 257, 321, 4096}) {
+        const auto input = std::span(prompt).first(static_cast<size_t>(length));
+        expect(m.prefill(input), m.error());
+        for (int v : {0, 2}) {
+            const int done = draft.prefill(v, first, length);
+            const int expected = length <= 256 ? 0 : (length - 1) / 64 * 64;
+            expect(done == expected, "unexpected number of draft K/V rows");
+            for (int i = 0; i < done; ++i) {
+                m.stage_residuals(i, 1);
+                draft.run(v + 1, first + i, input.subspan(static_cast<size_t>(i + 1), 1), 0, scratch);
+            }
+            if (done > 0)
+                expect(draft.first_kv_difference(v, v + 1, done, first) < 0,
+                       "draft chunk differs from single positions");
+        }
+        first += length;
+    }
+    std::printf("draft-chunk: all keys and values equal one position at a time, pooled and per stream\n");
+    return 0;
+}
 
 int budget(char** argv) {
     Engine e(argv[2], argv[3], argv[4], argv[5], 1);
@@ -509,6 +543,8 @@ int main(int argc, char** argv) try {
         return requests(argc, argv);
     if (argc >= 8 && std::strcmp(argv[1], "speed") == 0)
         return speed(argc, argv);
+    if (argc == 6 && std::strcmp(argv[1], "draft-chunk") == 0)
+        return draft_chunk(argv);
     if (argc == 7 && std::strcmp(argv[1], "budget") == 0)
         return budget(argv);
     if (argc == 8 && std::strcmp(argv[1], "prefix") == 0)
@@ -521,6 +557,7 @@ int main(int argc, char** argv) try {
                  "usage: batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...\n"
                  "       batch_test requests MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
                  "       batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...\n"
+                 "       batch_test draft-chunk MODEL CONTEXT DRAFT PROMPT.tokens\n"
                  "       batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens\n"
                  "       batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens\n"
                  "       batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"

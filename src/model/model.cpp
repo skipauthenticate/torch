@@ -3010,6 +3010,68 @@ int Model::copy_window_limit() const noexcept {
     return impl_->copy_window_limit();
 }
 
+bool Model::draft_chunk(const DraftWeights& w, bool pooled, int position, int n, uint16_t* keys,
+                        uint16_t* values) const {
+    const auto lock = stream_lock();
+    const Config& cfg = config();
+    const Layer& L = w.layer;
+    const int E = cfg.n_embd, HCD = E * cfg.hc, LR = cfg.hc_rank;
+    const auto& c = impl_->chunk;
+    const auto s = stream();
+    const auto& slot = impl_->at(slot_);
+    if (slot_count() != 1 || !impl_->chunk_device || impl_->chunk_tenants || n >= impl_->chunk_cap ||
+        slot.window_start != static_cast<size_t>(position) ||
+        slot.history.size() <= slot.window_start + static_cast<size_t>(n) || E != 2048 || cfg.hc != 4 ||
+        cfg.n_head_kv * cfg.head_dim > E || !kernels::gemm_q8_collapse_supports(L.hc_attn_up.type, LR, E, cfg.hc))
+        return false;
+    for (const Matrix* m : {&w.fc_hidden, &w.fc_embedding, &L.hc_attn_down, &L.wk, &L.wv})
+        if (m->type != Type::Q8_0)
+            return false;
+    if (kernels::q8_columns_bytes(E / 32, n * cfg.hc) > chunk_workspace_bytes(cfg, impl_->chunk_cap))
+        return false;
+
+    // Each operation reuses the same quantized input buffer. The normalized hidden
+    // streams occupy n * hc columns of width E, the same space as n columns of width HCD.
+    auto pack = [&](const float* x, int width, int cols) {
+        kernels::quantize_q8(x, int64_t{width} * cols, c.q8_wide, s);
+        auto a = kernels::q8_columns_at(c.q8_columns, width / 32, cols);
+        kernels::q8_to_columns(c.q8_wide, a, s);
+        return a;
+    };
+    auto mm = [&](const Matrix& m, const kernels::Q8Columns& a, float* y) {
+        kernels::gemm_q8(m.type, m.data, m.rows, m.cols, a, y, s);
+    };
+    // The known next-token embeddings start in row one.
+    kernels::rms_norm(c.embd + E, E, w.enorm, 0, nullptr, 0, c.mixed, E, E, 1, cfg.eps, s, n);
+    mm(w.fc_embedding, pack(c.mixed, E, n), c.out);
+    if (pooled)
+        kernels::rms_norm(c.res, HCD, w.hnorm, 0, nullptr, 0, c.xn, HCD, HCD, 1, cfg.eps, s, n);
+    else
+        kernels::rms_norm(c.res, E, w.hnorm, E, nullptr, 0, c.xn, E, E, cfg.hc, cfg.eps, s, n);
+    // The trunk has already committed its PLE history. Keep the original residuals for the final
+    // draft window and for any other draft variants.
+    mm(w.fc_hidden, pack(c.xn, E, n * cfg.hc), c.ple_x);
+    TORCH_CUDA_CHECK(
+        cudaMemsetAsync(c.inject, 0, sizeof(float) * static_cast<size_t>(n) * static_cast<size_t>(cfg.hc), s));
+    const auto wide = kernels::q8_columns_at(c.q8_columns, HCD / 32, n);
+    kernels::hc_combine_norm_columns(c.ple_x, c.out, c.inject, L.hc_attn_norm, cfg.eps, wide, c.hc_gate, s);
+    mm(L.hc_attn_down, wide, c.lo);
+    kernels::silu_scale(c.lo, LR, 1.0f / static_cast<float>(cfg.hc), s, n);
+    kernels::gemm_q8_collapse(L.hc_attn_up.data, LR, pack(c.lo, LR, n), nullptr, {c.ple_x, L.hc_attn_norm, c.hc_gate},
+                              c.mixed, c.q8, E, s);
+    // The embedding projection and the low-rank mixer have finished. Use the two
+    // E-wide output buffers for the keys and values.
+    const auto kv = kernels::q8_columns_at(c.q8_columns, E / 32, n);
+    kernels::q8_to_columns(c.q8, kv, s);
+    mm(L.wk, kv, c.out);
+    mm(L.wv, kv, c.ple_embd);
+    kernels::qk_norm_rope_store(nullptr, 0, nullptr, c.out, L.k_norm, c.ple_embd, keys, values, 0, cfg.n_head_kv,
+                                cfg.n_rot, c.pos, cfg.rope_base, cfg.eps, n, s, nullptr, mrope());
+    TORCH_CUDA_CHECK(cudaStreamSynchronize(s));
+    TORCH_CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void Model::stage_residuals(int first, int n) {
     const std::lock_guard on(impl_->gpu);
     impl_->stage_residuals(impl_->at(slot_), first, n);

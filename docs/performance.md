@@ -755,6 +755,33 @@ All 4,608 output token IDs matched. The time for nine requests averaged 66.03 se
 before the changes and 61.59 seconds after them. Small differences, especially on prose,
 can result from run-to-run variation.
 
+### Prepare the Qwen4 draft cache from the prompt workspace
+
+When the main model finishes a group of 4,096 prompt tokens, its workspace still contains the input
+embeddings and hidden states. The draft layer can use the embedding of token t + 1 directly with the
+hidden state at t. The large pass computes 4,032 key and value rows. It uses existing temporary storage.
+The last 64 positions still use groups of up to eight. Torch uses the small groups for image chunks,
+multiple slots, unsupported draft weights and chunks that need the workspace for expert weights.
+
+I ran two comparisons in opposite orders on the same Jetson with the settings above. The large pass
+reduced prompt time on all 18 requests. I then repeated the large pass on the second build. The table
+gives median rates in tokens per second. The first comparison used a prototype. The second and third
+runs used the new implementation.
+
+| Run | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| First comparison, large pass | 1,017.35 | 69.76 | 66.02 | 380.33 |
+| First comparison, small groups | 985.79 | 70.02 | 63.18 | 381.89 |
+| Second comparison, small groups | 985.79 | 69.33 | 66.65 | 380.33 |
+| Second comparison, large pass | 1,019.27 | 70.77 | 64.67 | 380.27 |
+| Repeat, large pass | 1,017.34 | 69.72 | 66.67 | 381.41 |
+
+The large pass saved about 1.2 seconds of prompt time per nine requests. Generation varied in both
+directions. All 6,912 generated tokens from the large passes matched the installed release. A separate
+test compared 25,165,824 bytes of key and value rows from three prompts with the original calculation.
+All bytes matched. The draft cache test in `batch_test` also compares both normalization methods
+against processing one position at a time.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

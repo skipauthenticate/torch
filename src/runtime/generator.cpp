@@ -279,18 +279,30 @@ Result Generator::generate(const Request& r, const Observer& o) {
         // The prompt's last prefill chunk: the chunk buffer's lend (Model::lend_chunk) reads its experts from the SSD
         // while the draft's KV-only passes over the chunk run, and is joined before anything else uses the model.
         std::future<int> early;
-        if (chunked && i + kept == prefilled && sequence.size() < total)
+        // A fully resident model has no experts to bring in. Its single draft can instead
+        // reuse the chunk's scratch space and the text embeddings before lending the buffer.
+        const bool draft_chunk =
+            chunked && resident && n_variants > 0 && m_.slot_count() == 1 && rows.empty() && kept > 256;
+        if (chunked && i + kept == prefilled && sequence.size() < total && !draft_chunk)
             early = std::async(std::launch::async, [this] { return m_.lend_chunk(true); });
         // The draft layer over the window's kept positions i .. i + kept - 1: the KV-only pass at prompt positions
         // whose next token is known, then drafts from the argmax at the last position while tokens are still to be
         // generated (the KV-only pass at the window's other positions in the same call). A chunk's positions go
-        // kMaxColumns at a time, each group's residuals staged into the window columns.
+        // kMaxColumns at a time after any rows handled directly from the chunk.
         const bool checkpoint = chunked && boundary != boundaries.end() && boundary->first == i + kept;
         // The final speculative pass can overwrite the oldest ring rows. Save them before that pass.
         const bool last_checkpoint = checkpoint && i + kept == prompt.size() && draft_;
         const size_t before_save = kept - static_cast<size_t>(last_checkpoint);
-        for (size_t v = 0; v < n_variants; ++v)
-            for (size_t g = 0; g < before_save; g += static_cast<size_t>(model::kMaxColumns)) {
+        for (size_t v = 0; v < n_variants; ++v) {
+            DraftStats& st = out.variants[v];
+            int done = 0;
+            if (draft_chunk) {
+                const auto start_kv = Clock::now();
+                done = draft_->prefill(static_cast<int>(v), static_cast<int>(i), static_cast<int>(kept));
+                st.kv_positions += done;
+                st.kv_ms += ms_since(start_kv);
+            }
+            for (size_t g = static_cast<size_t>(done); g < before_save; g += static_cast<size_t>(model::kMaxColumns)) {
                 const size_t at = i + g, count = std::min<size_t>(before_save - g, model::kMaxColumns);
                 const bool kv_only = at + count < prompt.size();
                 if (!kv_only && sequence.size() >= total)
@@ -299,7 +311,6 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     m_.stage_residuals(static_cast<int>(g), static_cast<int>(count));
                 const auto draft_start = Clock::now();
                 const int position = static_cast<int>(at);
-                DraftStats& st = out.variants[v];
                 if (kv_only) {
                     draft_->run(static_cast<int>(v), position, std::span(&prompt[at + 1], count), 0, scratch);
                 } else {
@@ -315,6 +326,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 else
                     ++st.draft_steps;
             }
+        }
         if (checkpoint) {
             if (draft_)
                 m_.stage_residuals(static_cast<int>(kept) - 1, 1);

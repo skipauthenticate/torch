@@ -31,6 +31,7 @@ struct CUstream_st;  // cudaStream_t is CUstream_st*
 namespace torch::model {
 
 class Weights;
+class DraftWeights;
 
 // The widest verify window: tokens run through the model in one pass (architecture decision 2).
 inline constexpr int kMaxColumns = 8;
@@ -281,6 +282,10 @@ public:
     std::unique_lock<std::mutex> stream_lock() const;
 
 private:
+    friend class Draft;
+    // After a text prefill, before lending its workspace. Write n draft rows from the last
+    // chunk's residuals and the next tokens' embeddings. Decline unsupported shapes.
+    bool draft_chunk(const DraftWeights& w, bool pooled, int position, int n, uint16_t* keys, uint16_t* values) const;
     struct Impl;
     std::shared_ptr<Impl> impl_;  // shared by the slots' Models
     int slot_ = 0;

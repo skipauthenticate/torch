@@ -80,6 +80,11 @@ public:
     void run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
              const std::function<bool(int, float)>& more = nullptr);
 
+    // A single slot, text only, before the model lends its chunk. Write the draft K/V of the
+    // positions whose next token is in this chunk. Return the number written, zero for the
+    // ordinary run() path. Leave at least the final position to run().
+    int prefill(int variant, int position, int columns);
+
     // The first of the first `rows` K/V ring rows (at most min(context, kDraftWindow)) in which variants a and b
     // differ (keys or values, bitwise), or -1 when they are equal: for tests. Waits for the GPU.
     int first_kv_difference(int a, int b, int rows, int first = 0) const;

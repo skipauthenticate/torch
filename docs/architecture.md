@@ -419,8 +419,12 @@ output and chunk size is free to follow memory. Per stage:
   head (Qwen4-35B-A3B) a block takes one column and KV head whole: it keeps every 128-cell chunk's softmax weights in
   shared memory and merges the chunks itself, so nothing goes through device memory between them. A window splits the
   chunks over blocks and merges them in a second launch. Both give the same bits.
-- **The head** runs for the chunk's last column only. The draft layer's K/V-only pass reads the chunk's residuals 8
-  columns at a time.
+- **The head** runs for the chunk's last column only. The Qwen4 draft layer can read the hidden states
+  and the next tokens' embeddings directly from a text chunk. This requires one slot, resident experts
+  and Q8_0 draft projections. A group of 4,096 tokens provides 4,032 positions in one pass. The draft
+  layer uses the chunk's temporary buffers after the model stores its convolution history. It leaves
+  the original hidden states intact. The remaining positions use groups of at most eight. All positions
+  use the smaller groups if a large pass would go past the first end of the draft cache.
 
 The chunk's activations (1.55 GiB at 4,096 columns) are one allocation with its own budget line.
 Each block's temporaries share one region in turn.

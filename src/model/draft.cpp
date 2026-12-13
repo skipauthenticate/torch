@@ -858,6 +858,21 @@ Draft::Draft(const Draft& first, const Model& trunk) : impl_(std::make_unique<Im
 
 Draft::~Draft() = default;
 
+int Draft::prefill(int variant, int position, int columns) {
+    // Use whole tiles. Do not cross the end of the first ring or overwrite the row that
+    // needs the next chunk's first token. A checkpoint may also need that row intact.
+    const int n = (columns - 1) / 64 * 64;
+    if (n < 256 || position < 0 || position > ring_rows(impl_->context) - n)
+        return 0;
+    const size_t v = static_cast<size_t>(variant);
+    if (v >= impl_->variants.size())
+        throw Error("Ask for an existing draft variant.");
+    return impl_->trunk.draft_chunk(*impl_->w, impl_->variants[v].pooled_hnorm, position, n, impl_->b.k_cache[v],
+                                    impl_->b.v_cache[v])
+               ? n
+               : 0;
+}
+
 void Draft::run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
                 const std::function<bool(int, float)>& more) {
     Impl::Job job{impl_.get(), variant, position, next, depth, &out, &more};

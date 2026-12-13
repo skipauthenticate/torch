@@ -119,6 +119,11 @@ TORCH_DUMP_STAGES=router,...` writes the named stages' values per position and l
 - `--draft-depth D --acceptance-report FILE` measures the draft layer's acceptance per depth, one token at a time.
 - The generated ids are the same with and without `--draft`, `--spec` and `--swap`; only speed changes.
 
+To check the Qwen4 draft cache on the Jetson, run
+`build/tests/batch_test draft-chunk MODEL 8192 DRAFT PROMPT.tokens`. Use the Q8_0 draft file and
+at least 4,096 input tokens. The test compares the keys and values with one-position passes.
+It checks both ways to normalize the hidden states and a chunk that is too short for the large pass.
+
 ### Benchmarks
 
 `bench/run_workloads.py --torch build/torch --model MODEL --out RESULT.json --placement COUNTS` runs the three
