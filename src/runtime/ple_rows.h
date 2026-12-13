@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <span>
 #include <vector>
@@ -54,7 +55,10 @@ public:
     // read_window for any count (a prefill chunk): each distinct row is read and dequantized once, however many
     // tokens and heads share it (a code prompt's n-grams repeat: review-1 has 6,968 distinct rows in 65,536), at most
     // the constructor's columns x ple_heads reads at a time. The same values as read_window.
-    void read_tokens(std::span<const int32_t> history, size_t first, int count, float* out);
+    // For a large number of distinct rows, finish an initial part while
+    // the last reads are pending. Return the published length, or zero.
+    int read_tokens(std::span<const int32_t> history, size_t first, int count, float* out,
+                    std::promise<int>* ready = nullptr);
 
     // The table row each head reads for history[i]. Predecessors before the start of the history read as the PLE
     // end-of-sequence token, and an end of sequence among the predecessors cuts the window there (the token's own

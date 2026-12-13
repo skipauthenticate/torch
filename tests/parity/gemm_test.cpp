@@ -536,6 +536,10 @@ int main() {
         // 8,192 in halves over 32-row items (the mixers' down rows).
         check_shape(Type::Q8_0, 100, 2048, 257, 731u);
         check_shape(Type::Q8_0, 1100, 4096, 260, 732u);
+        // The mixer loads one group of 16 columns per warp. Test the last partial group,
+        // a second column range, a short row tile and whole warps after the last column.
+        for (int count : {256, 257, 319, 384, 513, 1025, 4096})
+            check_shape(Type::Q8_0, 260, 8192, count, 740u + static_cast<uint32_t>(count));
         check_shape(Type::Q8_0, 100, 8192, 300, 733u);
         // Q4_K, Q5_K, Q6_K and IQ4_XS rows of 2,560 and 6,144 values from 256 columns (gemm_wide_k_kernel): a short
         // last item, columns split into ranges with a ragged last pass, and a whole column range an item

@@ -7,6 +7,17 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kRing = 9;
 
+__global__ void ple_expand_kernel(const float* key, const float* value, const int32_t* index, float* keys,
+                                  float* values, int n, int width) {
+    const int col = blockIdx.y;
+    const int64_t from = index[col];
+    const int j = blockIdx.x * kThreads + threadIdx.x;
+    if (j < width)
+        keys[int64_t{col} * width + j] = key[from * width + j];
+    else if (j < width + n)
+        values[int64_t{col} * n + j - width] = value[from * n + j - width];
+}
+
 // One block per stream (blockIdx.x) and column (blockIdx.y: hc * n values a column, hc gates).
 __global__ void __launch_bounds__(kThreads)
     ple_gate_kernel(const float* key_n, const float* query, float* gate, int n) {
@@ -81,6 +92,12 @@ __global__ void ple_commit_kernel(float* hist, const float* x, int channels, con
 }
 
 }  // namespace
+
+void ple_expand(const float* key, const float* value, const int32_t* index, float* keys, float* values, int n, int hc,
+                int columns, cudaStream_t stream) {
+    ple_expand_kernel<<<dim3(blocks_for(n * (hc + 1), kThreads), columns), kThreads, 0, stream>>>(
+        key, value, index, keys, values, n, n * hc);
+}
 
 void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream, int columns) {
     ple_gate_kernel<<<dim3(hc, columns), kThreads, 0, stream>>>(key_n, query, gate, n);

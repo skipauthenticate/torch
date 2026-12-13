@@ -96,7 +96,8 @@ void PleRows::read_windows(std::span<const Part> parts, float* out) {
     reads_->release();
 }
 
-void PleRows::read_tokens(std::span<const int32_t> history, size_t first, int count, float* out) {
+int PleRows::read_tokens(std::span<const int32_t> history, size_t first, int count, float* out,
+                         std::promise<int>* ready) {
     const size_t heads = static_cast<size_t>(config_.ple_heads()), D = static_cast<size_t>(config_.ple_dim);
     const size_t n = heads * static_cast<size_t>(count);
     std::vector<uint64_t> unique;    // distinct row offsets, in order of first use
@@ -115,6 +116,10 @@ void PleRows::read_tokens(std::span<const int32_t> history, size_t first, int co
     }
     std::vector<float> values(unique.size() * D);
     const size_t batch = static_cast<size_t>(columns_) * heads;  // the reads one read_all may hold
+    // 'unique' follows first use. The first three quarters of the batches
+    // normally leave enough reads to overlap the first key and value products.
+    const size_t cut = ready && unique.size() >= 8 * batch ? unique.size() * 3 / (4 * batch) * batch : 0;
+    size_t written = 0;
     for (size_t b = 0; b < unique.size(); b += batch) {
         const size_t m = std::min(batch, unique.size() - b);
         std::vector<HedgedReads::Request> requests(m);
@@ -130,9 +135,23 @@ void PleRows::read_tokens(std::span<const int32_t> history, size_t first, int co
             dequant_row(type_, data[i], config_.ple_dim, values.data() + (b + i) * D);
         }
         reads_->release();
+        if (b + m == cut) {
+            size_t row = 0;
+            while (row < n && which[row] < cut)
+                ++row;
+            // Only publish complete columns. Round down to a matrix tile.
+            written = (row / heads / 128) * 128 * heads;
+            if (written > 0 && written < n) {
+                for (size_t r = 0; r < written; ++r)
+                    std::copy_n(values.data() + static_cast<size_t>(which[r]) * D, D, out + r * D);
+                ready->set_value(static_cast<int>(written / heads));
+            } else
+                written = 0;
+        }
     }
-    for (size_t r = 0; r < n; ++r)
+    for (size_t r = written; r < n; ++r)
         std::copy_n(values.data() + static_cast<size_t>(which[r]) * D, D, out + r * D);
+    return static_cast<int>(written / heads);
 }
 
 }  // namespace torch::runtime

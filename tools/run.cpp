@@ -465,6 +465,7 @@ int run(int argc, char** argv) {
         if (quiet && (logits_file || json_file))
             throw Error("--quiet copies no logits, so it cannot be combined with --logits or --json.");
         options.logits = !quiet;
+        options.prefer_argmax = quiet && !sample && generate >= 16;
         const int swap_generate = options.swaps_per_window;  // --swap-prompt sets the prompt's windows apart
         if (swap_prompt >= 0)
             options.swaps_per_window = swap_prompt;

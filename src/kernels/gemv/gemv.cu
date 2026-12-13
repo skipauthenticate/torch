@@ -682,6 +682,44 @@ __device__ __forceinline__ void q8_rows_columns(const uint8_t* const (&rows)[kRo
             out[i][c] = (mask >> c & 1) != 0 ? row_sum<kLanes>(acc[i][c]) : 0.0f;
 }
 
+// Qwen4's Q8_0 rows of 2,048 or 4,096 values have two or four units per lane.
+// Keep the inputs as BlockQ8 until use. Each warp decodes two weight rows,
+// then applies the same activation to both. The units of a lane and
+// the final warp sum follow gemv_q8_direct_kernel's order.
+template <int units, int kColumns>
+__global__ void q8_pair_kernel(ColumnsArgs a) {
+    constexpr int bytes = units * 34;
+    constexpr int words = kColumns * units * sizeof(BlockQ8) / sizeof(uint32_t);
+    __shared__ uint32_t staged[words];
+    for (int i = threadIdx.x; i < words; i += kThreads)
+        staged[i] = reinterpret_cast<const uint32_t*>(a.x)[i];
+    __syncthreads();
+    const auto* x = reinterpret_cast<const BlockQ8*>(staged);
+    const int lane = threadIdx.x % kWarp, row = (blockIdx.x * kRowsPerBlock + threadIdx.x / kWarp) * 2;
+    const uint8_t* base = a.w + int64_t{row} * bytes;
+    float acc[2][kColumns]{};
+#pragma unroll
+    for (int j = 0; j < units / kWarp; ++j) {
+        const int u = lane + j * kWarp;
+        const Unit first = decode_unit<Type::Q8_0>(base, u, nullptr);
+        const Unit second = decode_unit<Type::Q8_0>(base + bytes, u, nullptr);
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+            const Act v = act_of<Type::Q8_0>(x[c * units + u]);
+            acc[0][c] += apply_unit<Type::Q8_0>(first, v);
+            acc[1][c] += apply_unit<Type::Q8_0>(second, v);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < kColumns; ++c)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float v = warp_sum(acc[i][c]);
+            if (lane == 0)
+                a.y[int64_t{c} * a.rows + row + i] = v;
+        }
+}
+
 // Rows of at least 32 units on kLanes lanes (gemv_q8_kernel's placement). A lane group takes kRowsPerGroup rows that
 // share each unit's activations: one read of a column's activation block serves both rows, which halves the shared
 // memory reads that bound the kernel at 3 and 4 columns (Q6_K 2560x6144 at 4 columns: 135 us with one row, see
@@ -1824,6 +1862,27 @@ void allow_shared(K kernel, size_t bytes, size_t static_bytes = 0) {
 // Every format stages its columns' activations, Q4_K, Q5_K and Q8_0 too: their unstaged one-column kernel, which
 // converts each column's activations per unit, took Q5_K 2560x6144 at 8 columns 886 us against 652 staged.
 void launch_q8_columns(Type type, const ColumnsArgs& a, cudaStream_t stream) {
+    // Full blocks of 16 rows only. The Qwen4 state and attention output matrices
+    // have 2,048 rows of 128 units. Large vocabulary matrices of 64 units showed
+    // little benefit at five and six columns.
+    if (type == Type::Q8_0 && a.columns >= 2 && a.columns <= 8 &&
+        reinterpret_cast<uintptr_t>(a.x) % alignof(uint32_t) == 0) {
+        if (a.units == 128 && a.rows == 2048) {
+            static void (*const pair[])(ColumnsArgs) = {
+                q8_pair_kernel<128, 2>, q8_pair_kernel<128, 3>, q8_pair_kernel<128, 4>, q8_pair_kernel<128, 5>,
+                q8_pair_kernel<128, 6>, q8_pair_kernel<128, 7>, q8_pair_kernel<128, 8>};
+            pair[a.columns - 2]<<<a.rows / (2 * kRowsPerBlock), kThreads, 0, stream>>>(a);
+            return;
+        }
+        if (a.units == 64 && a.rows >= 256 && a.rows % (2 * kRowsPerBlock) == 0 && a.columns >= 3 &&
+            (a.rows <= 12288 || a.columns < 5 || a.columns > 6)) {
+            static void (*const pair[])(ColumnsArgs) = {q8_pair_kernel<64, 3>, q8_pair_kernel<64, 4>,
+                                                        q8_pair_kernel<64, 5>, q8_pair_kernel<64, 6>,
+                                                        q8_pair_kernel<64, 7>, q8_pair_kernel<64, 8>};
+            pair[a.columns - 3]<<<a.rows / (2 * kRowsPerBlock), kThreads, 0, stream>>>(a);
+            return;
+        }
+    }
     launch_q8_type(type, [&]<Type T>() {
         if (a.units < kWarp) {
             // runs of 8 rows keep each column's unit sums in registers: four columns a pass

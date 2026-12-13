@@ -1069,12 +1069,12 @@ bool launch_short(const GemmArgs& a, cudaStream_t stream) {
 // 16 cg + 15 of each pass (2 x 2 mma tiles, 16 outputs a thread) and runs each output's whole canonical order in
 // registers, as gemm_short_kernel does: canonical lanes in the butterfly's depth-first order (bitrev5), each lane's
 // units summed in order from 0 with the one-column kernel's expression, each finished lane folded into the tree at
-// once (5 pending nodes and the lane's sum at most). The warps of a column group (two on different schedulers for
-// 64-row items, one for 32) share a ring of 4 stages of a unit each, met by a named barrier; a stage's slot is refilled
-// once its products are issued, before their F32 work, so that work covers the barrier and the next loads. Rows of
-// 128 or 256 units run as two halves of the canonical lanes, each with its units resident in turn: the even lanes (the
-// butterfly's first 16 in depth-first order, units 0, 2, 4, ...), whose subtree waits in y, then the odd lanes, whose
-// subtree meets it as the butterfly's last add.
+// once (5 pending nodes and the lane's sum at most). The two warps in a column group for 64-row items share a ring of 4
+// stages of a unit each, met by a named barrier; a stage's slot is refilled once its products are issued, before their
+// F32 work, so that work covers the barrier and the next loads. Rows of 128 or 256 units run as two halves of the
+// canonical lanes, each with its units resident in turn: the even lanes (the butterfly's first 16 in depth-first order,
+// units 0, 2, 4, ...), whose subtree waits in y, then the odd lanes, whose subtree meets it as the butterfly's last
+// add.
 constexpr int kWideThreads = 256, kWideSlot = 576;  // a slot: one unit of 16 columns, q (512 B), then d (64 B)
 constexpr int kWideStages = 4;                      // stages in a column group's ring
 constexpr int kWideFrag = 4096 * 32, kWideScale = 4096 * 4, kWideRing = 8 * kWideStages * kWideSlot;
@@ -1090,6 +1090,9 @@ struct Wide {
 template <int kU>
 __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) {
     using W = Wide<kU>;
+    // For the 8,192-value mixer rows one warp uses each activation tile.
+    // It can load that tile directly. The narrower rows still share the ring.
+    constexpr bool direct = kU == 256;
     constexpr int kHalves = W::kHalves, kRes = W::kRes, kRows = W::kRows, kRG = W::kRG, kPass = W::kPass;
     constexpr int kP = kU / 32, kGroups = 4 / kHalves;  // kP: units a canonical lane
     using F = Fmt<Type::Q8_0>;
@@ -1101,8 +1104,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
     const int rg = warp % kRG, cg = warp / kRG;
     // Step k of a pass (half k / kRes's step k % kRes) is canonical lane bitrev5(k / kP)'s unit k % kP: its offset.
-    for (int k = threadIdx.x; k < kU; k += kWideThreads)
-        table[k] = ((__brev(static_cast<unsigned>(k / kP)) >> 27) + 32 * (k % kP)) * static_cast<uint32_t>(a.x.stride);
+    if constexpr (!direct)
+        for (int k = threadIdx.x; k < kU; k += kWideThreads)
+            table[k] =
+                ((__brev(static_cast<unsigned>(k / kP)) >> 27) + 32 * (k % kP)) * static_cast<uint32_t>(a.x.stride);
     const int row_items = (a.rows + kRows - 1) / kRows;
     const int items = row_items * ((a.x.columns + a.range - 1) / a.range);
     // a run's offset in its 16-byte line: the same for every run (rows and runs are multiples of 16 bytes)
@@ -1164,11 +1169,13 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                 copy16_if(slot + 512 + 16 * t, db + cell, T < steps && lane < 4);
                 copy_commit();
             };
+            if constexpr (!direct) {
 #pragma unroll
-            for (int S = 0; S < kWideStages; ++S)
-                issue(S);
-            copy_wait<kWideStages - 1>();
-            sync_group();
+                for (int S = 0; S < kWideStages; ++S)
+                    issue(S);
+                copy_wait<kWideStages - 1>();
+                sync_group();
+            }
             for (int pass = 0; pass < passes; ++pass) {
                 const int col0 = first + pass * kPass;
                 const auto out_at = [&](int o) {  // y's index of output o of this thread (-1: past the rows or columns)
@@ -1209,8 +1216,17 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                             float2 dx[2];
 #pragma unroll
                             for (int n = 0; n < 2; ++n) {
-                                xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
-                                dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
+                                if constexpr (direct) {
+                                    // Padding fills groups of 64 columns. A whole group past the last
+                                    // column can read the first group. Its results are never written.
+                                    const int start = col0 + 16 * cg < last ? col0 + 16 * cg : first;
+                                    const int64_t cell = int64_t{du * kHalves + lo} * a.x.stride + start + 8 * n;
+                                    xb[n] = *reinterpret_cast<const uint2*>(a.x.q + (cell + g) * 32 + 8 * t);
+                                    dx[n] = *reinterpret_cast<const float2*>(a.x.d + cell + 2 * t);
+                                } else {
+                                    xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
+                                    dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
+                                }
                             }
                             int sum[2][2][4];
 #pragma unroll
@@ -1218,7 +1234,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
 #pragma unroll
                                 for (int n = 0; n < 2; ++n)
                                     mma32(sum[mm][n], mm == 0 ? a0 : a1, xb[n]);
-                            if (step % kRG == kRG - 1) {  // the stage is read: wait for the next one
+                            if (!direct && step % kRG == kRG - 1) {  // the stage is read: wait for the next one
                                 copy_wait<kWideStages - 2>();
                                 sync_group();
                                 issue(pass * (kRes / kRG) + (gl * 8 * kP + step) / kRG + kWideStages);
@@ -1258,7 +1274,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                         a.y[at] = kHalves == 2 && h == 0 ? node[4][o / 4][o % 4] : s[o / 4][o % 4];
                 }
             }
-            copy_wait<0>();
+            if constexpr (!direct)
+                copy_wait<0>();
         }
     }
 }

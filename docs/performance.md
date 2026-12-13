@@ -1071,6 +1071,119 @@ state. The 4,608 output tokens in the two ordinary tests matched Torch
 2,288,517,120 bytes of prediction scores at 2,304 output positions.
 All 384 sampled tokens in a separate run with seed 7 also matched.
 
+### Reuse equal inputs in a fresh Qwen4 prompt
+
+The first layer can start with many copies of the same token.
+Its mixer and four projections use the token number alone.
+Torch calculates them once for each distinct token in a large text group.
+It restores every position before the convolution uses earlier inputs.
+It also restores the full input vectors for the draft model.
+
+The second layer uses a table of per-layer embeddings (PLE).
+The current token and its two predecessors determine which rows to read.
+Equal triples always select the same rows, including across an end marker.
+Torch can calculate one normalized key and one value for each distinct
+triple. It restores the original order before it uses the query and gate.
+
+Both methods require at least 1,024 input positions. Each uses the first
+256 positions to check for repeats. The first method stops the search
+above 192 distinct tokens. The second stops above 224 distinct triples.
+Both use existing space in the prompt buffers. A method that needs more
+than half the positions keeps the original calculation.
+
+For a full group of 4,096 positions with many table reads, the reader
+can give the graphics processor part of the input early. Torch starts
+the key and value products while the reader finishes the other rows.
+In that case Torch keeps one table input per position. The two parts
+cover separate ranges. Neither method requires a previous request.
+
+### Matrix reads for Qwen4
+
+In a short check, a group of 32 threads can handle two adjacent
+weight rows. The two rows use the same group of input values. Each
+row retains the original arithmetic order. Torch uses this calculation
+for selected eight-bit matrices with 2,048 or 4,096 inputs per row.
+For the prompt mixer with 8,192 inputs, each group can read its inputs
+directly. No other group needs the temporary copy.
+
+### Find the highest score with fewer weight reads
+
+A quiet greedy run needs the winning token and its score. For Qwen4,
+the output matrix has 248,320 rows of 2,048 weights. Each group of
+32 eight-bit weights has its own 16-bit scale. Reading the complete
+matrix takes 540,344,320 bytes per check.
+
+Torch can build a second table that holds the four leading bits of
+each weight and the original scales. Each signed weight is between
+its truncated value and that value plus 15. The truncated value has
+its low four bits set to zero. For example, the value −1 becomes −16.
+The calculation selects the end of this range that gives the larger
+product. It accounts for the sign of the scale. The integer sums fit
+in 32 bits. The scale products and the additions follow the original
+order. Each result is an upper bound on the full score.
+
+1. Calculate a bound for each row.
+2. Take the row with the largest bound. Calculate its full score.
+3. Calculate the full score of each row whose bound can equal or
+   exceed that score. The best row is in this set.
+4. Select the largest score. If scores are equal, select the lowest
+   token number.
+
+The first pass reads 286,064,640 bytes of weights and scales.
+The number of full rows to check depends on the input. In a tie
+the calculation can still need every row.
+
+The command line requests this calculation for quiet greedy runs
+of at least 16 output tokens. The engine requires one sequence,
+the Q8_0 output format and the dimensions above. The extra storage
+takes about 273 MiB. Torch reserves it only if all experts fit and
+the free memory stays above the normal margin. Without this space,
+Torch reads the complete output matrix as before.
+
+The index applies to short verification windows. Prompt processing,
+long copied passages, sampled command line requests and requests for
+all prediction scores keep the full calculation. If a caller asks
+to sample after an indexed check, Torch can restore all scores from
+the saved input values. The server keeps its existing settings.
+
+### Measurements for the new prompt calculations and score search
+
+I tested Qwen4-35B-A3B UD-Q6_K_XL on the Jetson AGX Orin. Each of
+nine requests started with an empty context. Each request had 4,107
+input tokens and 256 generated tokens. I used a context limit of
+262,144, prompt groups of 4,096 and the adaptive-stop policy with
+up to five proposals. The Q8_0 draft layer used 40,960 rows.
+The command line selected the highest score at each position.
+
+I ran c9e3815 between two runs of this change. I used two runs of
+Torch 0.8.14 as the original reference. I excluded each warm-up
+request. The first four rows give medians in tokens per second.
+The last row divides total generated tokens by total generation time.
+
+| Work | Torch 0.8.14 | c9e3815 | New code | Change from 0.8.14 |
+|---|---:|---:|---:|---:|
+| Fresh prompt | 962.714 | 1,044.891 | 1,067.480 | +10.88% |
+| Review | 69.625 | 70.330 | 73.555 | +5.64% |
+| Prose | 66.365 | 67.560 | 69.650 | +4.95% |
+| Repeated text | 143.200 | 390.360 | 395.100 | +175.91% |
+| All replies | 82.104 | 95.100 | 98.255 | +19.67% |
+
+Prompt processing took less time in 18 of 18 comparisons with c9e3815.
+Generation took less time in 17 of 18 comparisons with c9e3815.
+The whole request took less time in 18 of 18 comparisons with c9e3815.
+The number of proposals can change with small timing differences.
+The results apply to these requests and settings.
+
+The two timed runs matched the 4,608 output tokens from the release.
+I also repeated the nine requests with score recording enabled.
+That test used the new selection and restored the full scores from
+the saved inputs. The checksum matched all 2,288,517,120 bytes of
+the original scores. I excluded this extra calculation from the timings.
+
+I also ran the command line without the timers on one prompt of each
+kind. All 384 greedy output tokens matched, as did all 384 sampled tokens
+with seed 7, temperature 1, top-p 0.95 and top-k 20.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

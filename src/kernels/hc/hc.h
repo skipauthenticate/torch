@@ -45,4 +45,10 @@ void hc_combine_norm_columns(float* res, const float* out, const float* inject, 
 // res[s * n + e] = x[e]: the first layer's input starts every stream equal.
 void hc_broadcast(const float* x, float* res, int n, int hc, cudaStream_t stream, int columns = 1);
 
+// Qwen4's first layer. Restore the order of the positions before the
+// convolution sees them. The mixer and its four projections are per token.
+void expand_initial(const float* embedding, const int32_t* index, const float* packed, int distinct, int columns,
+                    float* full, float* residual, float* qkv, float* z, float* beta, float* alpha, float* inject,
+                    cudaStream_t stream);
+
 }  // namespace torch::kernels

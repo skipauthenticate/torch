@@ -1,0 +1,182 @@
+#include "kernels/common.cuh"
+#include "kernels/sampling/bounded_argmax.h"
+
+namespace torch::kernels {
+namespace {
+constexpr int kUnits = kOutputWidth / 32;
+constexpr int kBlocks = kUnits * kOutputRows;
+constexpr int kThreads = 256;
+constexpr unsigned kHigh = 0xf0f0f0f0u;
+static_assert(kUnits == 2 * kWarp && kOutputRows % kThreads == 0);
+
+struct Input {
+    int q[8];
+    float scale;
+    int positive, negative;
+};
+static_assert(sizeof(Input) == 11 * sizeof(int));
+}  // namespace
+
+struct OutputIndex {
+    uint4 high[kBlocks];
+    uint16_t scale[kBlocks];
+    Input input[kOutputColumns * kUnits];
+    BlockQ8 saved[kOutputColumns * kUnits];
+};
+
+namespace {
+// Pack the leading four bits from each signed byte. Keep the full weights for the exact check.
+__global__ void pack_output(OutputIndex* index, const uint8_t* weights) {
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto* b = weights + u * 34;
+    index->scale[u] = static_cast<uint16_t>(load_u16(b));
+    unsigned p[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        p[j] = (load_u32_a2(b + 2 + j * 4) & kHigh) | ((load_u32_a2(b + 18 + j * 4) >> 4) & ~kHigh);
+    index->high[u] = make_uint4(p[0], p[1], p[2], p[3]);
+}
+
+__global__ void prepare_input(OutputIndex* index, const BlockQ8* x, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    Input& a = index->input[i];
+    const auto& b = x[i];
+    index->saved[i] = b;
+    a.scale = f16_to_f32(b.d);
+    int pos = 0, neg = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+        a.q[k] = reinterpret_cast<const int*>(b.q)[k];
+#pragma unroll
+    for (int k = 0; k < 32; k++) {
+        const int v = b.q[k];
+        pos += max(0, v);
+        neg += min(0, v);
+    }
+    a.positive = 15 * pos;
+    a.negative = 15 * neg;
+}
+
+// For a signed weight with its low four bits cleared, the missing part is in [0,15].
+// Choose each missing part to maximize its contribution. The input scale is nonnegative.
+// A negative weight scale reverses the choice. These integer products fit exactly. Use the
+// same scales, lane order and butterfly as the full product, preserving the upper bound.
+template <int C, int R>
+__global__ void upper_scores(const OutputIndex* index, float* scores) {
+    const int lane = threadIdx.x % kWarp, row = (blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp) * R;
+    __shared__ Input input[C * kUnits];
+    for (int i = threadIdx.x; i < C * kUnits * 11; i += kThreads)
+        reinterpret_cast<int*>(input)[i] = reinterpret_cast<const int*>(index->input)[i];
+    __syncthreads();
+    float acc[R][C]{};
+#pragma unroll
+    for (int u = lane; u < kUnits; u += kWarp) {
+        unsigned q[R][8];
+        float scale[R];
+#pragma unroll
+        for (int i = 0; i < R; i++) {
+            const int off = (row + i) * kUnits + u;
+            const auto h = index->high[off];
+            scale[i] = f16_to_f32(index->scale[off]);
+            const unsigned p[4] = {h.x, h.y, h.z, h.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                q[i][j] = p[j] & kHigh;
+                q[i][j + 4] = (p[j] << 4) & kHigh;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+            const auto& x = input[c * kUnits + u];
+#pragma unroll
+            for (int i = 0; i < R; i++) {
+                int dot = scale[i] < 0 ? x.negative : x.positive;
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    dot = __dp4a(static_cast<int>(q[i][j]), x.q[j], dot);
+                acc[i][c] += scale[i] * x.scale * static_cast<float>(dot);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; c++)
+#pragma unroll
+        for (int i = 0; i < R; i++) {
+            const float v = warp_sum(acc[i][c]);
+            if (lane == 0)
+                scores[c * kOutputRows + row + i] = v;
+        }
+}
+
+__device__ __forceinline__ float exact_score(const OutputIndex* index, const uint8_t* weights, int c, int row) {
+    float result = 0;
+#pragma unroll
+    for (int u = threadIdx.x % kWarp; u < kUnits; u += kWarp) {
+        const Input& x = index->input[c * kUnits + u];
+        const auto* b = weights + (row * kUnits + u) * 34;
+        int dot = 0;
+#pragma unroll
+        for (int t = 0; t < 8; t++)
+            dot = __dp4a(static_cast<int>(load_u32_a2(b + 2 + t * 4)), x.q[t], dot);
+        result += f16_to_f32(static_cast<uint16_t>(load_u16(b))) * x.scale * static_cast<float>(dot);
+    }
+    return warp_sum(result);
+}
+
+// The row with the largest bound supplies a real score. It need not be the winner.
+__global__ void first_score(const OutputIndex* index, const uint8_t* weights, ArgmaxResult* top) {
+    const int c = blockIdx.x, row = top[c].index;
+    if (row < 0 || row >= kOutputRows)
+        return;
+    const float v = exact_score(index, weights, c, row);
+    if (!threadIdx.x)
+        top[c].value = isnan(v) ? -INFINITY : v;
+}
+
+// A warp scans 32 bounds, then checks every row that can still win, including ties.
+// The remaining bounds are strictly smaller than a known score and cannot win the final argmax.
+__global__ void refine(const OutputIndex* index, const uint8_t* weights, const ArgmaxResult* top, float* scores) {
+    const int c = blockIdx.y, lane = threadIdx.x % kWarp;
+    const int start = blockIdx.x * kThreads + threadIdx.x - lane;
+    float* y = scores + kOutputRows * c + start;
+    unsigned keep = __ballot_sync(0xffffffffu, !(y[lane] < top[c].value));
+    while (keep) {
+        const int k = __ffs(keep) - 1;
+        const float v = exact_score(index, weights, c, start + k);
+        if (!lane)
+            y[k] = v;
+        keep &= keep - 1;
+    }
+}
+}  // namespace
+
+size_t output_index_bytes() {
+    return sizeof(OutputIndex);
+}
+
+void index_output(OutputIndex* index, const uint8_t* weights, cudaStream_t stream) {
+    pack_output<<<kBlocks / kThreads, kThreads, 0, stream>>>(index, weights);
+}
+
+void bounded_argmax(OutputIndex* index, const uint8_t* weights, const BlockQ8* x, float* work, ArgmaxResult* scratch,
+                    ArgmaxResult* out, int columns, cudaStream_t stream) {
+    prepare_input<<<(columns + 1) / 2, 128, 0, stream>>>(index, x, columns * kUnits);
+    // Two rows per warp amortize activation reads in the wider windows.
+    static void (*const kernels[])(const OutputIndex*, float*) = {
+        upper_scores<1, 1>, upper_scores<2, 1>, upper_scores<3, 1>, upper_scores<4, 2>,
+        upper_scores<5, 2>, upper_scores<6, 2>, upper_scores<7, 2>, upper_scores<8, 2>};
+    const int rows_per_block = (kThreads / kWarp) * (columns <= 3 ? 1 : 2);
+    kernels[columns - 1]<<<kOutputRows / rows_per_block, kThreads, 0, stream>>>(index, work);
+    argmax(work, kOutputRows, scratch, out, stream, columns);
+    first_score<<<columns, kWarp, 0, stream>>>(index, weights, out);
+    refine<<<dim3(kOutputRows / kThreads, columns), kThreads, 0, stream>>>(index, weights, out, work);
+    argmax(work, kOutputRows, scratch, out, stream, columns);
+}
+
+void output_logits(const OutputIndex* index, const uint8_t* weights, float* logits, int first, int columns,
+                   cudaStream_t stream) {
+    gemv_q8(Type::Q8_0, weights, kOutputRows, kOutputWidth, index->saved + first * kUnits, logits, stream, columns);
+}
+}  // namespace torch::kernels

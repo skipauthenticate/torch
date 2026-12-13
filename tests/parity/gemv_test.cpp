@@ -896,6 +896,11 @@ int main() {
             if (type_info(static_cast<uint32_t>(t))->block_elements <= 64)
                 check_columns(t, 37, 640);
         }
+        // Qwen4's 64-unit rows, including a partial block and the large-matrix cutoff.
+        for (const int rows : {240, 256, 257, 512, 2048, 12288, 12304})
+            check_columns(Type::Q8_0, rows, 2048);
+        check_columns(Type::Q8_0, 2048, 4096);
+        check_columns(Type::Q8_0, 2049, 4096);
         check_columns(Type::Q6_K, 37, 6144);  // eight columns of activations past 48 KB of shared memory
         // Q8_0 at the shapes of a file that stores them so (rows x cols): a hyper-connection mixer's down and up, the
         // PLE block's key and value, the shared expert's down

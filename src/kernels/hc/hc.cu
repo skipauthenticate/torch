@@ -10,6 +10,28 @@ namespace {
 
 constexpr int kThreads = 256;
 
+__global__ void expand_initial_kernel(const float* embedding, const int32_t* index, const float* packed, int distinct,
+                                      float* full, float* residual, float* qkv, float* z, float* beta, float* alpha,
+                                      float* inject) {
+    const int64_t t = blockIdx.y, u = index[t];
+    const int j = blockIdx.x * kThreads + threadIdx.x;
+    if (j < 8192) {
+        const float x = embedding[u * 2048 + j % 2048];
+        residual[t * 8192 + j] = x;
+        if (j < 2048)
+            full[t * 2048 + j] = x;
+        qkv[t * 8192 + j] = packed[u * 8192 + j];
+        if (j < 4096)
+            z[t * 4096 + j] = packed[int64_t{distinct} * 8192 + u * 4096 + j];
+        if (j < 32) {
+            beta[t * 32 + j] = packed[int64_t{distinct} * 12288 + u * 32 + j];
+            alpha[t * 32 + j] = packed[int64_t{distinct} * 12320 + u * 32 + j];
+        }
+        if (j < 4)
+            inject[t * 4 + j] = packed[int64_t{distinct} * 12352 + u * 4 + j];
+    }
+}
+
 // Every kernel here takes a window's columns in blockIdx.y; a column's pointers are offset by its column-major size
 // (common layout of kernels/hc/hc.h), and its threads do exactly what a one-column launch does.
 
@@ -168,6 +190,13 @@ void hc_combine(float* res, const float* out, const float* inject, int n, int hc
 
 void hc_broadcast(const float* x, float* res, int n, int hc, cudaStream_t stream, int columns) {
     hc_broadcast_kernel<<<dim3(blocks_for(n, kThreads), columns), kThreads, 0, stream>>>(x, res, n, hc);
+}
+
+void expand_initial(const float* embedding, const int32_t* index, const float* packed, int distinct, int columns,
+                    float* full, float* residual, float* qkv, float* z, float* beta, float* alpha, float* inject,
+                    cudaStream_t stream) {
+    expand_initial_kernel<<<dim3(8192 / kThreads, columns), kThreads, 0, stream>>>(
+        embedding, index, packed, distinct, full, residual, qkv, z, beta, alpha, inject);
 }
 
 }  // namespace torch::kernels

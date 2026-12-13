@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/ple/ple.h"
 #include "kernels/sampling/argmax.h"
+#include "kernels/sampling/bounded_argmax.h"
 #include "kernels/sampling/sample.h"
 #include "model/weights.h"
 #include "runtime/direct_io.h"
@@ -498,6 +500,9 @@ struct Model::Impl {
     int chunk_tenants = 0;
     bool lent_early = false;                            // lend_chunk(true) has lent the part after the residuals
     float *chunk_embd = nullptr, *chunk_ple = nullptr;  // [chunk_cap][n_embd]
+    int ple_columns = 0;                                // set by the PLE reader and used after its join
+    std::future<int> ple_ready;
+    int initial_columns = 0;             // ordinary prompt positions or the distinct text tokens
     std::future<double> chunk_ple_read;  // the chunk's PLE rows into chunk_ple (ms), joined by ple_rows_in
     int32_t* chunk_pos = nullptr;        // [chunk_cap]
     // The routed experts of a chunk's layer: their route counts, and each pass's experts and matrix table on the host,
@@ -685,6 +690,7 @@ struct Model::Impl {
     };
     std::map<uint64_t, Graph> graphs;
     uint64_t graph_uses = 0;
+    kernels::OutputIndex* output_index = nullptr;
     bool want_logits = true;
     int layer_ = -1;              // the layer being computed, for dump lines
     uint64_t reserved_later = 0;  // Options::reserve, allocated by the caller after the model
@@ -929,6 +935,26 @@ struct Model::Impl {
             prefill_reads = std::make_unique<runtime::PrefillReads>(weights->layers, direct, o.prefill_staging);
         if (!o.resident)
             top_up(placement, o.resident_total);
+        // Build the optional index only out of surplus memory. Do not displace
+        // experts, caller reservations, or the free-memory margin.
+        static_assert(kMaxColumns == kernels::kOutputColumns);
+        const auto index_bytes = kernels::output_index_bytes();
+        if (o.prefer_argmax && !want_logits && !dumping && n_slots == 1 && cfg.n_vocab == kernels::kOutputRows &&
+            cfg.n_embd == kernels::kOutputWidth && weights->output.type == Type::Q8_0 &&
+            budget.resident == budget.experts && budget.left() >= index_bytes + kTopUpMargin &&
+            mem_available() >= index_bytes + budget.floor + kTopUpMargin + reserved_later) {
+            const auto result = cudaMalloc(&output_index, index_bytes);
+            if (result == cudaErrorMemoryAllocation) {
+                cudaGetLastError();  // Continue with the full output matrix.
+                output_index = nullptr;
+            } else {
+                TORCH_CUDA_CHECK(result);
+                budget.reservations.push_back({"greedy output index", index_bytes});
+                kernels::index_output(output_index, weights->output.data, stream);
+                TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+                budget.available_after_load = mem_available();
+            }
+        }
         if (o.lend_from > 0)
             lend(o.lend_from);
         swaps_per_window = o.swaps_per_window;
@@ -1189,6 +1215,8 @@ struct Model::Impl {
             cudaGraphExecDestroy(g.exec);
         for (const auto& [key, g] : commit_graphs)
             cudaGraphExecDestroy(g);
+        if (output_index)
+            cudaFree(output_index);
         if (device)
             cudaFree(device);
         if (states)
@@ -1524,12 +1552,23 @@ struct Model::Impl {
 
     // The PLE block over the window's columns. Its convolution reads the 9-row ring for the positions before the
     // window and the earlier columns for the rest, and leaves the ring to commit() (kernels/ple/ple.h).
-    void ple_block(const Layer& L, int columns) {
+    void ple_block(const Layer& L, int columns, int start = 0) {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
-        matvec(L.ple_key, c.ple_embd, c.key, false, columns);
-        matvec(L.ple_value, c.ple_embd, c.value, false, columns);
-        kernels::rms_norm(c.key, E, L.ple_norm_key, E, nullptr, 0, c.key_n, E, E, cfg.hc, cfg.eps, stream, columns);
+        const bool compact = prefilling && ple_columns < columns;
+        const int count = compact ? ple_columns : columns;
+        // query and ple_x are unused until after the expansion. Keep the
+        // distinct normalized keys and values there without extra allocation.
+        float* const value = compact ? c.ple_x : c.value;
+        float* const key_n = compact ? c.query : c.key_n;
+        const int64_t base = int64_t{start} * E;
+        matvec(L.ple_key, c.ple_embd + base, c.key + base * cfg.hc, false, count - start);
+        matvec(L.ple_value, c.ple_embd + base, value + base, false, count - start);
+        kernels::rms_norm(c.key, E, L.ple_norm_key, E, nullptr, 0, key_n, E, E, cfg.hc, cfg.eps, stream, count);
+        if (compact) {
+            const auto* index = reinterpret_cast<const int32_t*>(c.ple_embd + int64_t{count} * E);
+            kernels::ple_expand(key_n, value, index, c.key_n, c.value, E, cfg.hc, columns, stream);
+        }
         kernels::rms_norm(c.res, E, L.ple_norm_query, E, nullptr, 0, c.query, E, E, cfg.hc, cfg.eps, stream, columns);
         const int64_t HCD = int64_t{cfg.hc} * E;
         kernels::ple_gate(c.key_n, c.query, c.ple_gate, E, cfg.hc, stream, columns);
@@ -1553,7 +1592,25 @@ struct Model::Impl {
         const size_t l = static_cast<size_t>(il);
         const Buffers& c = *ops;
         float *qkv = c.win_qkv[l], *conv = c.win_conv[l], *alpha = c.win_alpha[l], *beta = c.win_beta[l];
-        products(c.mixed, {{&L.qkv, qkv}, {&L.z, c.z}, {&L.beta, beta}, {&L.alpha, alpha}}, true, columns);
+        if (prefilling && il == 0 && initial_columns < columns) {
+            // The first layer precedes PLE. Use its unused buffer (8,192
+            // values per position) to keep 12,356 per distinct token.
+            const int64_t m = initial_columns;
+            float* const packed = c.ple_x;
+            products(c.mixed,
+                     {{&L.qkv, packed},
+                      {&L.z, packed + m * 8192},
+                      {&L.beta, packed + m * 12288},
+                      {&L.alpha, packed + m * 12320}},
+                     true, initial_columns);
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(packed + m * 12352, c.inject, sizeof(float) * 4 * static_cast<size_t>(m),
+                                             cudaMemcpyDeviceToDevice, stream));
+            const auto* index = reinterpret_cast<const int32_t*>(c.ple_embd + m * 2048);
+            kernels::expand_initial(c.ple_embd, index, packed, initial_columns, columns, c.embd, c.res, qkv, c.z, beta,
+                                    alpha, c.inject, stream);
+        } else {
+            products(c.mixed, {{&L.qkv, qkv}, {&L.z, c.z}, {&L.beta, beta}, {&L.alpha, alpha}}, true, columns);
+        }
         mark(dDense);
         // q and k are L2-normalized in the convolution's launch; the gates are computed in the recurrence's
         stage(kDeltaNet, [&] {
@@ -2013,10 +2070,16 @@ struct Model::Impl {
         const bool combine = pending;
         hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, combine, columns);
         mark(dMixers);
-        matvec(weights->output, c0.mixed, c0.logits, true, columns);
-        mark(dHead);
-        each_column(columns, [&] { dump("logits", layer_, b.logits, cfg.n_vocab); });
-        kernels::argmax(c0.logits, cfg.n_vocab, c0.argmax_scratch, c0.argmax, stream, columns);
+        if (output_index) {
+            kernels::bounded_argmax(output_index, weights->output.data, c0.q8, c0.logits, c0.argmax_scratch, c0.argmax,
+                                    columns, stream);
+            mark(dHead);
+        } else {
+            matvec(weights->output, c0.mixed, c0.logits, true, columns);
+            mark(dHead);
+            each_column(columns, [&] { dump("logits", layer_, b.logits, cfg.n_vocab); });
+            kernels::argmax(c0.logits, cfg.n_vocab, c0.argmax_scratch, c0.argmax, stream, columns);
+        }
         const size_t V = static_cast<size_t>(cfg.n_vocab), HCD = static_cast<size_t>(cfg.hc) * static_cast<size_t>(E);
         for (const Segment& g : segs) {  // each sequence's results
             const Buffers& at = cols[static_cast<size_t>(g.first)];
@@ -2049,6 +2112,10 @@ struct Model::Impl {
         const bool penalties =
             params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f;
         int32_t* dev = s.sampling_device + off;  // the same ints at their device address
+        // Only a verification window uses the index. A prefill chunk leaves full logits.
+        if (output_index && s.last_logits == cols[0].logits)
+            kernels::output_logits(output_index, weights->output.data, cols[0].logits + int64_t{first} * cfg.n_vocab,
+                                   first, n, stream);
         kernels::sample_columns(s.last_logits + static_cast<int64_t>(first) * cfg.n_vocab, cfg.n_vocab, n,
                                 penalties ? s.sampling_device : nullptr, n > 1 ? dev : nullptr, params,
                                 dev + kMaxColumns, cols[0].sample_scratch, dev + kMaxColumns + 1, stream);
@@ -2458,6 +2525,34 @@ struct Model::Impl {
                E * sizeof(int32_t) + kTableRing * ((E + 1) * sizeof(int32_t) + 3 * E * sizeof(void*) + 16) + 16;
     }
 
+    // The first input mixer and projections have no position dependence.
+    // For a large text chunk, try one column per token number. The half-full
+    // limit keeps both the position map and the projected values in existing buffers.
+    int pack_initial(std::span<const int32_t> tokens) {
+        const int n = static_cast<int>(tokens.size());
+        if (n < 1024 || fast_prefill || dumping || cfg.ple_layer <= 0 || !cfg.recurrent(0) || cfg.n_embd != 2048 ||
+            cfg.hc != 4 || cfg.ssm_k_heads != 16 || cfg.ssm_v_heads != 32 || cfg.ssm_head_dim != 128)
+            return n;
+        std::map<int32_t, int32_t> seen;
+        std::vector<int32_t> index(tokens.size());
+        for (int i = 0; i < n; ++i) {
+            const auto result = seen.try_emplace(tokens[i], static_cast<int32_t>(seen.size()));
+            index[i] = result.first->second;
+            // Stop early when more than three quarters of the sample are distinct.
+            if (i == 255 && seen.size() > 192)
+                return n;
+        }
+        const int m = static_cast<int>(seen.size());
+        if (m > n / 2)
+            return n;
+        const Matrix& te = weights->token_embd;
+        for (const auto& [token, col] : seen)
+            dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), 2048,
+                        chunk_embd + int64_t{col} * 2048);
+        std::memcpy(chunk_embd + int64_t{m} * 2048, index.data(), tokens.size_bytes());
+        return m;
+    }
+
     // A prefill chunk (Options::prefill_columns): the tokens run through the model op by op over all their columns. The
     // kernels capped at kMaxColumns (matrix products, the expert gate and expert kernels, attention and the indexer)
     // run on groups of that many columns in order, so every column is bitwise what feeding the tokens in windows of
@@ -2499,6 +2594,7 @@ struct Model::Impl {
         const size_t window_start = s.window_start = s.history.size();
         std::vector<int32_t>& history = s.history;
         const Matrix& te = weights->token_embd;
+        initial_columns = rows.empty() && !checking ? pack_initial(tokens) : n;
         for (int t = 0; t < n; ++t) {
             const size_t ts = static_cast<size_t>(t);
             float* row = chunk_embd + ts * static_cast<size_t>(E);
@@ -2508,17 +2604,33 @@ struct Model::Impl {
             } else {
                 const int32_t token = tokens[ts];
                 history.push_back(token);
-                dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E, row);
+                if (initial_columns == n)
+                    dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E, row);
             }
             chunk_pos[t] = static_cast<int32_t>(window_start) + t;
         }
         // The PLE rows (each distinct row once) are read while the GPU runs the layers before the PLE layer;
         // ple_rows_in() waits for them there.
-        chunk_ple_read = std::async(std::launch::async, [this, &history, first = window_start, n] {
-            const auto ple_start = Clock::now();
-            ple->read_tokens(history, first, n, chunk_ple);
-            return ms(Clock::now() - ple_start);
-        });
+        // A checked copy and a short prompt use the original reader. A full text
+        // chunk can start the key and value projections before the last reads finish.
+        const bool reuse = !checking && !dumping && !fast_prefill && n >= 1024 && cfg.n_embd == 2048 && cfg.hc == 4 &&
+                           cfg.ple_ngram == 3 && cfg.ple_layer == 1;
+        std::optional<std::promise<int>> ready;
+        ple_ready = {};
+        if (reuse && n >= 4096)
+            ple_ready = ready.emplace().get_future();
+        chunk_ple_read = std::async(
+            std::launch::async, [this, &history, first = window_start, n, reuse, signal = std::move(ready)]() mutable {
+                // Destroy the promise on the worker even on an error. The future for
+                // the whole read then reports the original exception to ple_rows_in.
+                auto notify = std::move(signal);
+                const auto ple_start = Clock::now();
+                const int published = ple->read_tokens(history, first, n, chunk_ple, notify ? &*notify : nullptr);
+                ple_columns = reuse && !published ? compact_ple(history, first, n) : n;
+                if (notify && !published)
+                    notify->set_value(0);
+                return ms(Clock::now() - ple_start);
+            });
         store->before_window();
         reclaim_chunk();  // the chunk's buffers are written below
         // The unused residual columns hold the state before a proposed continuation.
@@ -2758,26 +2870,81 @@ struct Model::Impl {
         stage(kTotal, [&] { enqueue_chunk_work(s, n, scores); });
     }
 
+    // The PLE table uses only the token and its two predecessors for this
+    // model. An equal triple gives the same rows, also across an end marker.
+    // Keep the first occurrence and append a position map in the unused space.
+    int compact_ple(std::span<const int32_t> history, size_t first, int n) {
+        std::map<std::array<int32_t, 3>, int32_t> seen;
+        std::vector<int32_t> index(static_cast<size_t>(n));
+        for (int t = 0; t < n; ++t) {
+            const size_t i = first + static_cast<size_t>(t);
+            const std::array<int32_t, 3> key{history[i], i >= 1 ? history[i - 1] : -1, i >= 2 ? history[i - 2] : -1};
+            const auto result = seen.try_emplace(key, static_cast<int32_t>(seen.size()));
+            index[t] = result.first->second;
+            // Skip the rest of the search if the sample has fewer than 32 repeats.
+            if (t == 255 && seen.size() > 224)
+                return n;
+        }
+        const int keep = static_cast<int>(seen.size());
+        if (keep > n / 2)
+            return n;
+        const size_t E = static_cast<size_t>(cfg.n_embd);
+        int next = 0;
+        for (int t = 0; t < n; ++t) {
+            if (index[t] != next)
+                continue;
+            if (t != next)
+                std::memcpy(chunk_ple + next * E, chunk_ple + t * E, E * sizeof(float));
+            ++next;
+        }
+        std::memcpy(chunk_ple + keep * E, index.data(), index.size() * sizeof(int32_t));
+        return keep;
+    }
+
     // The chunk's PLE rows, once their reads are done, into the chunk's device rows (before the PLE layer reads them).
-    void ple_rows_in(int n) {
+    int ple_rows_in(int n, const Layer* layer = nullptr) {
         if (!chunk_ple_read.valid())
-            return;
+            return 0;
+        int start = 0;
+        if (ple_ready.valid()) {
+            try {
+                start = ple_ready.get();
+            } catch (const std::future_error&) {
+                chunk_ple_read.get();  // Report a failed table read instead of a broken promise.
+                throw;
+            }
+        }
+        const size_t offset = static_cast<size_t>(start) * static_cast<size_t>(cfg.n_embd);
+        if (start > 0 && layer) {
+            TORCH_CUDA_CHECK(
+                cudaMemcpyAsync(chunk.ple_embd, chunk_ple, offset * sizeof(float), cudaMemcpyHostToDevice, stream));
+            matvec(layer->ple_key, chunk.ple_embd, chunk.key, false, start);
+            matvec(layer->ple_value, chunk.ple_embd, chunk.value, false, start);
+        }
         const double ple_ms = chunk_ple_read.get();  // rethrows a failed read
         times.ple += ple_ms;
         times.ple_max = std::max(times.ple_max, ple_ms);
-        TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.ple_embd, chunk_ple,
-                                         sizeof(float) * static_cast<size_t>(n) * static_cast<size_t>(cfg.n_embd),
-                                         cudaMemcpyHostToDevice, stream));
+        const size_t first = layer ? offset : 0;
+        const size_t bytes =
+            sizeof(float) * (static_cast<size_t>(ple_columns) * static_cast<size_t>(cfg.n_embd) - first) +
+            (ple_columns < n ? sizeof(int32_t) * static_cast<size_t>(n) : 0);
+        TORCH_CUDA_CHECK(
+            cudaMemcpyAsync(chunk.ple_embd + first, chunk_ple + first, bytes, cudaMemcpyHostToDevice, stream));
+        return layer ? start : 0;
     }
 
     void enqueue_chunk_work(Slot& s, int n, std::span<kernels::ArgmaxResult> scores) {
         const int E = cfg.n_embd;
         const size_t N = static_cast<size_t>(n);
         TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.pos, chunk_pos, sizeof(int32_t) * N, cudaMemcpyHostToDevice, stream));
-        TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.embd, chunk_embd, sizeof(float) * N * static_cast<size_t>(E),
-                                         cudaMemcpyHostToDevice, stream));
+        const size_t bytes = sizeof(float) * static_cast<size_t>(initial_columns) * static_cast<size_t>(E) +
+                             (initial_columns < n ? N * sizeof(int32_t) : 0);
+        // Preserve the full prompt embeddings for draft_chunk. The first layer
+        // reads packed rows from ple_embd and restores embd in position order.
+        float* const input = initial_columns < n ? chunk.ple_embd : chunk.embd;
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(input, chunk_embd, bytes, cudaMemcpyHostToDevice, stream));
         layer_ = -1;
-        kernels::hc_broadcast(chunk.embd, chunk.res, E, cfg.hc, stream, n);
+        kernels::hc_broadcast(input, chunk.res, E, cfg.hc, stream, initial_columns);
         bool pending = false;  // as enqueue()
         for (int il = 0; il < cfg.n_layer; ++il) {
             const Layer& L = weights->layers[static_cast<size_t>(il)];
@@ -2786,10 +2953,11 @@ struct Model::Impl {
                 if (pending)
                     kernels::hc_combine(chunk.res, chunk.out, chunk.inject, E, cfg.hc, stream, n);
                 pending = false;
-                ple_rows_in(n);  // the layers before ran while its rows were read
-                ple_block(L, n);
+                const int start = ple_rows_in(n, &L);
+                ple_block(L, n, start);
             }
-            hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, pending, n);
+            hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, pending,
+                   il == 0 ? initial_columns : n);
             if (L.recurrent)
                 deltanet(L, il, n);
             else

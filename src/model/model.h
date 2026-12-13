@@ -94,6 +94,9 @@ struct Options {
     // are multiples of 256 and above the indexer's top-k, and no lend_from. Each slot's pooled indexer keys stay its
     // own (a 32nd of its K/V bytes).
     int kv_tokens = 0;
+    // Single-slot greedy generation may reserve an extra index for the output weights when all experts fit.
+    // A later sample() still gets full scores. Ignored when logits are requested.
+    bool prefer_argmax = false;
 };
 
 // An image's tokens in the sequence: rows x cols of them, row by row, from sequence index start.
