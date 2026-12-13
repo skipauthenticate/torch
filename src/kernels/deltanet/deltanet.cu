@@ -140,6 +140,7 @@ __global__ void __launch_bounds__(kThreads)
 // gates[(t * v_heads + h) * 2 + {0, 1}] = {beta, g}; the inputs are left untouched. Each column's arithmetic is
 // gdn_step_kernel's, so it is bitwise the one-token result. A long run of columns (a prefill chunk) loads column t +
 // 1's inputs into registers while column t is computed, and reads k and q from shared memory four values at a time.
+template <bool kPipeline>
 __global__ void __launch_bounds__(kHeadDim)
     gdn_window_kernel(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                       int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
@@ -151,7 +152,7 @@ __global__ void __launch_bounds__(kHeadDim)
         return;  // a fully accepted window: state_out already holds the state after all its columns
     const int h = blockIdx.x, j = threadIdx.x;
     const int kh = h % k_heads;
-    __shared__ __align__(16) float ks[2][kHeadDim], qs[2][kHeadDim];
+    __shared__ __align__(16) float ks[kPipeline ? 3 : 2][kHeadDim], qs[kPipeline ? 3 : 2][kHeadDim];
     const float* s_in = state_in + int64_t{h} * kHeadDim * kHeadDim;
     float s[kHeadDim];
 #pragma unroll
@@ -166,36 +167,84 @@ __global__ void __launch_bounds__(kHeadDim)
         alpha_next = alpha[t * int64_t{v_heads} + h];
         beta_next = beta[t * int64_t{v_heads} + h];
     };
-    if (columns > 0)
+    // Pipeline the two ordered dot products. After updating state i for token t, use
+    // the same rounded value in both the current output and the next token's key sum.
+    // The two sums are independent and both traverse state in the original order.
+    if constexpr (kPipeline) {
         load(0);
-    for (int t = 0; t < columns; ++t) {
-        const int buf = t & 1;
-        ks[buf][j] = k_next, qs[buf][j] = q_next;  // this buffer's last readers finished column t - 2
-        const float v_t = v_next, alpha_t = alpha_next, beta_t = beta_next;
-        __syncthreads();  // column t's k and q are in shared memory
-        if (t + 1 < columns)
-            load(t + 1);  // in flight while column t is computed
-        const float b = sigmoid(beta_t);
-        const float g = softplus(alpha_t + dt_bias[h]) * a[h];
-        if (j == 0 && gates != nullptr) {
-            gates[(t * int64_t{v_heads} + h) * 2] = b;
-            gates[(t * int64_t{v_heads} + h) * 2 + 1] = g;
-        }
-        const float eg = expf(g);
-        const float* ksb = ks[buf];
-        const float* qsb = qs[buf];
+        ks[0][j] = k_next;
+        qs[0][j] = q_next;
+        float value = v_next, alpha_t = alpha_next, beta_t = beta_next;
+        __syncthreads();
+        load(1);
         float kv = 0.0f;
 #pragma unroll
         for (int i = 0; i < kHeadDim; ++i)
-            kv += s[i] * ksb[i];
-        const float d = (v_t - eg * kv) * b;
-        float acc = 0.0f;
+            kv += s[i] * ks[0][i];
+        int buf = 0;
+        for (int t = 0; t < columns; ++t) {
+            // The preceding iteration can still read two buffers. Publish the new
+            // inputs in a third. The final iteration reuses the last input, with
+            // no read beyond the end of the chunk. Its extra key sum is unused.
+            const int next = buf == 2 ? 0 : buf + 1;
+            ks[next][j] = k_next;
+            qs[next][j] = q_next;
+            const float b = sigmoid(beta_t);
+            const float g = softplus(alpha_t + dt_bias[h]) * a[h];
+            const float eg = expf(g);
+            const float d = (value - eg * kv) * b;
+            value = v_next;
+            alpha_t = alpha_next;
+            beta_t = beta_next;
+            __syncthreads();
+            if (t + 2 < columns)
+                load(t + 2);
+            const float* ksb = ks[buf];
+            const float* qsb = qs[buf];
+            const float* arriving = ks[next];
+            float acc = 0.0f;
+            kv = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kHeadDim; ++i) {
-            s[i] = eg * s[i] + ksb[i] * d;
-            acc += s[i] * qsb[i];
+            for (int i = 0; i < kHeadDim; ++i) {
+                s[i] = eg * s[i] + ksb[i] * d;
+                acc += s[i] * qsb[i];
+                kv += s[i] * arriving[i];
+            }
+            out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+            buf = next;
         }
-        out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+    } else {
+        if (columns > 0)
+            load(0);
+        for (int t = 0; t < columns; ++t) {
+            const int buf = t & 1;
+            ks[buf][j] = k_next, qs[buf][j] = q_next;  // this buffer's last readers finished column t - 2
+            const float v_t = v_next, alpha_t = alpha_next, beta_t = beta_next;
+            __syncthreads();  // column t's k and q are in shared memory
+            if (t + 1 < columns)
+                load(t + 1);  // in flight while column t is computed
+            const float b = sigmoid(beta_t);
+            const float g = softplus(alpha_t + dt_bias[h]) * a[h];
+            if (j == 0 && gates != nullptr) {
+                gates[(t * int64_t{v_heads} + h) * 2] = b;
+                gates[(t * int64_t{v_heads} + h) * 2 + 1] = g;
+            }
+            const float eg = expf(g);
+            const float* ksb = ks[buf];
+            const float* qsb = qs[buf];
+            float kv = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kHeadDim; ++i)
+                kv += s[i] * ksb[i];
+            const float d = (v_t - eg * kv) * b;
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kHeadDim; ++i) {
+                s[i] = eg * s[i] + ksb[i] * d;
+                acc += s[i] * qsb[i];
+            }
+            out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+        }
     }
     float* s_out = state_out + int64_t{h} * kHeadDim * kHeadDim;
 #pragma unroll
@@ -234,16 +283,19 @@ void conv_commit(float* state, const float* x, int channels, const int32_t* acce
 void gdn_window(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                 int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
                 float* gates, float* out, int k_heads, int v_heads, float scale, int columns, cudaStream_t stream) {
-    gdn_window_kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a,
-                                                        gates, out, k_heads, v_heads, scale, columns, nullptr, -1);
+    const auto kernel =
+        columns >= 2 && k_heads == 16 && v_heads == 32 && !gates ? gdn_window_kernel<true> : gdn_window_kernel<false>;
+    kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a, gates,
+                                             out, k_heads, v_heads, scale, columns, nullptr, -1);
 }
 
 void gdn_window(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                 int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
                 float* gates, float* out, int k_heads, int v_heads, float scale, const int32_t* columns, int window,
                 cudaStream_t stream) {
-    gdn_window_kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a,
-                                                        gates, out, k_heads, v_heads, scale, 0, columns, window);
+    gdn_window_kernel<false><<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta,
+                                                               dt_bias, a, gates, out, k_heads, v_heads, scale, 0,
+                                                               columns, window);
 }
 
 }  // namespace torch::kernels

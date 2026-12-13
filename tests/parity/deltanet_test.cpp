@@ -3,6 +3,7 @@
 #include "kernels/deltanet/deltanet.h"
 
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <string>
 
@@ -316,12 +317,38 @@ void check_segments(const std::vector<std::pair<int, int>>& layout, uint32_t see
     }
 }
 
+// Qwen4's 32 value heads. The gate-output variant uses the original two dot products.
+// The no-gate variant must reproduce every bit of the outputs and final state.
+void check_qwen4(int columns) {
+    constexpr int kHeads = 16, vHeads = 32, head = 128;
+    constexpr int width = (2 * kHeads + vHeads) * head;
+    const size_t n = static_cast<size_t>(columns) * vHeads;
+    DeviceBuffer<float> input(test::random_floats(static_cast<size_t>(columns) * width, -0.125f, 0.125f, 40)),
+        state(test::random_floats(vHeads * head * head, -0.5f, 0.5f, 41)), alpha(test::random_floats(n, -1, 1, 42)),
+        beta(test::random_floats(n, -1, 1, 43)), dt(test::random_floats(vHeads, -1, 0, 44)),
+        a(test::random_floats(vHeads, -1, -0.1f, 45)), gates(2 * n), next(vHeads * head * head), output(n * head);
+    const auto run = [&](float* g) {
+        kernels::gdn_window(state.get(), next.get(), input.get(), input.get() + kHeads * head,
+                            input.get() + 2 * kHeads * head, width, alpha.get(), beta.get(), dt.get(), a.get(), g,
+                            output.get(), kHeads, vHeads, 1.0f / std::sqrt(static_cast<float>(head)), columns, nullptr);
+    };
+    run(gates.get());
+    const auto ref = output.download(), end = next.download();
+    TORCH_CUDA_CHECK(cudaMemset(output.get(), 0xff, output.bytes()));
+    TORCH_CUDA_CHECK(cudaMemset(next.get(), 0xff, next.bytes()));
+    run(nullptr);
+    CHECK(std::memcmp(ref.data(), output.download().data(), output.bytes()) == 0);
+    CHECK(std::memcmp(end.data(), next.download().data(), next.bytes()) == 0);
+}
+
 }  // namespace
 
 int main() {
     try {
         check_conv(6);
         check_step(4);
+        for (int n : {2, 3, 4, 5, 6, 7, 8, 9, 64, 219, 256, 4096})
+            check_qwen4(n);
         for (auto [columns, accepted] :
              std::vector<std::pair<int, int>>{{1, 1},
                                               {2, 1},

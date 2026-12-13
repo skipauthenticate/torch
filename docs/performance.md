@@ -782,6 +782,51 @@ test compared 25,165,824 bytes of key and value rows from three prompts with the
 All bytes matched. The draft cache test in `batch_test` also compares both normalization methods
 against processing one position at a time.
 
+### Overlap two ordered sums in the recurrent calculation
+
+For each input position, DeltaNet first uses a key to read the state. It then updates the state
+and uses a query to compute the output. The next key is available when the model checks a group
+of tokens. Each updated state value can contribute to two sums in the same loop.
+
+- The current output uses the updated value and the current query.
+- The next position reads that same value with its own key.
+
+Each sum visits the 128 elements in the original order. The GPU keeps three sets of keys and
+queries in shared memory. This lets the threads publish the next position while the preceding
+iteration can still read two sets. The final position discards the extra sum.
+
+This change applies to groups of at least two positions with 16 key heads and 32 value heads.
+Single positions and calls that also return gate values use the existing calculation. The code
+also keeps the existing calculation when a device pointer specifies the group size.
+
+On the Jetson AGX Orin I compared the output bytes and the final state bytes for 12 group sizes.
+All bytes matched. For the isolated calculation, I took the median of nine trials for each size.
+
+| Positions | Before, microseconds | After, microseconds | Speed gain |
+|---|---:|---:|---:|
+| 2 | 29.32 | 22.58 | 29.8% |
+| 8 | 46.94 | 41.21 | 13.9% |
+| 219 | 560.04 | 461.98 | 21.2% |
+| 4,096 | 9,780.58 | 8,194.41 | 19.4% |
+
+I ran two full comparisons with the same settings as the preceding table. I reversed the test
+order for the second comparison. The rates below are medians in tokens per second.
+
+| Version | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Before (774e2af) | 1,018.79 | 69.94 | 66.56 | 381.42 |
+| With overlapping sums | 1,031.13 | 70.33 | 66.76 | 383.42 |
+
+All 18 prompts took less time. Generation took less time on 14 of 18 requests. The two runs
+together saved 0.90 seconds of prompt time and 0.12 seconds of generation time. Small differences
+in generation speed can result from timing variation. A third run of the new code gave 1,028.32,
+70.13, 66.77 and 384.85 tokens per second respectively.
+
+All 6,912 generated token numbers from the three runs matched the installed 0.8.14 program. A
+separate test compared the checksum of all 2,288,517,120 bytes of prediction scores with direct
+generation. The checksums matched. The 384 tokens in a separate sampling run also matched the
+installed version (temperature 1, top-p 0.95, top-k 20, seed 7).
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.
