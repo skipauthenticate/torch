@@ -108,13 +108,21 @@ TORCH_DUMP_STAGES=router,...` writes the named stages' values per position and l
   stream:40960 --draft-vocab VOCAB` picks one RMS per stream and a 40,960-row head subset; `bench/draft_acceptance.py
   vocab` writes VOCAB.
 - `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7).
-  `--spec-policy fixed|adaptive|adaptive-stop` chooses how many a window verifies (default adaptive-stop).
+  `--spec-policy fixed|adaptive|adaptive-stop|adaptive-tight` chooses how many a window verifies (default adaptive-stop).
+  With `--quiet`, exact prefill and greedy selection, adaptive policies can also check a longer copy from the prompt.
+  The draft limit applies to model predictions. Torch checks every copied position with the full model.
+  A request that needs raw prediction scores keeps the short windows.
 - `--swap N` makes up to N missed experts resident after each window, and `--swap-prompt M` caps it during the
   prompt (M4 runs `--spec 5 --swap 32 --swap-prompt 0`).
 - `--check-draft-kv` decodes the history again after a speculative run and requires the draft layer's K/V to match,
   bit for bit.
 - `--draft-depth D --acceptance-report FILE` measures the draft layer's acceptance per depth, one token at a time.
 - The generated ids are the same with and without `--draft`, `--spec` and `--swap`; only speed changes.
+
+To check the Qwen4 draft cache on the Jetson, run
+`build/tests/batch_test draft-chunk MODEL 8192 DRAFT PROMPT.tokens`. Use the Q8_0 draft file and
+at least 4,096 input tokens. The test compares the keys and values with one-position passes.
+It checks both ways to normalize the hidden states and a chunk that is too short for the large pass.
 
 ### Benchmarks
 

@@ -682,6 +682,44 @@ __device__ __forceinline__ void q8_rows_columns(const uint8_t* const (&rows)[kRo
             out[i][c] = (mask >> c & 1) != 0 ? row_sum<kLanes>(acc[i][c]) : 0.0f;
 }
 
+// Qwen4's Q8_0 rows of 2,048 or 4,096 values have two or four units per lane.
+// Keep the inputs as BlockQ8 until use. Each warp decodes two weight rows,
+// then applies the same activation to both. The units of a lane and
+// the final warp sum follow gemv_q8_direct_kernel's order.
+template <int units, int kColumns>
+__global__ void q8_pair_kernel(ColumnsArgs a) {
+    constexpr int bytes = units * 34;
+    constexpr int words = kColumns * units * sizeof(BlockQ8) / sizeof(uint32_t);
+    __shared__ uint32_t staged[words];
+    for (int i = threadIdx.x; i < words; i += kThreads)
+        staged[i] = reinterpret_cast<const uint32_t*>(a.x)[i];
+    __syncthreads();
+    const auto* x = reinterpret_cast<const BlockQ8*>(staged);
+    const int lane = threadIdx.x % kWarp, row = (blockIdx.x * kRowsPerBlock + threadIdx.x / kWarp) * 2;
+    const uint8_t* base = a.w + int64_t{row} * bytes;
+    float acc[2][kColumns]{};
+#pragma unroll
+    for (int j = 0; j < units / kWarp; ++j) {
+        const int u = lane + j * kWarp;
+        const Unit first = decode_unit<Type::Q8_0>(base, u, nullptr);
+        const Unit second = decode_unit<Type::Q8_0>(base + bytes, u, nullptr);
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+            const Act v = act_of<Type::Q8_0>(x[c * units + u]);
+            acc[0][c] += apply_unit<Type::Q8_0>(first, v);
+            acc[1][c] += apply_unit<Type::Q8_0>(second, v);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < kColumns; ++c)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float v = warp_sum(acc[i][c]);
+            if (lane == 0)
+                a.y[int64_t{c} * a.rows + row + i] = v;
+        }
+}
+
 // Rows of at least 32 units on kLanes lanes (gemv_q8_kernel's placement). A lane group takes kRowsPerGroup rows that
 // share each unit's activations: one read of a column's activation block serves both rows, which halves the shared
 // memory reads that bound the kernel at 3 and 4 columns (Q6_K 2560x6144 at 4 columns: 135 us with one row, see
@@ -1084,8 +1122,17 @@ struct MoeGateUpArgs {
 // against 94.1 us at one column). For each column c that routed the row's expert (every column for the shared rows),
 // lane l sums units l and l + 32 (canonical lane l) and warp_sum adds the lanes: the routed rows as gemv_q8_kernel's 16
 // lanes do, the shared ones as gemv_q8_group_kernel's.
-template <int kCols, Type TR>  // the window's columns, rounded up as with_moe_columns does; the routed format
+template <int kCols, Type TR, bool kQwen4 = false>
 __global__ void __launch_bounds__(kThreads, 2) moe_gate_up_kernel(MoeGateUpArgs a) {
+    // The host checks the Qwen4 dimensions. Constant strides let the compiler unroll the tile loads
+    // and both 32-unit passes without changing the order of the floating-point sums.
+    if constexpr (kQwen4) {
+        a.rows = a.shared_rows = 512;
+        a.k = 8;
+        a.units = 2048 / 32;
+        a.row_bytes = 2048 / 256 * 210;
+        a.shared_row_bytes = 2048 / 32 * 34;
+    }
     extern __shared__ uint4 shared[];
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
@@ -1182,8 +1229,18 @@ struct MoeDownArgs {
 // gemv_q8_direct_kernel (shared) do. The products wait in shared memory (row i's route (c, r) at c * k + r, the shared
 // expert's after the routes) for the combine, which sums each column's in its rank order, as moe_combine_kernel does.
 // The block first quantizes the shared expert's h and stages every activation block.
-template <int kCols, Type TR>  // the window's columns, rounded up as with_moe_columns does; the routed format
+// kCols is the exact window size for Qwen4 and an upper bound for other shapes.
+template <int kCols, Type TR, bool kQwen4 = false>
 __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDownArgs a) {
+    if constexpr (kQwen4) {
+        // Keep the activation and output strides constant, including windows of 3, 5, 6 and 7.
+        a.window = kCols;
+        a.rows = 2048;
+        a.k = 8;
+        a.units = a.shared_units = 512 / 32;
+        a.row_bytes = 512 / 256 * 210;
+        a.shared_row_bytes = 512 / 32 * 34;
+    }
     extern __shared__ uint4 shared[];
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
@@ -1805,6 +1862,27 @@ void allow_shared(K kernel, size_t bytes, size_t static_bytes = 0) {
 // Every format stages its columns' activations, Q4_K, Q5_K and Q8_0 too: their unstaged one-column kernel, which
 // converts each column's activations per unit, took Q5_K 2560x6144 at 8 columns 886 us against 652 staged.
 void launch_q8_columns(Type type, const ColumnsArgs& a, cudaStream_t stream) {
+    // Full blocks of 16 rows only. The Qwen4 state and attention output matrices
+    // have 2,048 rows of 128 units. Large vocabulary matrices of 64 units showed
+    // little benefit at five and six columns.
+    if (type == Type::Q8_0 && a.columns >= 2 && a.columns <= 8 &&
+        reinterpret_cast<uintptr_t>(a.x) % alignof(uint32_t) == 0) {
+        if (a.units == 128 && a.rows == 2048) {
+            static void (*const pair[])(ColumnsArgs) = {
+                q8_pair_kernel<128, 2>, q8_pair_kernel<128, 3>, q8_pair_kernel<128, 4>, q8_pair_kernel<128, 5>,
+                q8_pair_kernel<128, 6>, q8_pair_kernel<128, 7>, q8_pair_kernel<128, 8>};
+            pair[a.columns - 2]<<<a.rows / (2 * kRowsPerBlock), kThreads, 0, stream>>>(a);
+            return;
+        }
+        if (a.units == 64 && a.rows >= 256 && a.rows % (2 * kRowsPerBlock) == 0 && a.columns >= 3 &&
+            (a.rows <= 12288 || a.columns < 5 || a.columns > 6)) {
+            static void (*const pair[])(ColumnsArgs) = {q8_pair_kernel<64, 3>, q8_pair_kernel<64, 4>,
+                                                        q8_pair_kernel<64, 5>, q8_pair_kernel<64, 6>,
+                                                        q8_pair_kernel<64, 7>, q8_pair_kernel<64, 8>};
+            pair[a.columns - 3]<<<a.rows / (2 * kRowsPerBlock), kThreads, 0, stream>>>(a);
+            return;
+        }
+    }
     launch_q8_type(type, [&]<Type T>() {
         if (a.units < kWarp) {
             // runs of 8 rows keep each column's unit sums in registers: four columns a pass
@@ -2232,11 +2310,14 @@ void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* 
                           shared_h};
     const size_t bytes = size_t{kThreads / kWarp} * kTileBytes + sizeof(Act) * window * (cols / 32);
     const int items = slots * rows + shared_rows;  // at most: the unique experts are counted on the GPU
-    with_moe(window, routed, [&]<int C, Type TR>() {
-        allow_shared(moe_gate_up_kernel<C, TR>, bytes);
-        moe_gate_up_kernel<C, TR>
-            <<<std::min(blocks_for(items, kThreads / kWarp), resident_blocks(2)), kThreads, bytes, stream>>>(a);
-    });
+    const auto launch = [&](auto kernel) {
+        allow_shared(kernel, bytes);
+        kernel<<<std::min(blocks_for(items, kThreads / kWarp), resident_blocks(2)), kThreads, bytes, stream>>>(a);
+    };
+    if (routed == Type::Q6_K && cols == 2048 && rows == 512 && shared_rows == 512 && k == 8)
+        with_moe_columns(window, [&]<int C>() { launch(moe_gate_up_kernel<C, Type::Q6_K, true>); });
+    else
+        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_gate_up_kernel<C, TR>); });
 }
 
 void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
@@ -2278,11 +2359,21 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
         return;
     }
     const size_t bytes = moe_down_shared_bytes(k, cols, shared_cols, window);
-    with_moe(window, routed, [&]<int C, Type TR>() {
-        allow_shared(moe_down_kernel<C, TR>, bytes);
-        moe_down_kernel<C, TR>
-            <<<blocks_for(rows, kMoeDownWarps * kMoeDownRows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
-    });
+    const auto launch = [&](auto kernel) {
+        allow_shared(kernel, bytes);
+        kernel<<<blocks_for(rows, kMoeDownWarps * kMoeDownRows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
+    };
+    if (routed == Type::Q6_K && shared_type == Type::Q8_0 && rows == 2048 && cols == 512 && shared_cols == 512 &&
+        k == 8 && window >= 1 && window <= 8) {
+        // Rounding up the width would change the offsets in shared memory.
+        static void (*const exact[])(MoeDownArgs) = {
+            moe_down_kernel<1, Type::Q6_K, true>, moe_down_kernel<2, Type::Q6_K, true>,
+            moe_down_kernel<3, Type::Q6_K, true>, moe_down_kernel<4, Type::Q6_K, true>,
+            moe_down_kernel<5, Type::Q6_K, true>, moe_down_kernel<6, Type::Q6_K, true>,
+            moe_down_kernel<7, Type::Q6_K, true>, moe_down_kernel<8, Type::Q6_K, true>};
+        launch(exact[window - 1]);
+    } else
+        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_down_kernel<C, TR>); });
 }
 
 namespace {

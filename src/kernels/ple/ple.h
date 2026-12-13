@@ -13,6 +13,11 @@
 
 namespace torch::kernels {
 
+// Expand the normalized key and the value of each distinct embedding
+// to the positions that used it. The query and the gate are still per position.
+void ple_expand(const float* key, const float* value, const int32_t* index, float* keys, float* values, int n, int hc,
+                int columns, cudaStream_t stream);
+
 // Per stream s: v = (sum_i key_n[s * n + i] * query[s * n + i]) * (1.0f / sqrtf(n));
 // gate[s] = sigmoid(sign(v) * sqrtf(fmaxf(fabsf(v), 1e-6f))), with sign(0) = 0. The sum runs in a fixed block order.
 void ple_gate(const float* key_n, const float* query, float* gate, int n, int hc, cudaStream_t stream, int columns = 1);

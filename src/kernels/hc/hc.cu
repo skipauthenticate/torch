@@ -1,4 +1,7 @@
+#include <type_traits>
+
 #include "kernels/common.cuh"
+#include "kernels/gemm/gemm.h"
 #include "kernels/gemv/q8.cuh"
 #include "kernels/hc/hc.h"
 
@@ -6,6 +9,28 @@ namespace torch::kernels {
 namespace {
 
 constexpr int kThreads = 256;
+
+__global__ void expand_initial_kernel(const float* embedding, const int32_t* index, const float* packed, int distinct,
+                                      float* full, float* residual, float* qkv, float* z, float* beta, float* alpha,
+                                      float* inject) {
+    const int64_t t = blockIdx.y, u = index[t];
+    const int j = blockIdx.x * kThreads + threadIdx.x;
+    if (j < 8192) {
+        const float x = embedding[u * 2048 + j % 2048];
+        residual[t * 8192 + j] = x;
+        if (j < 2048)
+            full[t * 2048 + j] = x;
+        qkv[t * 8192 + j] = packed[u * 8192 + j];
+        if (j < 4096)
+            z[t * 4096 + j] = packed[int64_t{distinct} * 8192 + u * 4096 + j];
+        if (j < 32) {
+            beta[t * 32 + j] = packed[int64_t{distinct} * 12288 + u * 32 + j];
+            alpha[t * 32 + j] = packed[int64_t{distinct} * 12320 + u * 32 + j];
+        }
+        if (j < 4)
+            inject[t * 4 + j] = packed[int64_t{distinct} * 12352 + u * 4 + j];
+    }
+}
 
 // Every kernel here takes a window's columns in blockIdx.y; a column's pointers are offset by its column-major size
 // (common layout of kernels/hc/hc.h), and its threads do exactly what a one-column launch does.
@@ -53,12 +78,19 @@ constexpr int kMaxPerThread = 16;  // n <= 4,096
 // thread loads all its elements and their weights before it sums them, in the same order, so its loads are in flight
 // together instead of one after another (behind the xn stores each weight load would wait a round trip: 7.7 against
 // 3.4 us at one column). With q8, warp w's values j are xn's block (base + 256 j) / 32 + w, quantized 8 at a time.
-template <int kPer>
+template <int kPer, class Output>
 __global__ void __launch_bounds__(kNormThreads)
     hc_combine_norm_kernel(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
-                           float eps, BlockQ8* q8, float* scales) {
+                           float eps, Output q8, float* scales) {
+    constexpr bool packed = std::is_same_v<Output, Q8Columns>;
+    if constexpr (packed) {
+        n = 2048;
+        hc = 4;
+    }
     const int64_t t = blockIdx.y;
-    res += t * hc * n, xn += t * hc * n, out += t * n, inject += t * hc;
+    res += t * hc * n, out += t * n, inject += t * hc;
+    if constexpr (!packed)
+        xn += t * hc * n;
     const int64_t base = int64_t{blockIdx.x} * n;  // the stream, in the column and in the weight
     const float g = 2.0f * sigmoid(inject[blockIdx.x] * (1.0f / static_cast<float>(hc)));
     float v[kPer], wv[kPer];
@@ -87,13 +119,26 @@ __global__ void __launch_bounds__(kNormThreads)
         const int i = threadIdx.x + j * kNormThreads;
         if (i < n) {
             y[j] = v[j] * scale * wv[j];
-            if (scales == nullptr)
+            if (!packed && scales == nullptr)
                 xn[base + i] = y[j];
         }
     }
     if (scales != nullptr && threadIdx.x == 0)
         scales[t * hc + blockIdx.x] = scale;
-    if (q8 != nullptr) {  // whole warps (n % 32 == 0): this warp's values j < its count
+    if constexpr (packed) {
+        // q8_to_columns interleaves the low and high four words of each quantized block.
+        const int warp = threadIdx.x / kWarp;
+        quantize_q8_values<8, 0>(y, 8, [&](int j, int lane, int8_t q, uint16_t d, int16_t sum) {
+            const int64_t unit = base / kWarp + warp + j * (kNormThreads / kWarp);
+            const int64_t at = unit * q8.stride + t;
+            const int word = lane / 4;
+            q8.q[at * 32 + 4 * (word < 4 ? 2 * word : 2 * word - 7) + lane % 4] = static_cast<uint8_t>(q);
+            if (lane == 0) {
+                q8.d[at] = f16_to_f32(d);
+                q8.sum[at] = sum;
+            }
+        });
+    } else if (q8 != nullptr) {  // whole warps (n % 32 == 0): this warp's values j < its count
         const int first = static_cast<int>(threadIdx.x) / kWarp * kWarp;
         const int count = (n - first + kNormThreads - 1) / kNormThreads;
         BlockQ8* const out = q8 + (t * hc * n + base + first) / 32;
@@ -126,9 +171,16 @@ void hc_collapse(const float* xn, const float* gate, float* mixed, BlockQ8* q8, 
     hc_collapse_kernel<<<dim3(blocks_for(n, kThreads), columns), kThreads, 0, stream>>>(xn, gate, mixed, q8, n, hc);
 }
 
+void hc_combine_norm_columns(float* res, const float* out, const float* inject, const float* w, float eps,
+                             const Q8Columns& columns, float* scales, cudaStream_t stream) {
+    hc_combine_norm_kernel<8, Q8Columns><<<dim3(4, columns.columns), kNormThreads, 0, stream>>>(
+        res, out, inject, w, nullptr, 2048, 4, eps, columns, scales);
+}
+
 void hc_combine_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int n, int hc,
                      float eps, cudaStream_t stream, int columns, BlockQ8* q8, float* scales) {
-    const auto kernel = n <= 8 * kNormThreads ? hc_combine_norm_kernel<8> : hc_combine_norm_kernel<kMaxPerThread>;
+    const auto kernel =
+        n <= 8 * kNormThreads ? hc_combine_norm_kernel<8, BlockQ8*> : hc_combine_norm_kernel<kMaxPerThread, BlockQ8*>;
     kernel<<<dim3(hc, columns), kNormThreads, 0, stream>>>(res, out, inject, w, xn, n, hc, eps, q8, scales);
 }
 
@@ -138,6 +190,13 @@ void hc_combine(float* res, const float* out, const float* inject, int n, int hc
 
 void hc_broadcast(const float* x, float* res, int n, int hc, cudaStream_t stream, int columns) {
     hc_broadcast_kernel<<<dim3(blocks_for(n, kThreads), columns), kThreads, 0, stream>>>(x, res, n, hc);
+}
+
+void expand_initial(const float* embedding, const int32_t* index, const float* packed, int distinct, int columns,
+                    float* full, float* residual, float* qkv, float* z, float* beta, float* alpha, float* inject,
+                    cudaStream_t stream) {
+    expand_initial_kernel<<<dim3(8192 / kThreads, columns), kThreads, 0, stream>>>(
+        embedding, index, packed, distinct, full, residual, qkv, z, beta, alpha, inject);
 }
 
 }  // namespace torch::kernels

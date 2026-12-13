@@ -82,14 +82,19 @@ __device__ __forceinline__ void copy_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(kPending));
 }
 
-// Word j (values 4j..4j+3) of sub-block s of the Q6_K block at b (2-byte aligned), as q - 32 in int8 bytes: the
-// formula's -32 * sum16 folds into the exact sum.
-__device__ __forceinline__ uint32_t q6k_word(const uint8_t* b, int s, int j) {
+// Four six-bit values in separate bytes, from a two-byte-aligned block.
+__device__ __forceinline__ uint32_t q6k_unsigned(const uint8_t* b, int s, int j) {
     const int n = s / 4, k = s % 4;
     const uint32_t low = load_u32_a2(b + 64 * n + 32 * (k % 2) + 4 * j) >> 4 * (k / 2) & 0x0f0f0f0fu;
     const uint32_t high = (load_u32_a2(b + 128 + 32 * n + 4 * j) >> 2 * k & 0x03030303u) << 4;
-    const uint32_t x = (low | high) ^ 0x20202020u;  // q - 32 where q >= 32; q + 32 where q < 32
-    return x | (x & 0x20202020u) * 6;               // ... then bits 6 and 7 set: q - 32 as int8
+    return low | high;
+}
+
+// Word j (values 4j..4j+3) of sub-block s of the Q6_K block at b (2-byte aligned), as q - 32 in int8 bytes: the
+// formula's -32 * sum16 folds into the exact sum.
+__device__ __forceinline__ uint32_t q6k_word(const uint8_t* b, int s, int j) {
+    const uint32_t x = q6k_unsigned(b, s, j) ^ 0x20202020u;  // q - 32 where q >= 32; q + 32 where q < 32
+    return x | (x & 0x20202020u) * 6;                        // ... then bits 6 and 7 set: q - 32 as int8
 }
 
 // Per format: units and bytes of a block; whether each 16-value half has a sum of its own (Q6_K) and whether the
@@ -593,6 +598,87 @@ void launch_gemm(const GemmArgs& a, cudaStream_t stream) {
     run_gemm<T, 512>(a, base + kRing, sms, stream);
 }
 
+// Qwen4's gate, up and down products for small buckets. Each block fetches 16 rows in their original
+// six-bit layout. A warp decodes only its own units directly from those rows. For few
+// slots this costs less than staging the decoded matrix and a ring of activations.
+// Each pass uses eight slots, including the bucket's padding on the last pass.
+template <bool kDown>
+__global__ void __launch_bounds__(256, 3) gemm_q6_small_kernel(GemmArgs a) {
+    using F = Fmt<Type::Q6_K>;
+    // Add 96 to each six-bit value (159 at most, so no carry into the next byte).
+    // Flipping each sign bit then gives the signed byte for q - 32.
+    const auto word = [](const uint8_t* p, int s, int j) {
+        return (q6k_unsigned(p, s, j) + 0x60606060u) ^ 0x80808080u;
+    };
+    constexpr int kRows = kDown ? 2048 : 512, kBlocks = kDown ? 2 : 8;
+    constexpr int kTiles = kRows / 16, kPitch = kBlocks * F::kBytes;
+    __shared__ __align__(16) uint8_t raw[16 * kPitch + 16];  // 16 rows, plus space for the initial offset
+    __shared__ __align__(8) float node[8][16][8 + 6];
+    const int tid = threadIdx.x, lane = tid % kWarp, g = lane / 4, t = lane % 4, ls = tid / kWarp;
+    const int items = *a.buckets.n_list * kTiles;
+    for (int item = blockIdx.x; item < items; item += gridDim.x) {
+        const int e = a.buckets.list[item / kTiles], count = a.buckets.counts[e];
+        if (!count)
+            continue;
+        const int row = item % kTiles * 16, first = a.buckets.first[e];
+        const auto* src = a.table[e] + row * kPitch;
+        const int offset = static_cast<int>(reinterpret_cast<uintptr_t>(src) & 15);
+#pragma unroll
+        for (int i = tid; i < kPitch; i += 256)
+            if (i || !offset)
+                copy16(raw + 16 * i, src + (16 * i - offset));
+        if (offset && tid < 8) {
+            // Copy the two partial lines without reading outside the row tile.
+            const int at = 2 * tid + (2 * tid < offset ? 16 * kPitch : 0);
+            *reinterpret_cast<uint16_t*>(raw + at) = load_u16(src + (at - offset));
+        }
+        copy_commit();
+        copy_wait<0>();
+        __syncthreads();
+        const uint8_t* bytes = raw + offset;
+        for (int c = first; c < first + count; c += 8) {
+            // Warp ls computes lanes ls, ls + 8, ls + 16 and ls + 24 of each output.
+            // Gate and up lanes visit their two units in order. Down has only 16 units,
+            // one each for lanes 0 to 15, so the remaining lanes contribute zero.
+            float s[4][4] = {};
+#pragma unroll
+            for (int b = 0; b < kBlocks; ++b) {
+                const int u = 8 * b + ls;
+                const uint8_t* ra = bytes + g * kPitch + b * F::kBytes;
+                const uint8_t* rb = ra + 8 * kPitch;
+                const uint4 f = make_uint4(word(ra, ls, t), word(rb, ls, t), word(ra, ls, t + 4), word(rb, ls, t + 4));
+                const uint4 rc = F::record(ra, rb, ls);
+                const int base = u * a.x.stride + c;
+                const uint2 xb = *reinterpret_cast<const uint2*>(a.x.q + (base + g) * 32 + 8 * t);
+                const float2 dx = *reinterpret_cast<const float2*>(a.x.d + base + 2 * t);
+                int h0[4], h1[4];
+                mma16(h0, f.x, f.y, xb.x);
+                mma16(h1, f.z, f.w, xb.y);
+#pragma unroll
+                for (int p = 0; p < 4; ++p)
+                    s[p][b % 4] += F::value(rc, p / 2, h0[p], h1[p], p % 2 ? dx.y : dx.x, 0);
+            }
+            const auto pair = [&](int p) { return (s[p][0] + s[p][2]) + (s[p][1] + s[p][3]); };
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                *reinterpret_cast<float2*>(&node[ls][g + 8 * h][2 * t]) = make_float2(pair(2 * h), pair(2 * h + 1));
+            __syncthreads();
+            const int r = tid % 16, j = tid / 16;
+            if (tid < 128 && c + j < first + count) {
+                float v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    v[k] = node[k][r][j];
+                const int out = kDown ? a.index[c + j] : c + j;
+                if (out >= 0)
+                    a.y[int64_t{out} * kRows + row + r] =
+                        ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // ---- K <= 640 (the experts' down projections, the shared expert's down): a warp runs an output's whole tree ----
 //
 // With at most 20 units, every canonical lane holds at most one unit: a lane's sum is that unit's value, and an output
@@ -983,12 +1069,12 @@ bool launch_short(const GemmArgs& a, cudaStream_t stream) {
 // 16 cg + 15 of each pass (2 x 2 mma tiles, 16 outputs a thread) and runs each output's whole canonical order in
 // registers, as gemm_short_kernel does: canonical lanes in the butterfly's depth-first order (bitrev5), each lane's
 // units summed in order from 0 with the one-column kernel's expression, each finished lane folded into the tree at
-// once (5 pending nodes and the lane's sum at most). The warps of a column group (two on different schedulers for
-// 64-row items, one for 32) share a ring of 4 stages of a unit each, met by a named barrier; a stage's slot is refilled
-// once its products are issued, before their F32 work, so that work covers the barrier and the next loads. Rows of
-// 128 or 256 units run as two halves of the canonical lanes, each with its units resident in turn: the even lanes (the
-// butterfly's first 16 in depth-first order, units 0, 2, 4, ...), whose subtree waits in y, then the odd lanes, whose
-// subtree meets it as the butterfly's last add.
+// once (5 pending nodes and the lane's sum at most). The two warps in a column group for 64-row items share a ring of 4
+// stages of a unit each, met by a named barrier; a stage's slot is refilled once its products are issued, before their
+// F32 work, so that work covers the barrier and the next loads. Rows of 128 or 256 units run as two halves of the
+// canonical lanes, each with its units resident in turn: the even lanes (the butterfly's first 16 in depth-first order,
+// units 0, 2, 4, ...), whose subtree waits in y, then the odd lanes, whose subtree meets it as the butterfly's last
+// add.
 constexpr int kWideThreads = 256, kWideSlot = 576;  // a slot: one unit of 16 columns, q (512 B), then d (64 B)
 constexpr int kWideStages = 4;                      // stages in a column group's ring
 constexpr int kWideFrag = 4096 * 32, kWideScale = 4096 * 4, kWideRing = 8 * kWideStages * kWideSlot;
@@ -1004,6 +1090,9 @@ struct Wide {
 template <int kU>
 __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) {
     using W = Wide<kU>;
+    // For the 8,192-value mixer rows one warp uses each activation tile.
+    // It can load that tile directly. The narrower rows still share the ring.
+    constexpr bool direct = kU == 256;
     constexpr int kHalves = W::kHalves, kRes = W::kRes, kRows = W::kRows, kRG = W::kRG, kPass = W::kPass;
     constexpr int kP = kU / 32, kGroups = 4 / kHalves;  // kP: units a canonical lane
     using F = Fmt<Type::Q8_0>;
@@ -1015,8 +1104,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
     const int rg = warp % kRG, cg = warp / kRG;
     // Step k of a pass (half k / kRes's step k % kRes) is canonical lane bitrev5(k / kP)'s unit k % kP: its offset.
-    for (int k = threadIdx.x; k < kU; k += kWideThreads)
-        table[k] = ((__brev(static_cast<unsigned>(k / kP)) >> 27) + 32 * (k % kP)) * static_cast<uint32_t>(a.x.stride);
+    if constexpr (!direct)
+        for (int k = threadIdx.x; k < kU; k += kWideThreads)
+            table[k] =
+                ((__brev(static_cast<unsigned>(k / kP)) >> 27) + 32 * (k % kP)) * static_cast<uint32_t>(a.x.stride);
     const int row_items = (a.rows + kRows - 1) / kRows;
     const int items = row_items * ((a.x.columns + a.range - 1) / a.range);
     // a run's offset in its 16-byte line: the same for every run (rows and runs are multiples of 16 bytes)
@@ -1078,11 +1169,13 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                 copy16_if(slot + 512 + 16 * t, db + cell, T < steps && lane < 4);
                 copy_commit();
             };
+            if constexpr (!direct) {
 #pragma unroll
-            for (int S = 0; S < kWideStages; ++S)
-                issue(S);
-            copy_wait<kWideStages - 1>();
-            sync_group();
+                for (int S = 0; S < kWideStages; ++S)
+                    issue(S);
+                copy_wait<kWideStages - 1>();
+                sync_group();
+            }
             for (int pass = 0; pass < passes; ++pass) {
                 const int col0 = first + pass * kPass;
                 const auto out_at = [&](int o) {  // y's index of output o of this thread (-1: past the rows or columns)
@@ -1123,8 +1216,17 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                             float2 dx[2];
 #pragma unroll
                             for (int n = 0; n < 2; ++n) {
-                                xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
-                                dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
+                                if constexpr (direct) {
+                                    // Padding fills groups of 64 columns. A whole group past the last
+                                    // column can read the first group. Its results are never written.
+                                    const int start = col0 + 16 * cg < last ? col0 + 16 * cg : first;
+                                    const int64_t cell = int64_t{du * kHalves + lo} * a.x.stride + start + 8 * n;
+                                    xb[n] = *reinterpret_cast<const uint2*>(a.x.q + (cell + g) * 32 + 8 * t);
+                                    dx[n] = *reinterpret_cast<const float2*>(a.x.d + cell + 2 * t);
+                                } else {
+                                    xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
+                                    dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
+                                }
                             }
                             int sum[2][2][4];
 #pragma unroll
@@ -1132,7 +1234,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
 #pragma unroll
                                 for (int n = 0; n < 2; ++n)
                                     mma32(sum[mm][n], mm == 0 ? a0 : a1, xb[n]);
-                            if (step % kRG == kRG - 1) {  // the stage is read: wait for the next one
+                            if (!direct && step % kRG == kRG - 1) {  // the stage is read: wait for the next one
                                 copy_wait<kWideStages - 2>();
                                 sync_group();
                                 issue(pass * (kRes / kRG) + (gl * 8 * kP + step) / kRG + kWideStages);
@@ -1172,7 +1274,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
                         a.y[at] = kHalves == 2 && h == 0 ? node[4][o / 4][o % 4] : s[o / 4][o % 4];
                 }
             }
-            copy_wait<0>();
+            if constexpr (!direct)
+                copy_wait<0>();
         }
     }
 }
@@ -2657,16 +2760,28 @@ bool gemm_q8_experts_supports(Type type) {
 }
 
 void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets& b, int n_expert, int rows, int cols,
-                     const Q8Columns& x, const int32_t* index, float* y, cudaStream_t stream) {
+                     const Q8Columns& x, const int32_t* index, float* y, cudaStream_t stream, int active) {
     const TypeInfo& info = *type_info(static_cast<uint32_t>(type));
     if (!gemm_q8_experts_supports(type) || rows % 16 != 0 || cols % static_cast<int>(info.block_elements) != 0 ||
         x.units != cols / 32 || x.columns < b.slots)
         throw Error(
             "gemm_q8_experts takes IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K or Q8_0 experts (a "
             "multiple of 16 rows of whole blocks) and their buckets' slots.");
-    (void)n_expert;
     const auto row = static_cast<int64_t>(row_bytes(info, static_cast<uint64_t>(cols)));
     const GemmArgs a{nullptr, rows, cols / 32, row, x, 64, y, table, b, index};
+    // Use the small kernel only when the host already has the route counts. Larger
+    // buckets amortize gemm_kernel's full decode over more columns.
+    if (type == Type::Q6_K && active > 0) {
+        const int routes = b.slots - expert_slots(n_expert, 0);
+        if (rows == 512 && cols == 2048 && !index && routes <= 2048 && routes <= 20 * active) {
+            gemm_q6_small_kernel<false><<<2048, 256, 0, stream>>>(a);
+            return;
+        }
+        if (rows == 2048 && cols == 512 && index && routes <= 512 && routes <= 8 * active) {
+            gemm_q6_small_kernel<true><<<2048, 256, 0, stream>>>(a);
+            return;
+        }
+    }
     switch (type) {
         case Type::IQ2_S:
             return launch_gemm<Type::IQ2_S>(a, stream);

@@ -14,6 +14,10 @@ foreach(name budget ple_rows window_policy swaps tokenizer_export prefix_index c
   add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
 
+add_executable(ple_stream_test unit/ple_stream_test.cpp)
+target_link_libraries(ple_stream_test PRIVATE torch_core)
+add_test(NAME ple_stream COMMAND ple_stream_test ${CMAKE_CURRENT_BINARY_DIR})
+
 add_executable(placement_test unit/placement_test.cpp)
 target_link_libraries(placement_test PRIVATE torch_core)
 add_test(NAME placement COMMAND placement_test ${CMAKE_CURRENT_BINARY_DIR})
@@ -41,7 +45,7 @@ add_test(NAME inspect_header_only
          COMMAND sh -c "head -c 600 \"$0\" > \"$1\" && \"$2\" inspect --header-only \"$1\" && ! \"$2\" inspect \"$1\""
                  ${fixtures}/tiny.gguf ${cut} $<TARGET_FILE:torch>)
 
-set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
+set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
 
 if(TORCH_FUZZ)
   add_executable(gguf_fuzz fuzz/gguf_fuzz.cpp)
@@ -58,7 +62,7 @@ target_compile_options(torch_engine_stub PRIVATE -Wall -Wextra $<$<BOOL:${TORCH_
 
 # GPU kernels against their CPU references (synthetic data; the Orin only).
 if(TORCH_CUDA)
-  foreach(name gemv gemm norm hc deltanet attention moe ple argmax gate sample indexer vision)
+  foreach(name gemv gemm norm hc expand deltanet attention moe ple argmax bounded_argmax gate sample indexer vision)
     add_executable(${name}_test parity/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE torch_engine)
     add_test(NAME ${name} COMMAND ${name}_test)
@@ -75,6 +79,8 @@ if(TORCH_CUDA)
 
   add_executable(copy_window_test model/copy_window_test.cpp)
   target_link_libraries(copy_window_test PRIVATE torch_engine)
+  add_executable(repeat_prefill_test model/repeat_prefill_test.cpp)
+  target_link_libraries(repeat_prefill_test PRIVATE torch_engine)
   add_executable(batch_test model/batch_test.cpp)
   target_link_libraries(batch_test PRIVATE torch_engine Threads::Threads)
 

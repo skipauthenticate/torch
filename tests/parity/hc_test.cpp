@@ -1,10 +1,12 @@
 // Parity of the hyper-connection kernels (src/kernels/hc) with a scalar double reference at the model's sizes.
 #include "kernels/hc/hc.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "../unit/check.h"
 #include "device.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/gemv/gemv.h"
 #include "kernels/norm/norm.h"
 #include "reference.h"
@@ -144,6 +146,30 @@ void check_columns() {
     std::printf("%-40s %s\n", "5 columns = 5 one-column launches", same ? "ok" : "FAIL");
 }
 
+// Qwen4 prompt mixer. Initialize the padding to the same sentinel to catch writes past the last column.
+void check_packed_columns(int columns) {
+    constexpr int n = 2048, units = n * kHc / 32;
+    constexpr float eps = 1e-6f;
+    auto res = test::random_floats(columns * n * kHc, -3, 3, 117);
+    auto out = test::random_floats(columns * n, -1, 1, 118);
+    std::fill_n(res.begin(), n * kHc, 0.0f);
+    std::fill_n(out.begin(), n, 0.0f);
+    DeviceBuffer<float> a(res), b(res), y(out), inject(test::random_floats(columns * kHc, -2, 2, 119)),
+        w(test::random_floats(n * kHc, -1, 1, 120)), xn(res.size()), sa(columns * kHc), sb(columns * kHc);
+    DeviceBuffer<kernels::BlockQ8> q8(columns * units);
+    DeviceBuffer<uint8_t> expected(kernels::q8_columns_bytes(units, columns)), got(expected.bytes());
+    TORCH_CUDA_CHECK(cudaMemset(expected.get(), 0xcd, expected.bytes()));
+    TORCH_CUDA_CHECK(cudaMemset(got.get(), 0xcd, got.bytes()));
+    kernels::hc_combine_norm(a.get(), y.get(), inject.get(), w.get(), xn.get(), n, kHc, eps, nullptr, columns, q8.get(),
+                             sa.get());
+    kernels::q8_to_columns(q8.get(), kernels::q8_columns_at(expected.get(), units, columns), nullptr);
+    kernels::hc_combine_norm_columns(b.get(), y.get(), inject.get(), w.get(), eps,
+                                     kernels::q8_columns_at(got.get(), units, columns), sb.get(), nullptr);
+    CHECK(std::memcmp(a.download().data(), b.download().data(), a.bytes()) == 0);
+    CHECK(std::memcmp(sa.download().data(), sb.download().data(), sa.bytes()) == 0);
+    CHECK(expected.download() == got.download());
+}
+
 void check_broadcast() {
     const std::vector<float> x = test::random_floats(kN, -2, 2, 7);
     DeviceBuffer<float> dx(x), dres(static_cast<size_t>(kHc) * kN);
@@ -166,6 +192,9 @@ int main() {
         check_combine();
         check_combine_norm();
         check_columns();
+        check_packed_columns(64);
+        check_packed_columns(257);
+        check_packed_columns(4096);
         check_broadcast();
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {

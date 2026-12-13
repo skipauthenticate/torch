@@ -18,6 +18,7 @@
 #include "formats/dequant.h"
 #include "gguf/gguf.h"
 #include "kernels/attention/attention.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/gemv/gemv.h"
 #include "kernels/hc/hc.h"
 #include "kernels/moe/moe.h"
@@ -456,8 +457,8 @@ struct Draft::Impl {
     // The KV-only passes of slots 0 .. n - 1, from H = the trunk's columns 0 .. n - 1: the input, the attention mixer,
     // the K and V projections, then each slot's k-norm, RoPE and cache row at its position. Every matrix is read once
     // for all the slots by the multi-column kernels (each column bitwise its one-column launch; fc_hidden takes the
-    // slots' streams as columns, kMaxColumns a launch).
-    void kv_only_columns(int variant, int n) {
+    // slots' streams as columns). A contiguous group writes all its K/V rows in one launch.
+    void kv_only_columns(int variant, int n, bool contiguous = false) {
         const int E = cfg.n_embd, D = cfg.head_dim, HKV = cfg.n_head_kv, HCD = cfg.hc * E, KV = HKV * D;
         const DraftVariant& dv = variants[static_cast<size_t>(variant)];
         const Layer& L = w->layer;
@@ -468,11 +469,28 @@ struct Draft::Impl {
             kernels::rms_norm(x, HCD, w->hnorm, 0, nullptr, 0, b.n, HCD, HCD, 1, cfg.eps, stream, n);
         else
             kernels::rms_norm(x, E, w->hnorm, E, nullptr, 0, b.n, E, E, cfg.hc, cfg.eps, stream, n);
-        for (int c = 0; c < n * cfg.hc; c += kMaxColumns)
-            matvec(w->fc_hidden, b.n + static_cast<size_t>(c) * E, b.res + static_cast<size_t>(c) * E, false,
-                   std::min(kMaxColumns, n * cfg.hc - c));
+        // All streams of the eight prompt tokens use the same projection. The logits are idle here.
+        const Matrix& fc = w->fc_hidden;
+        if (contiguous && cfg.hc == 4 && E == 2048 && fc.type == Type::Q8_0 && fc.cols == E && fc.rows == E &&
+            kernels::q8_columns_bytes(E / 32, n * cfg.hc) <= sizeof(float) * static_cast<size_t>(cfg.n_vocab)) {
+            kernels::quantize_q8(b.n, int64_t{n} * HCD, b.q8, stream);
+            const auto inputs = kernels::q8_columns_at(b.logits, E / 32, n * cfg.hc);
+            kernels::q8_to_columns(b.q8, inputs, stream);
+            kernels::gemm_q8(fc.type, fc.data, E, E, inputs, b.res, stream);
+        } else {
+            for (int c = 0; c < n * cfg.hc; c += kMaxColumns)
+                matvec(fc, b.n + static_cast<size_t>(c) * E, b.res + static_cast<size_t>(c) * E, false,
+                       std::min(kMaxColumns, n * cfg.hc - c));
+        }
         mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, nullptr, b.e, b.zeros, n);
         products({{&L.wk, b.k}, {&L.wv, b.v}}, n);
+        if (contiguous) {
+            kernels::qk_norm_rope_store(nullptr, 0, nullptr, b.k, L.k_norm, b.v,
+                                        b.k_cache[static_cast<size_t>(variant)],
+                                        b.v_cache[static_cast<size_t>(variant)], 0, HKV, cfg.n_rot, b.pos,
+                                        cfg.rope_base, cfg.eps, n, stream, b.pos + kMaxColumns, trunk.mrope());
+            return;
+        }
         for (int c = 0; c < n; ++c)  // one launch a slot (no q heads), as its ring row may wrap to row 0
             kernels::qk_norm_rope_store(nullptr, 0, nullptr, b.k + static_cast<size_t>(c) * KV, L.k_norm,
                                         b.v + static_cast<size_t>(c) * KV, b.k_cache[static_cast<size_t>(variant)],
@@ -602,10 +620,14 @@ struct Draft::Impl {
         out.clear();
         for (int i = 0; i < n; ++i)
             set_slot(i, j.next[static_cast<size_t>(i)], t + i);
-        launch(extend_graph(variant, depth > 0, n), [&] {
+        // A graph always writes the same number of contiguous rows. Reserve the unused width-zero index
+        // for eight adjacent prompt rows. Keep the per-row graph for groups that wrap around the ring.
+        const int rows = ring_rows(context);
+        const bool contiguous = depth == 0 && n == kMaxColumns && t % rows + n <= rows;
+        launch(extend_graph(variant, depth > 0, contiguous ? 0 : n), [&] {
             upload(n);
             if (const int kv = depth > 0 ? n - 1 : n; kv > 0)
-                kv_only_columns(variant, kv);
+                kv_only_columns(variant, kv, contiguous);
             if (depth > 0)
                 full(variant, trunk.residual(n - 1), n - 1);
         });
@@ -835,6 +857,21 @@ Draft::Draft(const Model& trunk, const std::filesystem::path& file, std::vector<
 Draft::Draft(const Draft& first, const Model& trunk) : impl_(std::make_unique<Impl>(*first.impl_, trunk)) {}
 
 Draft::~Draft() = default;
+
+int Draft::prefill(int variant, int position, int columns) {
+    // Use whole tiles. Do not cross the end of the first ring or overwrite the row that
+    // needs the next chunk's first token. A checkpoint may also need that row intact.
+    const int n = (columns - 1) / 64 * 64;
+    if (n < 256 || position < 0 || position > ring_rows(impl_->context) - n)
+        return 0;
+    const size_t v = static_cast<size_t>(variant);
+    if (v >= impl_->variants.size())
+        throw Error("Ask for an existing draft variant.");
+    return impl_->trunk.draft_chunk(*impl_->w, impl_->variants[v].pooled_hnorm, position, n, impl_->b.k_cache[v],
+                                    impl_->b.v_cache[v])
+               ? n
+               : 0;
+}
 
 void Draft::run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
                 const std::function<bool(int, float)>& more) {

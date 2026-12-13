@@ -641,6 +641,549 @@ shuffles to keep the sums' order, and read the activations four units apart (gat
 rows 1-2% faster); three and four rows a lane group (gate and up 303 and 219 us at T = 3: register spills), and two at
 T = 2 (173 against 155 us).
 
+### Prompt processing in the Qwen4 draft layer
+
+Multi-token prediction (MTP) uses a draft layer to propose tokens for the full model to check.
+During prompt processing, the draft layer already knows the next token. It only needs to store
+attention keys and values. For eight adjacent positions, it can write all eight rows in one operation.
+It uses the original separate writes if a group crosses the end of the circular buffer.
+
+For Qwen4 with the Q8_0 draft layer, each position has four input vectors of 2,048 values.
+One matrix multiplication now processes all 32 vectors together. It uses the space for prediction
+scores while that space is free. The calculation keeps the order of the sums for each vector.
+
+On 2026-12-13, I compared this change with af35b60 on a 64 GB Jetson AGX Orin.
+I used Qwen4-35B-A3B UD-Q6_K_XL with its Q8_0 draft file. Each process ran one warm-up
+and the nine standard 4,107-token prompts. Each answer used 256 greedy tokens.
+The settings were --context 262144, --prefill 4096, --draft-variants stream:40960,
+--spec 5 and --spec-policy adaptive-stop. I reversed the run order for the second comparison.
+
+The table gives median tokens per second for 18 prompts and six answers per type.
+
+| Measurement | Before | After | Change |
+|---|---:|---:|---:|
+| Prompt processing | 962.71 | 979.16 | +1.71% |
+| Code review | 69.625 | 69.565 | -0.09% |
+| Prose | 66.365 | 66.045 | -0.48% |
+| Repeated text | 143.20 | 143.10 | -0.07% |
+
+All 18 prompts took less time. Total prompt time fell from 75.94 to 74.71 seconds.
+The generation medians fell slightly. Total generation time changed from 56.12 to 56.11 seconds.
+These runs did not establish a generation speed improvement.
+
+All 4,608 output token IDs matched. In a separate test on three prompts, I compared the raw
+32-bit scores for 32 positions per prompt with single-token generation. All 95,354,880 bytes matched.
+
+### Skip drafts past the output limit
+
+When a request has room for one more token, the full model can predict it directly.
+Each additional position can use one draft. The prompt predicts the first output token.
+For a two-token answer, the draft layer only needs to update its attention keys and values.
+
+On the same Jetson, I compared this change with 6d28cf2 at the settings above. I took the first
+129 tokens of each of the nine prompts and requested two output tokens. I excluded one warm-up.
+Each request finished sooner and produced the same tokens.
+
+| Median time for two tokens | Before | After |
+|---|---:|---:|
+| Generation, including the initial drafts | 30.28 ms | 24.42 ms |
+| Prompt and generation together | 378.40 ms | 370.32 ms |
+
+The combined time counts the initial drafts once. The generation rate rose from 66.06 to
+81.91 tokens per second for these short answers. For the 256-token answers, the changes
+were small. Review went from 69.40 to 69.90 tokens per second, prose from 65.99 to 66.39
+and repeated text from 142.95 to 142.46. All 2,304 output tokens matched the release.
+
+The test `batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens` checks the output
+limit with fixed and adaptive draft counts. It compares each answer with direct generation.
+It tests both greedy selection and sampling with a fixed seed.
+
+### Expert calculations and the prompt mixer on Qwen4
+
+The Q6_K expert weights use 210 bytes for each 256 values. The Q8_0 shared expert uses
+34 bytes for each 32 values. For the 2,048 inputs, 512 outputs and eight routes of Qwen4,
+the first expert calculation can use fixed row sizes of 1,680 and 2,176 bytes.
+The other dimensions and formats still use the general calculation.
+
+During prompt processing, the mixer combines four streams of 2,048 values.
+It can now store the quantized results directly in the column order for the matrix products.
+The scale still rounds to half precision before conversion to a 32-bit float. The test in
+`hc_test` compares the residuals, scales, integer values, sums and padding with the two-step
+calculation at 64, 257 and 4,096 positions.
+
+I tested this change on the Jetson with the nine full prompts and the same settings as above.
+The comparison used 431a5b2 as its starting point. All 2,304 output tokens matched 0.8.14.
+The Jetson also passed `hc_test`, `norm_test`, `gemv_test` and `gemm_test`.
+
+| Median tokens per second | Before | After |
+|---|---:|---:|
+| Fresh prompts | 975.71 | 985.73 |
+| Code review | 69.96 | 70.19 |
+| Prose | 66.57 | 66.51 |
+| Repeated text | 143.18 | 145.20 |
+
+Eight of nine prompts finished faster. Total generation time fell by 0.24 seconds.
+The small drop in the prose median needs further measurements.
+
+### Check a copied reply in one final pass
+
+A greedy reply can continue a passage from the prompt. After at least 24 copied tokens in a row,
+Torch checks whether the reply has matched that passage from its first token. If the whole
+continuation fits, Torch can verify the remaining positions together. The full model predicts
+every token. At a difference, Torch keeps the matching prefix and the corrected token.
+
+The command-line test now uses the server's long copy checks for quiet greedy runs with
+adaptive speculation and exact prefill. The original command-line limit was five copied tokens
+at `--spec 5`. This difference explains most of the gain for repeated text. A future edit in a
+copied passage can still waste work. The measurements below do not predict the speed of edits.
+
+I compared all 248,320 raw scores at each of the 2,304 output positions against direct generation.
+All 2,288,517,120 bytes matched. This included three final checks of 219 positions each.
+I excluded score recording from the timing runs.
+
+These are median tokens per second over two runs of nine prompts per build.
+Both builds used the same timer and the settings in the draft layer comparison above.
+
+| Measurement | 0.8.14 code | Combined changes | Change |
+|---|---:|---:|---:|
+| Prompt processing | 962.714 | 984.645 | +2.28% |
+| Code review | 69.625 | 70.385 | +1.09% |
+| Prose | 66.365 | 66.570 | +0.31% |
+| Repeated text | 143.200 | 380.560 | +165.75% |
+
+All 4,608 output token IDs matched. The time for nine requests averaged 66.03 seconds
+before the changes and 61.59 seconds after them. Small differences, especially on prose,
+can result from run-to-run variation.
+
+### Prepare the Qwen4 draft cache from the prompt workspace
+
+When the main model finishes a group of 4,096 prompt tokens, its workspace still contains the input
+embeddings and hidden states. The draft layer can use the embedding of token t + 1 directly with the
+hidden state at t. The large pass computes 4,032 key and value rows. It uses existing temporary storage.
+The last 64 positions still use groups of up to eight. Torch uses the small groups for image chunks,
+multiple slots, unsupported draft weights and chunks that need the workspace for expert weights.
+
+I ran two comparisons in opposite orders on the same Jetson with the settings above. The large pass
+reduced prompt time on all 18 requests. I then repeated the large pass on the second build. The table
+gives median rates in tokens per second. The first comparison used a prototype. The second and third
+runs used the new implementation.
+
+| Run | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| First comparison, large pass | 1,017.35 | 69.76 | 66.02 | 380.33 |
+| First comparison, small groups | 985.79 | 70.02 | 63.18 | 381.89 |
+| Second comparison, small groups | 985.79 | 69.33 | 66.65 | 380.33 |
+| Second comparison, large pass | 1,019.27 | 70.77 | 64.67 | 380.27 |
+| Repeat, large pass | 1,017.34 | 69.72 | 66.67 | 381.41 |
+
+The large pass saved about 1.2 seconds of prompt time per nine requests. Generation varied in both
+directions. All 6,912 generated tokens from the large passes matched the installed release. A separate
+test compared 25,165,824 bytes of key and value rows from three prompts with the original calculation.
+All bytes matched. The draft cache test in `batch_test` also compares both normalization methods
+against processing one position at a time.
+
+### Overlap two ordered sums in the recurrent calculation
+
+For each input position, DeltaNet first uses a key to read the state. It then updates the state
+and uses a query to compute the output. The next key is available when the model checks a group
+of tokens. Each updated state value can contribute to two sums in the same loop.
+
+- The current output uses the updated value and the current query.
+- The next position reads that same value with its own key.
+
+Each sum visits the 128 elements in the original order. The GPU keeps three sets of keys and
+queries in shared memory. This lets the threads publish the next position while the preceding
+iteration can still read two sets. The final position discards the extra sum.
+
+This change applies to groups of at least two positions with 16 key heads and 32 value heads.
+Single positions and calls that also return gate values use the existing calculation. The code
+also keeps the existing calculation when a device pointer specifies the group size.
+
+On the Jetson AGX Orin I compared the output bytes and the final state bytes for 12 group sizes.
+All bytes matched. For the isolated calculation, I took the median of nine trials for each size.
+
+| Positions | Before, microseconds | After, microseconds | Speed gain |
+|---|---:|---:|---:|
+| 2 | 29.32 | 22.58 | 29.8% |
+| 8 | 46.94 | 41.21 | 13.9% |
+| 219 | 560.04 | 461.98 | 21.2% |
+| 4,096 | 9,780.58 | 8,194.41 | 19.4% |
+
+I ran two full comparisons with the same settings as the preceding table. I reversed the test
+order for the second comparison. The rates below are medians in tokens per second.
+
+| Version | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Before (774e2af) | 1,018.79 | 69.94 | 66.56 | 381.42 |
+| With overlapping sums | 1,031.13 | 70.33 | 66.76 | 383.42 |
+
+All 18 prompts took less time. Generation took less time on 14 of 18 requests. The two runs
+together saved 0.90 seconds of prompt time and 0.12 seconds of generation time. Small differences
+in generation speed can result from timing variation. A third run of the new code gave 1,028.32,
+70.13, 66.77 and 384.85 tokens per second respectively.
+
+All 6,912 generated token numbers from the three runs matched the installed 0.8.14 program. A
+separate test compared the checksum of all 2,288,517,120 bytes of prediction scores with direct
+generation. The checksums matched. The 384 tokens in a separate sampling run also matched the
+installed version (temperature 1, top-p 0.95, top-k 20, seed 7).
+
+### Small groups of Qwen4 experts
+
+Qwen4 assigns eight experts to each token. An expert is a part of the model that processes selected tokens.
+A short prompt or the last part of a long prompt can give each expert only a few tokens.
+
+For these small groups, each block of threads reads 16 rows of Q6_K weights. Each group of 32 threads
+decodes the values it needs. It multiplies them by eight inputs at a time. Each output keeps the original
+order of floating-point operations. The first and last partial lines use two-byte reads so that a matrix
+can start at any two-byte offset in a 16-byte line.
+
+The code uses the number of experts in the current pass only when the processor already has that count.
+For the gate and up matrices, the limit is 2,048 assignments and an average of 20 assignments per expert.
+For the down matrix, the limit is 512 and an average of eight. Larger groups keep the existing calculation.
+
+I tested the change on a Jetson AGX Orin with Qwen4-35B-A3B UD-Q6_K_XL. I used the same draft
+settings as the preceding test. Each request had a fresh prompt of 4,107 tokens and 256 output
+tokens. The prompt ran in two groups of 4,096 and 11 tokens. The last group used the new code.
+During generation, only the long checks of proposed copies used the new code.
+
+I repeated each of nine requests with the same proposal decisions in both versions. The first
+request of each pair supplied the times for the draft policy in the second request. I alternated
+which version ran first. I measured each request with its own timer. The table gives medians
+in tokens per second.
+
+| Calculation | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Previous | 1,030.99 | 70.06 | 66.69 | 386.74 |
+| Small groups | 1,035.89 | 70.08 | 66.90 | 392.09 |
+
+Each version used 582 checks. The new version saved 164 milliseconds across all nine prompts.
+All the prompts took less time. Generation saved 40 milliseconds in total. Two prose replies took
+longer. Small changes in review and prose speeds can result from timing variation.
+
+In two ordinary comparisons, I reversed the run order. All 18 prompts finished faster. Together
+they saved 342 milliseconds. Generation saved 60 milliseconds, with 10 of 18 replies faster.
+The median generation speeds changed by −0.26% for review, −0.04% for prose and +0.55% for
+repeated text. The number of proposals and checks varied between runs.
+
+I ran the new code three times with the ordinary draft policy. All 6,912 output tokens matched
+Torch 0.8.14. A separate check gave the same checksum for 2,288,517,120 bytes of prediction
+scores as direct generation. The Jetson passed the matrix tests, including tests with expert
+matrices at all eight two-byte offsets in a 16-byte line.
+All 384 output tokens in a sampling test also matched the release (temperature 1, top-p 0.95,
+top-k 20 and seed 7).
+
+### Expert outputs for one to eight tokens on Qwen4
+
+The down projection converts each expert's result back to 2,048 values. The Qwen4 calculation
+uses 512 inputs for each of eight selected experts and one shared expert. Its eight versions
+use the exact number of tokens in the group. This lets the compiler calculate the distances
+between rows and between the results for each token. The order of the products and sums
+stays the same.
+
+I tested this calculation on the Jetson AGX Orin. I used the expert selections from eight
+layers and requests. Each entry below uses the sum of median times from the eight cases.
+I compared the output bytes for each case with separate calculations of the expert results
+and the weighted sum.
+
+| Tokens in the group | Speed gain for the down projection | Smallest gain in the eight cases |
+|---|---:|---:|
+| 1 | 1.9% | 1.5% |
+| 2 | 1.7% | 1.3% |
+| 3 | 2.2% | 1.4% |
+| 4 | 2.4% | 1.6% |
+| 5 | 2.7% | 1.8% |
+| 6 | 3.6% | 2.2% |
+| 7 | 4.2% | 2.4% |
+| 8 | 5.4% | 3.2% |
+
+The outputs matched in all 64 cases. The matrix tests also passed when all tokens selected
+the same eight experts and each token could assign each expert a different rank.
+
+I compared the new calculation with revision `492f88f` on a Jetson AGX Orin. I used
+Qwen4-35B-A3B UD-Q6_K_XL, a context of 262,144 tokens and exact prompt calculations in
+groups of 4,096. The Q8_0 draft used 40,960 vocabulary rows and up to five proposals.
+Each run used a warm-up, then three requests of each type. Each request had 4,107 fresh
+input tokens and 256 output tokens. The rates are medians in tokens per second.
+
+| Version | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Previous, two runs | 1,035.67 | 70.02 | 66.045 | 387.87 |
+| New, three runs | 1,035.26 | 70.68 | 66.79 | 389.36 |
+
+I ran one comparison in each order. Generation took less time in 17 of 18 requests. One
+repeated reply took 21 milliseconds longer. Across the 18 requests, generation saved
+about 414 milliseconds. Prompt processing took 43 milliseconds longer in total. This
+change affects the short verification groups only. The prompt code stays the same.
+
+Timing affects how many proposals the draft makes. I ran two more comparisons that
+used the same proposal decisions within each pair. Generation took less time for 16
+of 18 requests and saved about 109 milliseconds in total (0.22%). The time fell for
+each of the three types of text in aggregate. These tests do not establish the speed
+for every request.
+
+All 6,912 tokens from the three ordinary runs matched Torch 0.8.14. All 384 sampled
+tokens with seed 7 also matched. In a separate test, the SHA-256 checksum matched
+the release calculation for 2,288,517,120 bytes of prediction scores across all
+2,304 output positions. The timed tests did not write the scores.
+
+### Qwen4 prompt attention and recurrent updates
+
+I used the same nine requests and settings as in the expert output test above.
+Each request started with an empty context. The first four rates are medians
+in tokens per second. For the last rate, I divided the total number of output
+tokens by the total time for generation.
+
+| Work | Torch 0.8.14 | Before both changes | Both changes |
+|---|---:|---:|---:|
+| Fresh prompt | 962.71 | 1,035.26 | 1,044.14 |
+| Code review | 69.625 | 70.68 | 70.74 |
+| Prose | 66.365 | 66.79 | 66.875 |
+| Repeated text | 143.20 | 389.36 | 389.44 |
+| All replies | 82.10 | 94.68 | 94.72 |
+
+The three columns use two, three and two runs, respectively. The ordinary draft
+checks use at most six positions. Neither change applies to those checks. The
+changes can run when Torch checks a long passage from the prompt. The timing
+of earlier checks can also change the decisions of the draft model.
+
+#### Attention for the first 6,144 positions on Qwen4
+
+Attention reads earlier positions to calculate each new token. For the first 2,048 positions,
+all the complete groups of four positions fit in the index. Torch can use the position numbers
+directly. After that point, it reads the selected groups from the index. Both calculations
+use a fixed row width when 16 query heads share two pairs of key and value heads and the
+cache occupies one continuous range of memory. Other layouts use the original calculation.
+
+I measured both versions of the attention calculation on the Jetson AGX Orin for seven rounds
+per case. I compared all output bytes. All 150 cases matched. Two cases with 24 tokens took
+longer. The new code only runs for groups of at least 32 tokens that end within the first
+6,144 positions. All 110 cases in this range were faster.
+
+| Positions visible at the end of the group | Cases | Median speed gain | Smallest speed gain |
+|---|---:|---:|---:|
+| Up to 2,048 | 44 | 3.76% | 2.40% |
+| 2,049 to 6,144 | 66 | 2.98% | 0.84% |
+
+
+I compared the prompt times with and without this change twice. I ran the
+previous version between the two tests. In total the 18 prompts took 313
+milliseconds less. Generation took 19.5 milliseconds more. The next change
+uses this version of attention.
+
+#### Share the update and decay factors in each recurrent head
+
+Each head uses 128 threads to update different columns of the same state matrix.
+For a given token, all 128 threads use the same update and decay factors. Each thread
+can compute both factors for one token. The threads store the factors for up to 128
+tokens in shared memory. They finish using the previous group before writing a new group.
+
+I tested this change on a Jetson AGX Orin with 16 key heads and 32 value heads.
+The test compared every output and final state byte at 32 sizes from two to 4,096
+positions. All matched. I kept the previous calculation below eight positions.
+The shared calculation ran faster at all 26 sizes from eight positions up.
+These speed gains apply to the recurrent step alone. Each comparison used the
+median of nine measurements per version.
+
+| Positions | Speed gain |
+|---|---:|
+| 8 | 1.5% |
+| 11 | 1.6% |
+| 128 | 6.0% |
+| 129 | 5.7% |
+| 219 | 6.8% |
+| 4,096 | 7.5% |
+
+For this step I also ran the previous version between the two tests. All 18
+prompts and all 18 complete requests took less time. The prompts saved 358
+milliseconds in total. The replies saved 407 milliseconds in total. Four replies
+took longer.
+
+#### Repeat the same draft decisions
+
+I repeated the nine requests with the same 580 checks and 2,369 proposals in
+each version. All nine prompts took less time with each change. The first change
+saved 176 milliseconds on prompts. The second saved another 155 milliseconds.
+Together they saved 67 milliseconds on generation. Most of the difference came
+from one prose reply. Three individual replies took longer. The total time fell
+for all nine requests. The measurements do not establish a speed gain for every input.
+
+All 4,608 generated tokens in the two ordinary tests of both changes matched
+Torch 0.8.14. The 384 sampled tokens with seed 7 also matched. In a separate
+test, the SHA-256 checksum matched all 2,288,517,120 bytes of prediction scores
+for 2,304 output positions.
+
+### Update the 30 recurrent layers together on Qwen4
+
+After checking proposed tokens, the model keeps the accepted part of the
+group. Each recurrent layer already has the inputs for those positions.
+A single launch can update the history of all 30 layers. If a proposal
+failed, the same launch also rebuilds the state after the last accepted
+token. It uses the same order of products, sums and rounding as the
+original calculation. The model already has the output vectors, so the
+update can omit the sums that produce those vectors.
+
+This path applies to groups of one to eight accepted tokens in a 40-layer
+model with full attention every fourth layer, 16 key heads, 32 value heads
+and 128 values per head. The other layouts keep the previous path.
+
+I used the same nine requests and settings as above on the Jetson AGX Orin.
+I ran the previous version (510820a) once between two runs of this change.
+Each request started with an empty context. Rates are in tokens per second.
+The first four rows give medians. The last row divides the total number
+of tokens by the total time to generate the replies.
+
+| Work | Torch 0.8.14 | Before | After |
+|---|---:|---:|---:|
+| Fresh prompt | 962.71 | 1,042.33 | 1,043.96 |
+| Code review | 69.625 | 70.76 | 70.845 |
+| Prose | 66.365 | 66.93 | 67.41 |
+| Repeated text | 143.20 | 389.76 | 389.805 |
+| All replies | 82.10 | 94.88 | 95.21 |
+
+The change applies during generation. The small difference in prompt
+speed may be timing variation. The two runs saved 170 milliseconds in
+generation compared with twice the time of the middle run. Eight of 18
+individual replies took longer. The number of proposals can change when
+the times change.
+
+I repeated the tests twice with identical proposal decisions in each
+pair. I reversed the order in the second pair. The first pair checked
+2,379 proposals in 580 groups. The second checked 2,388 in 577 groups.
+Generation saved 100 and 99 milliseconds respectively. Fifteen of 18
+replies took less time. The combined rate rose from 94.47 to 94.85 tokens
+per second, a gain of 0.41%. The gain can vary across inputs.
+
+The table below gives the median time in microseconds for the update
+alone. I used CUDA graphs to repeat the same sequence of operations on
+the graphics processor. I measured each case 15 times with five repeats
+per measurement.
+
+| Tokens kept | History before | History after | State and history before | State and history after |
+|---|---:|---:|---:|---:|
+| 1 | 223.38 | 92.21 | 931.16 | 699.58 |
+| 2 | 91.55 | 53.38 | 978.95 | 732.02 |
+| 4 | 97.91 | 58.82 | 1,093.45 | 769.53 |
+| 8 | 98.13 | 58.37 | 1,306.34 | 821.17 |
+
+All eight sizes passed byte comparisons for both the history and the
+state. The 4,608 output tokens in the two ordinary tests matched Torch
+0.8.14. The separate score test matched the SHA-256 checksum for all
+2,288,517,120 bytes of prediction scores at 2,304 output positions.
+All 384 sampled tokens in a separate run with seed 7 also matched.
+
+### Reuse equal inputs in a fresh Qwen4 prompt
+
+The first layer can start with many copies of the same token.
+Its mixer and four projections use the token number alone.
+Torch calculates them once for each distinct token in a large text group.
+It restores every position before the convolution uses earlier inputs.
+It also restores the full input vectors for the draft model.
+
+The second layer uses a table of per-layer embeddings (PLE).
+The current token and its two predecessors determine which rows to read.
+Equal triples always select the same rows, including across an end marker.
+Torch can calculate one normalized key and one value for each distinct
+triple. It restores the original order before it uses the query and gate.
+
+Both methods require at least 1,024 input positions. Each uses the first
+256 positions to check for repeats. The first method stops the search
+above 192 distinct tokens. The second stops above 224 distinct triples.
+Both use existing space in the prompt buffers. A method that needs more
+than half the positions keeps the original calculation.
+
+For a full group of 4,096 positions with many table reads, the reader
+can give the graphics processor part of the input early. Torch starts
+the key and value products while the reader finishes the other rows.
+In that case Torch keeps one table input per position. The two parts
+cover separate ranges. Neither method requires a previous request.
+
+### Matrix reads for Qwen4
+
+In a short check, a group of 32 threads can handle two adjacent
+weight rows. The two rows use the same group of input values. Each
+row retains the original arithmetic order. Torch uses this calculation
+for selected eight-bit matrices with 2,048 or 4,096 inputs per row.
+For the prompt mixer with 8,192 inputs, each group can read its inputs
+directly. No other group needs the temporary copy.
+
+### Find the highest score with fewer weight reads
+
+A quiet greedy run needs the winning token and its score. For Qwen4,
+the output matrix has 248,320 rows of 2,048 weights. Each group of
+32 eight-bit weights has its own 16-bit scale. Reading the complete
+matrix takes 540,344,320 bytes per check.
+
+Torch can build a second table that holds the four leading bits of
+each weight and the original scales. Each signed weight is between
+its truncated value and that value plus 15. The truncated value has
+its low four bits set to zero. For example, the value −1 becomes −16.
+The calculation selects the end of this range that gives the larger
+product. It accounts for the sign of the scale. The integer sums fit
+in 32 bits. The scale products and the additions follow the original
+order. Each result is an upper bound on the full score.
+
+1. Calculate a bound for each row.
+2. Take the row with the largest bound. Calculate its full score.
+3. Calculate the full score of each row whose bound can equal or
+   exceed that score. The best row is in this set.
+4. Select the largest score. If scores are equal, select the lowest
+   token number.
+
+The first pass reads 286,064,640 bytes of weights and scales.
+The number of full rows to check depends on the input. In a tie
+the calculation can still need every row.
+
+The command line requests this calculation for quiet greedy runs
+of at least 16 output tokens. The engine requires one sequence,
+the Q8_0 output format and the dimensions above. The extra storage
+takes about 273 MiB. Torch reserves it only if all experts fit and
+the free memory stays above the normal margin. Without this space,
+Torch reads the complete output matrix as before.
+
+The index applies to short verification windows. Prompt processing,
+long copied passages, sampled command line requests and requests for
+all prediction scores keep the full calculation. If a caller asks
+to sample after an indexed check, Torch can restore all scores from
+the saved input values. The server keeps its existing settings.
+
+### Measurements for the new prompt calculations and score search
+
+I tested Qwen4-35B-A3B UD-Q6_K_XL on the Jetson AGX Orin. Each of
+nine requests started with an empty context. Each request had 4,107
+input tokens and 256 generated tokens. I used a context limit of
+262,144, prompt groups of 4,096 and the adaptive-stop policy with
+up to five proposals. The Q8_0 draft layer used 40,960 rows.
+The command line selected the highest score at each position.
+
+I ran c9e3815 between two runs of this change. I used two runs of
+Torch 0.8.14 as the original reference. I excluded each warm-up
+request. The first four rows give medians in tokens per second.
+The last row divides total generated tokens by total generation time.
+
+| Work | Torch 0.8.14 | c9e3815 | New code | Change from 0.8.14 |
+|---|---:|---:|---:|---:|
+| Fresh prompt | 962.714 | 1,044.891 | 1,067.480 | +10.88% |
+| Review | 69.625 | 70.330 | 73.555 | +5.64% |
+| Prose | 66.365 | 67.560 | 69.650 | +4.95% |
+| Repeated text | 143.200 | 390.360 | 395.100 | +175.91% |
+| All replies | 82.104 | 95.100 | 98.255 | +19.67% |
+
+Prompt processing took less time in 18 of 18 comparisons with c9e3815.
+Generation took less time in 17 of 18 comparisons with c9e3815.
+The whole request took less time in 18 of 18 comparisons with c9e3815.
+The number of proposals can change with small timing differences.
+The results apply to these requests and settings.
+
+The two timed runs matched the 4,608 output tokens from the release.
+I also repeated the nine requests with score recording enabled.
+That test used the new selection and restored the full scores from
+the saved inputs. The checksum matched all 2,288,517,120 bytes of
+the original scores. I excluded this extra calculation from the timings.
+
+I also ran the command line without the timers on one prompt of each
+kind. All 384 greedy output tokens matched, as did all 384 sampled tokens
+with seed 7, temperature 1, top-p 0.95 and top-k 20.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

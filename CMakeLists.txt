@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(torch VERSION 0.8.14 LANGUAGES CXX)
+project(torch VERSION 0.8.15 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -95,6 +95,7 @@ if(TORCH_CUDA)
     src/kernels/ple/ple.cu
     src/kernels/vision/vision.cu
     src/kernels/sampling/argmax.cu
+    src/kernels/sampling/bounded_argmax.cu
     src/model/draft.cpp
     src/kernels/sampling/sample.cu
     src/model/model.cpp

@@ -65,4 +65,21 @@ void gdn_window(const float* state_in, float* state_out, const float* q, const f
                 float* gates, float* out, int k_heads, int v_heads, float scale, const int32_t* columns, int window,
                 cudaStream_t stream);
 
+// Qwen4 has 30 recurrent layers. The inputs below start at the first token
+// of one sequence. Each layer owns its state and convolution history.
+struct Qwen4Commit {
+    struct Layer {
+        const float *state, *keys, *values, *alpha, *beta, *dt_bias, *a;
+        float* next;
+        const float* inputs;
+        float* history;
+    };
+    static constexpr int kLayers = 30;
+    Layer layers[kLayers];
+};
+
+// After accepting 1 to 8 positions, shift every convolution history by that count.
+// On a partial match, also restore each recurrent state from the accepted inputs.
+void qwen4_commit(const Qwen4Commit& batch, int accepted, bool replay, cudaStream_t stream);
+
 }  // namespace torch::kernels

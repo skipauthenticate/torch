@@ -443,7 +443,8 @@ void check_chunk(int heads, int s, int n, int b, int rows, uint32_t seed) {
             index_select(dscores.get(), cells, p, max_blocks, w, nullptr);
             float* qc = dq.get() + int64_t{c0} * kQ;
             attention_decode_cells(qc, qc + kD, 2 * kD, dkc.get(), dvc.get(), dout.get() + int64_t{c0} * kOut,
-                                   dscratch.get(), p, kHeads, kKv, scale, cells, w, nullptr, pages);
+                                   dscratch.get(), p, kHeads, kKv, scale, cells, w, nullptr, pages,
+                                   chunk ? s + c0 + w : 0);
             const std::vector<int32_t> bl = blocks.download(), in = info.download();
             for (int t = 0; t < w; ++t) {
                 const int nsel = in[static_cast<size_t>(t) * 4];
@@ -633,6 +634,13 @@ int main() {
         for (const int heads : {24, 16})
             for (const auto& [s, n, b] : std::vector<std::array<int, 3>>{{0, 37, 16},
                                                                          {0, 300, 128},
+                                                                         {1536, 512, 512},
+                                                                         {2017, 31, 31},
+                                                                         {2016, 32, 32},
+                                                                         {2017, 32, 32},
+                                                                         {6112, 32, 32},
+                                                                         {6113, 32, 32},
+                                                                         {2048, 512, 512},
                                                                          {2000, 100, 64},
                                                                          {2049, 13, 8},
                                                                          {2002, 70, 33},

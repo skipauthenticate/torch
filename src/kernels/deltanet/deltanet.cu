@@ -118,13 +118,7 @@ __global__ void __launch_bounds__(kThreads)
 
 // New history = the last three of (old rows ++ the first `accepted` columns of x); one thread per channel reads its old
 // rows before writing, so it updates in place.
-__global__ void __launch_bounds__(kThreads)
-    conv_commit_kernel(float* state, const float* x, int channels, int accepted, const int32_t* accepted_ptr) {
-    if (accepted_ptr != nullptr)
-        accepted = *accepted_ptr;
-    const int c = blockIdx.x * kThreads + threadIdx.x;
-    if (c >= channels)
-        return;
+__device__ __forceinline__ void commit_channel(float* state, const float* x, int channels, int accepted, int c) {
     float next[3];
     for (int r = 0; r < 3; ++r) {
         const int u = accepted - 3 + r;
@@ -134,12 +128,76 @@ __global__ void __launch_bounds__(kThreads)
         state[r * int64_t{channels} + c] = next[r];
 }
 
+__global__ void __launch_bounds__(kThreads)
+    conv_commit_kernel(float* state, const float* x, int channels, int accepted, const int32_t* accepted_ptr) {
+    if (accepted_ptr != nullptr)
+        accepted = *accepted_ptr;
+    const int c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= channels)
+        return;
+    commit_channel(state, x, channels, accepted, c);
+}
+
+// A replay has already computed the outputs for the accepted columns. Only
+// the state is needed now. All layers can read their saved inputs in parallel.
+__global__ void __launch_bounds__(kHeadDim) qwen4_commit_kernel(Qwen4Commit batch, int n, int heads) {
+    constexpr int channels = 8192;
+    const auto& l = batch.layers[blockIdx.y];
+    const int h = blockIdx.x, j = threadIdx.x;
+    if (h >= heads) {
+        commit_channel(l.history, l.inputs, channels, n, (h - heads) * kHeadDim + j);
+        return;
+    }
+    // Keep the keys and the two factors for the entire accepted part of the window.
+    __shared__ __align__(16) float keys[8][kHeadDim];
+    __shared__ float2 factors[8];
+    if (j < n) {
+        const int at = j * 32 + h;
+        const float b = sigmoid(l.beta[at]);
+        const float g = softplus(l.alpha[at] + l.dt_bias[h]) * l.a[h];
+        factors[j] = make_float2(b, expf(g));
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+        if (t < n)
+            keys[t][j] = l.keys[t * channels + (h % 16) * kHeadDim + j];
+    const int base = h * kHeadDim * kHeadDim + j;
+    float state[kHeadDim];
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        state[i] = l.state[base + i * kHeadDim];
+    __syncthreads();
+    float kv = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        kv += state[i] * keys[0][i];
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const float decay = factors[t].y;
+        const float v = l.values[t * channels + h * kHeadDim + j];
+        const float delta = (v - decay * kv) * factors[t].x;
+        // Accumulate the next key sum from the same rounded state as gdn_window.
+        // The final sum is unused. Keep its reads inside the accepted positions.
+        const float* following = keys[t + 1 < n ? t + 1 : t];
+        kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kHeadDim; ++i) {
+            state[i] = __fmaf_rn(decay, state[i], __fmul_rn(keys[t][i], delta));
+            kv += state[i] * following[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        l.next[base + i * kHeadDim] = state[i];
+}
+
 // The window form of gdn_step: one block per value head walks the columns in order with the state column in registers,
 // reading state_in once and writing state_out once. Column strides: q, k and v advance by x_stride floats per column
 // (the layout of conv_silu_l2_window's output), alpha and beta by v_heads, out by v_heads * 128. The gates go to
 // gates[(t * v_heads + h) * 2 + {0, 1}] = {beta, g}; the inputs are left untouched. Each column's arithmetic is
 // gdn_step_kernel's, so it is bitwise the one-token result. A long run of columns (a prefill chunk) loads column t +
 // 1's inputs into registers while column t is computed, and reads k and q from shared memory four values at a time.
+template <bool kPipeline, bool kShare = false>
 __global__ void __launch_bounds__(kHeadDim)
     gdn_window_kernel(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                       int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
@@ -151,7 +209,7 @@ __global__ void __launch_bounds__(kHeadDim)
         return;  // a fully accepted window: state_out already holds the state after all its columns
     const int h = blockIdx.x, j = threadIdx.x;
     const int kh = h % k_heads;
-    __shared__ __align__(16) float ks[2][kHeadDim], qs[2][kHeadDim];
+    __shared__ __align__(16) float ks[kPipeline ? 3 : 2][kHeadDim], qs[kPipeline ? 3 : 2][kHeadDim];
     const float* s_in = state_in + int64_t{h} * kHeadDim * kHeadDim;
     float s[kHeadDim];
 #pragma unroll
@@ -163,39 +221,116 @@ __global__ void __launch_bounds__(kHeadDim)
         k_next = k[t * x_stride + kh * kHeadDim + j];
         q_next = q[t * x_stride + kh * kHeadDim + j];
         v_next = v[t * x_stride + h * kHeadDim + j];
-        alpha_next = alpha[t * int64_t{v_heads} + h];
-        beta_next = beta[t * int64_t{v_heads} + h];
-    };
-    if (columns > 0)
-        load(0);
-    for (int t = 0; t < columns; ++t) {
-        const int buf = t & 1;
-        ks[buf][j] = k_next, qs[buf][j] = q_next;  // this buffer's last readers finished column t - 2
-        const float v_t = v_next, alpha_t = alpha_next, beta_t = beta_next;
-        __syncthreads();  // column t's k and q are in shared memory
-        if (t + 1 < columns)
-            load(t + 1);  // in flight while column t is computed
-        const float b = sigmoid(beta_t);
-        const float g = softplus(alpha_t + dt_bias[h]) * a[h];
-        if (j == 0 && gates != nullptr) {
-            gates[(t * int64_t{v_heads} + h) * 2] = b;
-            gates[(t * int64_t{v_heads} + h) * 2 + 1] = g;
+        if constexpr (!kShare) {
+            alpha_next = alpha[t * int64_t{v_heads} + h];
+            beta_next = beta[t * int64_t{v_heads} + h];
         }
-        const float eg = expf(g);
-        const float* ksb = ks[buf];
-        const float* qsb = qs[buf];
+    };
+    // Pipeline the two ordered dot products. After updating state i for token t, use
+    // the same rounded value in both the current output and the next token's key sum.
+    // The two sums are independent and both traverse state in the original order.
+    if constexpr (kPipeline) {
+        load(0);
+        ks[0][j] = k_next;
+        qs[0][j] = q_next;
+        float value = v_next, alpha_t = alpha_next, beta_t = beta_next;
+        __syncthreads();
+        load(1);
         float kv = 0.0f;
 #pragma unroll
         for (int i = 0; i < kHeadDim; ++i)
-            kv += s[i] * ksb[i];
-        const float d = (v_t - eg * kv) * b;
-        float acc = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kHeadDim; ++i) {
-            s[i] = eg * s[i] + ksb[i] * d;
-            acc += s[i] * qsb[i];
+            kv += s[i] * ks[0][i];
+        // Each of the 128 threads updates a different output of the same head. They
+        // share the update and decay factors. Compute one position per thread.
+        __shared__ float2 factors[kShare ? kHeadDim : 1];
+        const auto prepare = [&](int t) {
+            const auto at = int64_t{t} * v_heads + h;
+            const float g = softplus(alpha[at] + dt_bias[h]) * a[h];
+            factors[j] = make_float2(sigmoid(beta[at]), expf(g));
+        };
+        if constexpr (kShare) {
+            if (j < columns)
+                prepare(j);
+            __syncthreads();
         }
-        out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+        int buf = 0;
+        for (int t = 0; t < columns; ++t) {
+            // The preceding iteration can still read two buffers. Publish the new
+            // inputs in a third. The final iteration reuses the last input, with
+            // no read beyond the end of the chunk. Its extra key sum is unused.
+            const int next = buf == 2 ? 0 : buf + 1;
+            ks[next][j] = k_next;
+            qs[next][j] = q_next;
+            float b, eg;
+            if constexpr (kShare) {
+                const int index = t % kHeadDim;
+                if (t > 0 && index == 0) {
+                    __syncthreads();  // all threads have used the preceding set of factors
+                    if (t + j < columns)
+                        prepare(t + j);
+                }
+                __syncthreads();  // publish the next key and query and any new factors
+                b = factors[index].x;
+                eg = factors[index].y;
+            } else {
+                b = sigmoid(beta_t);
+                const float g = softplus(alpha_t + dt_bias[h]) * a[h];
+                eg = expf(g);
+                alpha_t = alpha_next;
+                beta_t = beta_next;
+                __syncthreads();
+            }
+            const float d = (value - eg * kv) * b;
+            value = v_next;
+            if (t + 2 < columns)
+                load(t + 2);
+            const float* ksb = ks[buf];
+            const float* qsb = qs[buf];
+            const float* arriving = ks[next];
+            float acc = 0.0f;
+            kv = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kHeadDim; ++i) {
+                // Preserve the rounding order of the single-position update.
+                s[i] = __fmaf_rn(eg, s[i], __fmul_rn(ksb[i], d));
+                acc += s[i] * qsb[i];
+                kv += s[i] * arriving[i];
+            }
+            out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+            buf = next;
+        }
+    } else {
+        if (columns > 0)
+            load(0);
+        for (int t = 0; t < columns; ++t) {
+            const int buf = t & 1;
+            ks[buf][j] = k_next, qs[buf][j] = q_next;  // this buffer's last readers finished column t - 2
+            const float v_t = v_next, alpha_t = alpha_next, beta_t = beta_next;
+            __syncthreads();  // column t's k and q are in shared memory
+            if (t + 1 < columns)
+                load(t + 1);  // in flight while column t is computed
+            const float b = sigmoid(beta_t);
+            const float g = softplus(alpha_t + dt_bias[h]) * a[h];
+            if (j == 0 && gates != nullptr) {
+                gates[(t * int64_t{v_heads} + h) * 2] = b;
+                gates[(t * int64_t{v_heads} + h) * 2 + 1] = g;
+            }
+            const float eg = expf(g);
+            const float* ksb = ks[buf];
+            const float* qsb = qs[buf];
+            float kv = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kHeadDim; ++i)
+                kv += s[i] * ksb[i];
+            const float d = (v_t - eg * kv) * b;
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kHeadDim; ++i) {
+                s[i] = eg * s[i] + ksb[i] * d;
+                acc += s[i] * qsb[i];
+            }
+            out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
+        }
     }
     float* s_out = state_out + int64_t{h} * kHeadDim * kHeadDim;
 #pragma unroll
@@ -234,16 +369,27 @@ void conv_commit(float* state, const float* x, int channels, const int32_t* acce
 void gdn_window(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                 int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
                 float* gates, float* out, int k_heads, int v_heads, float scale, int columns, cudaStream_t stream) {
-    gdn_window_kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a,
-                                                        gates, out, k_heads, v_heads, scale, columns, nullptr, -1);
+    const bool pipeline = columns >= 2 && k_heads == 16 && v_heads == 32 && !gates;
+    const auto kernel = !pipeline      ? gdn_window_kernel<false>
+                        : columns >= 8 ? gdn_window_kernel<true, true>
+                                       : gdn_window_kernel<true>;
+    kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a, gates,
+                                             out, k_heads, v_heads, scale, columns, nullptr, -1);
 }
 
 void gdn_window(const float* state_in, float* state_out, const float* q, const float* k, const float* v,
                 int64_t x_stride, const float* alpha, const float* beta, const float* dt_bias, const float* a,
                 float* gates, float* out, int k_heads, int v_heads, float scale, const int32_t* columns, int window,
                 cudaStream_t stream) {
-    gdn_window_kernel<<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta, dt_bias, a,
-                                                        gates, out, k_heads, v_heads, scale, 0, columns, window);
+    gdn_window_kernel<false><<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta,
+                                                               dt_bias, a, gates, out, k_heads, v_heads, scale, 0,
+                                                               columns, window);
+}
+
+void qwen4_commit(const Qwen4Commit& batch, int accepted, bool replay, cudaStream_t stream) {
+    const int heads = replay ? 32 : 0;
+    qwen4_commit_kernel<<<dim3(heads + 8192 / kHeadDim, Qwen4Commit::kLayers), kHeadDim, 0, stream>>>(batch, accepted,
+                                                                                                      heads);
 }
 
 }  // namespace torch::kernels

@@ -190,6 +190,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
     out.variants.resize(n_variants);
     std::vector<model::Drafted> scratch;
     size_t total = prompt.size() + static_cast<size_t>(r.max_tokens);  // lowered when a stop id or the caller stops
+    // Each verification also predicts the token after the accepted drafts. The prompt already predicts
+    // token one, so at most max_tokens - 2 draft positions can help the first window.
+    const int first_depth = r.spec > 0 ? std::min(r.draft_depth, std::max(0, r.max_tokens - 2)) : r.draft_depth;
     // How many of the new tokens count when generation must stop after them (a stop id, which counts, or the caller's
     // on_tokens returning false); 0 to go on.
     const auto stops = [&](std::span<const int32_t> tokens) {
@@ -276,18 +279,30 @@ Result Generator::generate(const Request& r, const Observer& o) {
         // The prompt's last prefill chunk: the chunk buffer's lend (Model::lend_chunk) reads its experts from the SSD
         // while the draft's KV-only passes over the chunk run, and is joined before anything else uses the model.
         std::future<int> early;
-        if (chunked && i + kept == prefilled && sequence.size() < total)
+        // A fully resident model has no experts to bring in. Its single draft can instead
+        // reuse the chunk's scratch space and the text embeddings before lending the buffer.
+        const bool draft_chunk =
+            chunked && resident && n_variants > 0 && m_.slot_count() == 1 && rows.empty() && kept > 256;
+        if (chunked && i + kept == prefilled && sequence.size() < total && !draft_chunk)
             early = std::async(std::launch::async, [this] { return m_.lend_chunk(true); });
         // The draft layer over the window's kept positions i .. i + kept - 1: the KV-only pass at prompt positions
         // whose next token is known, then drafts from the argmax at the last position while tokens are still to be
         // generated (the KV-only pass at the window's other positions in the same call). A chunk's positions go
-        // kMaxColumns at a time, each group's residuals staged into the window columns.
+        // kMaxColumns at a time after any rows handled directly from the chunk.
         const bool checkpoint = chunked && boundary != boundaries.end() && boundary->first == i + kept;
         // The final speculative pass can overwrite the oldest ring rows. Save them before that pass.
         const bool last_checkpoint = checkpoint && i + kept == prompt.size() && draft_;
         const size_t before_save = kept - static_cast<size_t>(last_checkpoint);
-        for (size_t v = 0; v < n_variants; ++v)
-            for (size_t g = 0; g < before_save; g += static_cast<size_t>(model::kMaxColumns)) {
+        for (size_t v = 0; v < n_variants; ++v) {
+            DraftStats& st = out.variants[v];
+            int done = 0;
+            if (draft_chunk) {
+                const auto start_kv = Clock::now();
+                done = draft_->prefill(static_cast<int>(v), static_cast<int>(i), static_cast<int>(kept));
+                st.kv_positions += done;
+                st.kv_ms += ms_since(start_kv);
+            }
+            for (size_t g = static_cast<size_t>(done); g < before_save; g += static_cast<size_t>(model::kMaxColumns)) {
                 const size_t at = i + g, count = std::min<size_t>(before_save - g, model::kMaxColumns);
                 const bool kv_only = at + count < prompt.size();
                 if (!kv_only && sequence.size() >= total)
@@ -296,14 +311,13 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     m_.stage_residuals(static_cast<int>(g), static_cast<int>(count));
                 const auto draft_start = Clock::now();
                 const int position = static_cast<int>(at);
-                DraftStats& st = out.variants[v];
                 if (kv_only) {
                     draft_->run(static_cast<int>(v), position, std::span(&prompt[at + 1], count), 0, scratch);
                 } else {
                     std::vector<int32_t> after(sequence.begin() + static_cast<std::ptrdiff_t>(at + 1),
                                                sequence.begin() + static_cast<std::ptrdiff_t>(at + count));
                     after.push_back(next);
-                    draft_->run(static_cast<int>(v), position, after, r.draft_depth, st.drafts.emplace_back());
+                    draft_->run(static_cast<int>(v), position, after, first_depth, st.drafts.emplace_back());
                     out.extended = position + static_cast<int>(count) - 1;
                 }
                 (kv_only ? st.kv_ms : st.draft_ms) += ms_since(draft_start);
@@ -312,6 +326,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 else
                     ++st.draft_steps;
             }
+        }
         if (checkpoint) {
             if (draft_)
                 m_.stage_residuals(static_cast<int>(kept) - 1, 1);
@@ -323,7 +338,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 for (size_t v = 0; v < n_variants; ++v) {
                     auto& st = out.variants[v];
                     const auto began = Clock::now();
-                    draft_->run(static_cast<int>(v), static_cast<int>(i + kept) - 1, std::span(&next, 1), r.draft_depth,
+                    draft_->run(static_cast<int>(v), static_cast<int>(i + kept) - 1, std::span(&next, 1), first_depth,
                                 st.drafts.emplace_back());
                     out.extended = static_cast<int>(i + kept) - 1;
                     st.draft_ms += ms_since(began);
@@ -415,12 +430,20 @@ Result Generator::generate(const Request& r, const Observer& o) {
             const auto short_copy =
                 text(model::matching_continuation(sequence, std::min(depth, model::kMaxColumns - 1)));
             if (!short_copy.empty() && depth >= kCopyFirst && run >= gate) {
-                const auto passage = text(
-                    model::matching_continuation(sequence, std::min(depth, reach), sequence.size() - prompt.size()));
                 const auto stop = [&](int32_t id) {
                     return id == static_cast<int32_t>(m_.config().eos_token) ||
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();
                 };
+                // A greedy reply that has copied from its first token can finish in one check. Require
+                // room for the whole remaining output and keep the usual ramp for edits or a stop token.
+                const size_t generated_count = sequence.size() - prompt.size();
+                if (!r.sample && depth > reach && static_cast<size_t>(depth) == total - sequence.size() - 1) {
+                    const auto tail = text(model::matching_reply_tail(sequence, depth, generated_count));
+                    if (tail.size() == static_cast<size_t>(depth) && std::none_of(tail.begin(), tail.end(), stop))
+                        return tail;
+                }
+                const auto passage =
+                    text(model::matching_continuation(sequence, std::min(depth, reach), generated_count));
                 // a passage that ends sooner goes in short windows: a narrow chunk costs more a token
                 const auto end = std::find_if(passage.begin(), passage.end(), stop);
                 if (end - passage.begin() >= kCopyFirst)
@@ -443,7 +466,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 gains = policy.chances(use);
             } else if (used_copy)
                 use = static_cast<int>(copy.size());
-            else if (adaptive) {
+            else if (adaptive && !d.empty()) {  // a zero-depth pass left no new probabilities
                 for (size_t j = 0; j < d.size(); ++j)
                     policy.more(static_cast<int>(j) + 1, d[j].prob);  // records the probabilities
                 use = policy.width();
@@ -535,7 +558,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
             for (int g = 0; g < extend; g += model::kMaxColumns) {
                 const int count = std::min(extend - g, model::kMaxColumns);
                 const bool last = g + count == extend;
-                const int depth = !continuing || !last || !copy.empty() ? 0 : alone ? r.spec : shared_drafts();
+                const int depth =
+                    !continuing || !last || !copy.empty()
+                        ? 0
+                        : std::min(alone ? r.spec : shared_drafts(), static_cast<int>(total - sequence.size() - 1));
                 chance = 1.0;
                 if (wide)
                     m_.stage_residuals(g, count);

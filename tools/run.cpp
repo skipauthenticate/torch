@@ -101,6 +101,8 @@ constexpr const char* kUsage =
     "                  expected tokens per millisecond, learned online; drafts all D first) or adaptive-stop (also\n"
     "                  stops drafting early; default adaptive-stop) or adaptive-tight (also stops once a draft would\n"
     "                  not be verified)\n"
+    "                  In quiet greedy runs with prefill, adaptive policies can check longer passages from the\n"
+    "                  prompt. D limits the draft model. The full model checks every copied token.\n"
     "  --carry-policy  with --then, the adaptive policy keeps what it learned from the request before (one process)\n"
     "  --vision FILE   load the vision encoder (the model's mmproj file) for --image\n"
     "  --image FILE    an image (binary PPM, sides multiples of 32 pixels: tools/prepare_image.py); repeatable. Each\n"
@@ -463,6 +465,7 @@ int run(int argc, char** argv) {
         if (quiet && (logits_file || json_file))
             throw Error("--quiet copies no logits, so it cannot be combined with --logits or --json.");
         options.logits = !quiet;
+        options.prefer_argmax = quiet && !sample && generate >= 16;
         const int swap_generate = options.swaps_per_window;  // --swap-prompt sets the prompt's windows apart
         if (swap_prompt >= 0)
             options.swaps_per_window = swap_prompt;
@@ -542,6 +545,8 @@ int run(int argc, char** argv) {
             request.max_tokens = generate;
             request.stop_ids = stop_ids;
             request.spec = spec;
+            if (spec > 0 && !sample && spec_policy != "fixed")
+                request.copy_depth = std::max(0, m.copy_window_limit() - 1);
             request.policy = spec_policy;
             request.carry_policy = carry_policy;
             request.draft_depth = draft_depth;
@@ -723,7 +728,10 @@ int run(int argc, char** argv) {
                     res.spec_ms / windows, res.verify_ms / windows, (res.extend_ms + first) / windows,
                     (res.spec_ms - res.verify_ms - res.extend_ms) / windows);
                 std::printf("speculative acceptance by depth (accepted / verified with the earlier drafts accepted):");
-                for (size_t j = 0; j < res.depth_tried.size(); ++j)
+                size_t depths = res.depth_tried.size();
+                while (depths > static_cast<size_t>(spec) && !res.depth_tried[depths - 1])
+                    --depths;
+                for (size_t j = 0; j < depths; ++j)
                     std::printf(" %d/%d", res.depth_accepted[j], res.depth_tried[j]);
                 std::printf("\n");
             }
