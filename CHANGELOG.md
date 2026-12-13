@@ -3,6 +3,20 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.15] - 2026-12-13
+
+### Changed
+
+- Torch processes fresh Qwen4 prompts faster. It reuses identical input calculations within a prompt and prepares
+  draft keys and values in larger groups. It also reduces memory reads for attention and expert calculations.
+- Torch checks a complete matching passage in one pass when that passage can finish a greedy reply. The main model
+  still verifies every token. For eligible quiet command-line runs, Torch uses upper bounds to exclude output rows
+  that cannot win. It uses the original weights for all remaining rows. Sampling keeps the full score calculation.
+- On the Jetson AGX Orin, Qwen4-35B-A3B UD-Q6_K_XL processed 1,067.48 fresh prompt tokens per second, up 10.88%
+  from 0.8.14. Generation improved by 5.64% on code review, 4.95% on prose and 175.91% on repeated text.
+  All 4,608 timed output tokens matched 0.8.14. A separate test matched every byte of the prediction scores
+  at 2,304 positions. See the [test settings and results](docs/performance.md#measurements-for-the-new-prompt-calculations-and-score-search).
+
 ## [0.8.14] - 2026-12-11
 
 ### Added
