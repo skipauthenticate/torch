@@ -872,6 +872,60 @@ matrices at all eight two-byte offsets in a 16-byte line.
 All 384 output tokens in a sampling test also matched the release (temperature 1, top-p 0.95,
 top-k 20 and seed 7).
 
+### Expert outputs for one to eight tokens on Qwen4
+
+The down projection converts each expert's result back to 2,048 values. The Qwen4 calculation
+uses 512 inputs for each of eight selected experts and one shared expert. Its eight versions
+use the exact number of tokens in the group. This lets the compiler calculate the distances
+between rows and between the results for each token. The order of the products and sums
+stays the same.
+
+I tested this calculation on the Jetson AGX Orin. I used the expert selections from eight
+layers and requests. Each entry below uses the sum of median times from the eight cases.
+I compared the output bytes for each case with separate calculations of the expert results
+and the weighted sum.
+
+| Tokens in the group | Speed gain for the down projection | Smallest gain in the eight cases |
+|---|---:|---:|
+| 1 | 1.9% | 1.5% |
+| 2 | 1.7% | 1.3% |
+| 3 | 2.2% | 1.4% |
+| 4 | 2.4% | 1.6% |
+| 5 | 2.7% | 1.8% |
+| 6 | 3.6% | 2.2% |
+| 7 | 4.2% | 2.4% |
+| 8 | 5.4% | 3.2% |
+
+The outputs matched in all 64 cases. The matrix tests also passed when all tokens selected
+the same eight experts and each token could assign each expert a different rank.
+
+I compared the new calculation with revision `492f88f` on a Jetson AGX Orin. I used
+Qwen4-35B-A3B UD-Q6_K_XL, a context of 262,144 tokens and exact prompt calculations in
+groups of 4,096. The Q8_0 draft used 40,960 vocabulary rows and up to five proposals.
+Each run used a warm-up, then three requests of each type. Each request had 4,107 fresh
+input tokens and 256 output tokens. The rates are medians in tokens per second.
+
+| Version | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Previous, two runs | 1,035.67 | 70.02 | 66.045 | 387.87 |
+| New, three runs | 1,035.26 | 70.68 | 66.79 | 389.36 |
+
+I ran one comparison in each order. Generation took less time in 17 of 18 requests. One
+repeated reply took 21 milliseconds longer. Across the 18 requests, generation saved
+about 414 milliseconds. Prompt processing took 43 milliseconds longer in total. This
+change affects the short verification groups only. The prompt code stays the same.
+
+Timing affects how many proposals the draft makes. I ran two more comparisons that
+used the same proposal decisions within each pair. Generation took less time for 16
+of 18 requests and saved about 109 milliseconds in total (0.22%). The time fell for
+each of the three types of text in aggregate. These tests do not establish the speed
+for every request.
+
+All 6,912 tokens from the three ordinary runs matched Torch 0.8.14. All 384 sampled
+tokens with seed 7 also matched. In a separate test, the SHA-256 checksum matched
+the release calculation for 2,288,517,120 bytes of prediction scores across all
+2,304 output positions. The timed tests did not write the scores.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

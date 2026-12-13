@@ -1191,8 +1191,18 @@ struct MoeDownArgs {
 // gemv_q8_direct_kernel (shared) do. The products wait in shared memory (row i's route (c, r) at c * k + r, the shared
 // expert's after the routes) for the combine, which sums each column's in its rank order, as moe_combine_kernel does.
 // The block first quantizes the shared expert's h and stages every activation block.
-template <int kCols, Type TR>  // the window's columns, rounded up as with_moe_columns does; the routed format
+// kCols is the exact window size for Qwen4 and an upper bound for other shapes.
+template <int kCols, Type TR, bool kQwen4 = false>
 __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDownArgs a) {
+    if constexpr (kQwen4) {
+        // Keep the activation and output strides constant, including windows of 3, 5, 6 and 7.
+        a.window = kCols;
+        a.rows = 2048;
+        a.k = 8;
+        a.units = a.shared_units = 512 / 32;
+        a.row_bytes = 512 / 256 * 210;
+        a.shared_row_bytes = 512 / 32 * 34;
+    }
     extern __shared__ uint4 shared[];
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
@@ -2290,11 +2300,21 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
         return;
     }
     const size_t bytes = moe_down_shared_bytes(k, cols, shared_cols, window);
-    with_moe(window, routed, [&]<int C, Type TR>() {
-        allow_shared(moe_down_kernel<C, TR>, bytes);
-        moe_down_kernel<C, TR>
-            <<<blocks_for(rows, kMoeDownWarps * kMoeDownRows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
-    });
+    const auto launch = [&](auto kernel) {
+        allow_shared(kernel, bytes);
+        kernel<<<blocks_for(rows, kMoeDownWarps * kMoeDownRows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
+    };
+    if (routed == Type::Q6_K && shared_type == Type::Q8_0 && rows == 2048 && cols == 512 && shared_cols == 512 &&
+        k == 8 && window >= 1 && window <= 8) {
+        // Rounding up the width would change the offsets in shared memory.
+        static void (*const exact[])(MoeDownArgs) = {
+            moe_down_kernel<1, Type::Q6_K, true>, moe_down_kernel<2, Type::Q6_K, true>,
+            moe_down_kernel<3, Type::Q6_K, true>, moe_down_kernel<4, Type::Q6_K, true>,
+            moe_down_kernel<5, Type::Q6_K, true>, moe_down_kernel<6, Type::Q6_K, true>,
+            moe_down_kernel<7, Type::Q6_K, true>, moe_down_kernel<8, Type::Q6_K, true>};
+        launch(exact[window - 1]);
+    } else
+        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_down_kernel<C, TR>); });
 }
 
 namespace {

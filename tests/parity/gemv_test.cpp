@@ -561,11 +561,12 @@ struct WindowRoutes {
     std::vector<int8_t> rank = std::vector<int8_t>(size_t{kSlots} * kernels::kMaxColumns, -1);
 };
 
-WindowRoutes window_routes(int columns, std::mt19937& rng, int routes = WindowRoutes::kRoutes) {
+WindowRoutes window_routes(int columns, std::mt19937& rng, int routes = WindowRoutes::kRoutes,
+                           int pool = WindowRoutes::kExperts) {
     WindowRoutes w;
     for (int c = 0; c < columns; ++c) {
-        std::vector<int> e(WindowRoutes::kExperts);
-        for (int i = 0; i < WindowRoutes::kExperts; ++i)
+        std::vector<int> e(static_cast<size_t>(pool));
+        for (int i = 0; i < pool; ++i)
             e[i] = i;
         std::shuffle(e.begin(), e.end(), rng);
         w.ids.insert(w.ids.end(), e.begin(), e.begin() + routes);
@@ -748,7 +749,7 @@ void check_q6k_planar(int kCols) {
 // byte for byte at Qwen4-35B-A3B's sizes and windows of 1 to 8 columns: gemv_q8_experts_window and gemv_q8_group
 // (SwiGLU) for gate and up; gemv_q8_experts_down_window, quantize_q8 and gemv_q8 of the shared expert, then
 // moe_combine, for down.
-void check_moe_fused(Type routed) {
+void check_moe_fused(Type routed, int pool = WindowRoutes::kExperts) {
     constexpr int E = 2048, FF = 512, SH = 512, K = 8, kSlots = WindowRoutes::kSlots;
     const Type shared = Type::Q8_0;
     CHECK(kernels::moe_fused_supports(routed, routed, shared, shared, E, FF, SH, K));
@@ -767,7 +768,7 @@ void check_moe_fused(Type routed) {
     std::mt19937 rng(129);
     bool same_gate_up = true, same_down = true;
     for (int T = 1; T <= kernels::kMaxColumns; ++T) {
-        WindowRoutes win = window_routes(T, rng, K);
+        WindowRoutes win = window_routes(T, rng, K, pool);
         std::vector<const uint8_t*> g_routes, g_unique, u_routes, u_unique, d_routes, d_unique;
         route_tables(win, dgate.get(), gate_bytes, g_routes, g_unique);
         route_tables(win, dup.get(), gate_bytes, u_routes, u_unique);
@@ -804,7 +805,8 @@ void check_moe_fused(Type routed) {
     }
     CHECK(same_gate_up);
     CHECK(same_down);
-    const std::string what = "moe fused 1-8 " + std::string(type_info(static_cast<uint32_t>(routed))->name) + " + Q8_0";
+    const std::string what = "moe fused 1-8 " + std::string(type_info(static_cast<uint32_t>(routed))->name) +
+                             " + Q8_0, pool " + std::to_string(pool);
     std::printf("%-40s gate+up %s, down %s\n", what.c_str(), same_gate_up ? "ok" : "FAIL", same_down ? "ok" : "FAIL");
 }
 
@@ -930,6 +932,8 @@ int main() {
         // a window's experts in two launches: Qwen4-35B-A3B's Q6_K experts and its draft layer's Q8_0 ones, with a
         // Q8_0 shared expert
         check_moe_fused(Type::Q6_K);
+        // Every token uses the same eight experts but can assign each a different rank.
+        check_moe_fused(Type::Q6_K, 8);
         check_moe_fused(Type::Q8_0);
         check_moe_down(Type::IQ4_NL, Type::IQ4_NL);
         check_moe_down(Type::Q2_0, Type::IQ4_NL);
