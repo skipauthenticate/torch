@@ -2085,28 +2085,45 @@ struct Model::Impl {
 
     // Settles a slot's last window, keeping its first n tokens: the convolution histories and the PLE ring take the
     // kept columns, and when n is short of the window the DeltaNet state is recomputed from the state before the window
-    // over the kept columns (the same kernel and order as the window, so bitwise the same state). The KV rows of the
+    // over the kept columns in the same arithmetic order, so the state is bitwise identical. The KV rows of the
     // dropped columns stay; they are rewritten before they are read.
     // One graph per slot, first column, DeltaNet state parity, kept columns and whether the state is replayed (n short
-    // of the window): the commit's ~70 small launches cost ~0.3 ms of host time launched one by one.
+    // of the window). Outside the Qwen4 path the graph avoids dozens of host launches per update.
     std::map<uint64_t, cudaGraphExec_t> commit_graphs;
 
     void enqueue_commit(const Slot& s, int n) {
         const int DS = cfg.ssm_head_dim, QK = cfg.ssm_k_heads * DS, HV = cfg.ssm_v_heads, CC = cfg.conv_channels();
         const Buffers& c = cols[0];
         const int64_t f = s.first;  // the window inputs of the slot's columns
-        for (int il = 0; il < cfg.n_layer; ++il) {
-            const size_t l = static_cast<size_t>(il);
-            if (!cfg.recurrent(il))
-                continue;
-            const float* conv = c.win_conv[l] + f * CC;
-            if (n < s.window) {
+        if (cfg.n_layer == 40 && cfg.full_attention_interval == 4 && DS == 128 && cfg.ssm_k_heads == 16 && HV == 32 &&
+            n >= 1 && n <= 8) {
+            kernels::Qwen4Commit updates{};
+            int index = 0;
+            for (int il = 0; il < cfg.n_layer; ++il) {
+                if (!cfg.recurrent(il))
+                    continue;
+                const size_t l = static_cast<size_t>(il);
                 const Layer& L = weights->layers[l];
-                kernels::gdn_window(s.state_in(l), s.state_out(l), conv, conv + QK, conv + 2 * QK, CC,
-                                    c.win_alpha[l] + f * HV, c.win_beta[l] + f * HV, L.dt_bias, L.a, nullptr, c.o,
-                                    cfg.ssm_k_heads, HV, 1.0f / std::sqrt(static_cast<float>(DS)), n, stream);
+                const float* conv = c.win_conv[l] + f * CC;
+                updates.layers[index++] = {
+                    s.state_in(l), conv + QK, conv + 2 * QK,  c.win_alpha[l] + f * HV, c.win_beta[l] + f * HV,
+                    L.dt_bias,     L.a,       s.state_out(l), c.win_qkv[l] + f * CC,   s.st.conv_state[l]};
             }
-            kernels::conv_commit(s.st.conv_state[l], c.win_qkv[l] + f * CC, CC, n, stream);
+            kernels::qwen4_commit(updates, n, n < s.window, stream);
+        } else {
+            for (int il = 0; il < cfg.n_layer; ++il) {
+                const size_t l = static_cast<size_t>(il);
+                if (!cfg.recurrent(il))
+                    continue;
+                const float* conv = c.win_conv[l] + f * CC;
+                if (n < s.window) {
+                    const Layer& L = weights->layers[l];
+                    kernels::gdn_window(s.state_in(l), s.state_out(l), conv, conv + QK, conv + 2 * QK, CC,
+                                        c.win_alpha[l] + f * HV, c.win_beta[l] + f * HV, L.dt_bias, L.a, nullptr, c.o,
+                                        cfg.ssm_k_heads, HV, 1.0f / std::sqrt(static_cast<float>(DS)), n, stream);
+                }
+                kernels::conv_commit(s.st.conv_state[l], c.win_qkv[l] + f * CC, CC, n, stream);
+            }
         }
         const int HCD = cfg.hc * cfg.n_embd;
         kernels::ple_commit(s.st.ple_history, c.ple_x + f * HCD, HCD, c.pos + f, n, stream);

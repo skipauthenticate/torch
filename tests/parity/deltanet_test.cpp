@@ -341,12 +341,63 @@ void check_qwen4(int columns) {
     CHECK(std::memcmp(end.data(), next.download().data(), next.bytes()) == 0);
 }
 
+void check_commit() {
+    constexpr int layers = kernels::Qwen4Commit::kLayers, stride = 8192, width = 8, head = 128, heads = 32;
+    constexpr int one = head * head * heads;
+    const auto values = [](int count, uint32_t seed) {
+        return test::random_floats(static_cast<size_t>(count), -0.2f, 0.2f, seed);
+    };
+    const auto history = values(layers * 3 * stride, 81);
+    DeviceBuffer<float> inputs(values(layers * width * stride, 82)), conv(values(layers * width * stride, 83)),
+        alpha(values(layers * width * heads, 84)), beta(values(layers * width * heads, 85)),
+        dt(values(layers * heads, 86)), rate(test::random_floats(layers * heads, -1.0f, -0.1f, 87)),
+        state(values(layers * one, 88)), next(layers * one), expected(layers * one), before(history), after(history),
+        out(width * heads * head);
+    const auto untouched = state.download();
+    kernels::Qwen4Commit batch{};
+    for (int i = 0; i < layers; ++i) {
+        const float* v = conv.get() + i * width * stride;
+        batch.layers[i] = {state.get() + i * one,
+                           v + 2048,
+                           v + 4096,
+                           alpha.get() + i * width * heads,
+                           beta.get() + i * width * heads,
+                           dt.get() + i * heads,
+                           rate.get() + i * heads,
+                           next.get() + i * one,
+                           inputs.get() + i * width * stride,
+                           after.get() + i * 3 * stride};
+    }
+    for (int n = 1; n <= width; ++n) {
+        before.upload(history);
+        for (int i = 0; i < layers; ++i) {
+            const auto& l = batch.layers[i];
+            kernels::conv_commit(before.get() + i * 3 * stride, l.inputs, stride, n, nullptr);
+            kernels::gdn_window(l.state, expected.get() + i * one, l.keys - 2048, l.keys, l.values, stride, l.alpha,
+                                l.beta, l.dt_bias, l.a, nullptr, out.get(), 16, heads,
+                                1.0f / std::sqrt(static_cast<float>(head)), n, nullptr);
+        }
+        const auto hs = before.download(), ss = expected.download();
+        for (bool replay : {true, false}) {
+            after.upload(history);
+            if (replay)
+                TORCH_CUDA_CHECK(cudaMemset(next.get(), 0xff, next.bytes()));
+            else
+                next.upload(untouched);
+            kernels::qwen4_commit(batch, n, replay, nullptr);
+            CHECK(std::memcmp((replay ? ss : untouched).data(), next.download().data(), next.bytes()) == 0);
+            CHECK(std::memcmp(hs.data(), after.download().data(), after.bytes()) == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
         check_conv(6);
         check_step(4);
+        check_commit();
         for (int n : {2, 3, 4, 5, 6, 7, 8, 9, 11, 64, 127, 128, 129, 219, 255, 256, 257, 4096})
             check_qwen4(n);
         for (auto [columns, accepted] :

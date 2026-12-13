@@ -1012,6 +1012,65 @@ Torch 0.8.14. The 384 sampled tokens with seed 7 also matched. In a separate
 test, the SHA-256 checksum matched all 2,288,517,120 bytes of prediction scores
 for 2,304 output positions.
 
+### Update the 30 recurrent layers together on Qwen4
+
+After checking proposed tokens, the model keeps the accepted part of the
+group. Each recurrent layer already has the inputs for those positions.
+A single launch can update the history of all 30 layers. If a proposal
+failed, the same launch also rebuilds the state after the last accepted
+token. It uses the same order of products, sums and rounding as the
+original calculation. The model already has the output vectors, so the
+update can omit the sums that produce those vectors.
+
+This path applies to groups of one to eight accepted tokens in a 40-layer
+model with full attention every fourth layer, 16 key heads, 32 value heads
+and 128 values per head. The other layouts keep the previous path.
+
+I used the same nine requests and settings as above on the Jetson AGX Orin.
+I ran the previous version (510820a) once between two runs of this change.
+Each request started with an empty context. Rates are in tokens per second.
+The first four rows give medians. The last row divides the total number
+of tokens by the total time to generate the replies.
+
+| Work | Torch 0.8.14 | Before | After |
+|---|---:|---:|---:|
+| Fresh prompt | 962.71 | 1,042.33 | 1,043.96 |
+| Code review | 69.625 | 70.76 | 70.845 |
+| Prose | 66.365 | 66.93 | 67.41 |
+| Repeated text | 143.20 | 389.76 | 389.805 |
+| All replies | 82.10 | 94.88 | 95.21 |
+
+The change applies during generation. The small difference in prompt
+speed may be timing variation. The two runs saved 170 milliseconds in
+generation compared with twice the time of the middle run. Eight of 18
+individual replies took longer. The number of proposals can change when
+the times change.
+
+I repeated the tests twice with identical proposal decisions in each
+pair. I reversed the order in the second pair. The first pair checked
+2,379 proposals in 580 groups. The second checked 2,388 in 577 groups.
+Generation saved 100 and 99 milliseconds respectively. Fifteen of 18
+replies took less time. The combined rate rose from 94.47 to 94.85 tokens
+per second, a gain of 0.41%. The gain can vary across inputs.
+
+The table below gives the median time in microseconds for the update
+alone. I used CUDA graphs to repeat the same sequence of operations on
+the graphics processor. I measured each case 15 times with five repeats
+per measurement.
+
+| Tokens kept | History before | History after | State and history before | State and history after |
+|---|---:|---:|---:|---:|
+| 1 | 223.38 | 92.21 | 931.16 | 699.58 |
+| 2 | 91.55 | 53.38 | 978.95 | 732.02 |
+| 4 | 97.91 | 58.82 | 1,093.45 | 769.53 |
+| 8 | 98.13 | 58.37 | 1,306.34 | 821.17 |
+
+All eight sizes passed byte comparisons for both the history and the
+state. The 4,608 output tokens in the two ordinary tests matched Torch
+0.8.14. The separate score test matched the SHA-256 checksum for all
+2,288,517,120 bytes of prediction scores at 2,304 output positions.
+All 384 sampled tokens in a separate run with seed 7 also matched.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

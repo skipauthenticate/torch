@@ -118,13 +118,7 @@ __global__ void __launch_bounds__(kThreads)
 
 // New history = the last three of (old rows ++ the first `accepted` columns of x); one thread per channel reads its old
 // rows before writing, so it updates in place.
-__global__ void __launch_bounds__(kThreads)
-    conv_commit_kernel(float* state, const float* x, int channels, int accepted, const int32_t* accepted_ptr) {
-    if (accepted_ptr != nullptr)
-        accepted = *accepted_ptr;
-    const int c = blockIdx.x * kThreads + threadIdx.x;
-    if (c >= channels)
-        return;
+__device__ __forceinline__ void commit_channel(float* state, const float* x, int channels, int accepted, int c) {
     float next[3];
     for (int r = 0; r < 3; ++r) {
         const int u = accepted - 3 + r;
@@ -132,6 +126,69 @@ __global__ void __launch_bounds__(kThreads)
     }
     for (int r = 0; r < 3; ++r)
         state[r * int64_t{channels} + c] = next[r];
+}
+
+__global__ void __launch_bounds__(kThreads)
+    conv_commit_kernel(float* state, const float* x, int channels, int accepted, const int32_t* accepted_ptr) {
+    if (accepted_ptr != nullptr)
+        accepted = *accepted_ptr;
+    const int c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= channels)
+        return;
+    commit_channel(state, x, channels, accepted, c);
+}
+
+// A replay has already computed the outputs for the accepted columns. Only
+// the state is needed now. All layers can read their saved inputs in parallel.
+__global__ void __launch_bounds__(kHeadDim) qwen4_commit_kernel(Qwen4Commit batch, int n, int heads) {
+    constexpr int channels = 8192;
+    const auto& l = batch.layers[blockIdx.y];
+    const int h = blockIdx.x, j = threadIdx.x;
+    if (h >= heads) {
+        commit_channel(l.history, l.inputs, channels, n, (h - heads) * kHeadDim + j);
+        return;
+    }
+    // Keep the keys and the two factors for the entire accepted part of the window.
+    __shared__ __align__(16) float keys[8][kHeadDim];
+    __shared__ float2 factors[8];
+    if (j < n) {
+        const int at = j * 32 + h;
+        const float b = sigmoid(l.beta[at]);
+        const float g = softplus(l.alpha[at] + l.dt_bias[h]) * l.a[h];
+        factors[j] = make_float2(b, expf(g));
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+        if (t < n)
+            keys[t][j] = l.keys[t * channels + (h % 16) * kHeadDim + j];
+    const int base = h * kHeadDim * kHeadDim + j;
+    float state[kHeadDim];
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        state[i] = l.state[base + i * kHeadDim];
+    __syncthreads();
+    float kv = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        kv += state[i] * keys[0][i];
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        const float decay = factors[t].y;
+        const float v = l.values[t * channels + h * kHeadDim + j];
+        const float delta = (v - decay * kv) * factors[t].x;
+        // Accumulate the next key sum from the same rounded state as gdn_window.
+        // The final sum is unused. Keep its reads inside the accepted positions.
+        const float* following = keys[t + 1 < n ? t + 1 : t];
+        kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kHeadDim; ++i) {
+            state[i] = __fmaf_rn(decay, state[i], __fmul_rn(keys[t][i], delta));
+            kv += state[i] * following[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kHeadDim; ++i)
+        l.next[base + i * kHeadDim] = state[i];
 }
 
 // The window form of gdn_step: one block per value head walks the columns in order with the state column in registers,
@@ -327,6 +384,12 @@ void gdn_window(const float* state_in, float* state_out, const float* q, const f
     gdn_window_kernel<false><<<v_heads, kHeadDim, 0, stream>>>(state_in, state_out, q, k, v, x_stride, alpha, beta,
                                                                dt_bias, a, gates, out, k_heads, v_heads, scale, 0,
                                                                columns, window);
+}
+
+void qwen4_commit(const Qwen4Commit& batch, int accepted, bool replay, cudaStream_t stream) {
+    const int heads = replay ? 32 : 0;
+    qwen4_commit_kernel<<<dim3(heads + 8192 / kHeadDim, Qwen4Commit::kLayers), kHeadDim, 0, stream>>>(batch, accepted,
+                                                                                                      heads);
 }
 
 }  // namespace torch::kernels
