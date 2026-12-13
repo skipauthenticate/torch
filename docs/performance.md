@@ -674,6 +674,30 @@ These runs did not establish a generation speed improvement.
 All 4,608 output token IDs matched. In a separate test on three prompts, I compared the raw
 32-bit scores for 32 positions per prompt with single-token generation. All 95,354,880 bytes matched.
 
+### Skip drafts past the output limit
+
+When a request has room for one more token, the full model can predict it directly.
+Each additional position can use one draft. The prompt predicts the first output token.
+For a two-token answer, the draft layer only needs to update its attention keys and values.
+
+On the same Jetson, I compared this change with 6d28cf2 at the settings above. I took the first
+129 tokens of each of the nine prompts and requested two output tokens. I excluded one warm-up.
+Each request finished sooner and produced the same tokens.
+
+| Median time for two tokens | Before | After |
+|---|---:|---:|
+| Generation, including the initial drafts | 30.28 ms | 24.42 ms |
+| Prompt and generation together | 378.40 ms | 370.32 ms |
+
+The combined time counts the initial drafts once. The generation rate rose from 66.06 to
+81.91 tokens per second for these short answers. For the 256-token answers, the changes
+were small. Review went from 69.40 to 69.90 tokens per second, prose from 65.99 to 66.39
+and repeated text from 142.95 to 142.46. All 2,304 output tokens matched the release.
+
+The test `batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens` checks the output
+limit with fixed and adaptive draft counts. It compares each answer with direct generation.
+It tests both greedy selection and sampling with a fixed seed.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

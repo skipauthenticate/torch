@@ -190,6 +190,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
     out.variants.resize(n_variants);
     std::vector<model::Drafted> scratch;
     size_t total = prompt.size() + static_cast<size_t>(r.max_tokens);  // lowered when a stop id or the caller stops
+    // Each verification also predicts the token after the accepted drafts. The prompt already predicts
+    // token one, so at most max_tokens - 2 draft positions can help the first window.
+    const int first_depth = r.spec > 0 ? std::min(r.draft_depth, std::max(0, r.max_tokens - 2)) : r.draft_depth;
     // How many of the new tokens count when generation must stop after them (a stop id, which counts, or the caller's
     // on_tokens returning false); 0 to go on.
     const auto stops = [&](std::span<const int32_t> tokens) {
@@ -303,7 +306,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     std::vector<int32_t> after(sequence.begin() + static_cast<std::ptrdiff_t>(at + 1),
                                                sequence.begin() + static_cast<std::ptrdiff_t>(at + count));
                     after.push_back(next);
-                    draft_->run(static_cast<int>(v), position, after, r.draft_depth, st.drafts.emplace_back());
+                    draft_->run(static_cast<int>(v), position, after, first_depth, st.drafts.emplace_back());
                     out.extended = position + static_cast<int>(count) - 1;
                 }
                 (kv_only ? st.kv_ms : st.draft_ms) += ms_since(draft_start);
@@ -323,7 +326,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 for (size_t v = 0; v < n_variants; ++v) {
                     auto& st = out.variants[v];
                     const auto began = Clock::now();
-                    draft_->run(static_cast<int>(v), static_cast<int>(i + kept) - 1, std::span(&next, 1), r.draft_depth,
+                    draft_->run(static_cast<int>(v), static_cast<int>(i + kept) - 1, std::span(&next, 1), first_depth,
                                 st.drafts.emplace_back());
                     out.extended = static_cast<int>(i + kept) - 1;
                     st.draft_ms += ms_since(began);
@@ -443,7 +446,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 gains = policy.chances(use);
             } else if (used_copy)
                 use = static_cast<int>(copy.size());
-            else if (adaptive) {
+            else if (adaptive && !d.empty()) {  // a zero-depth pass left no new probabilities
                 for (size_t j = 0; j < d.size(); ++j)
                     policy.more(static_cast<int>(j) + 1, d[j].prob);  // records the probabilities
                 use = policy.width();
@@ -535,7 +538,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
             for (int g = 0; g < extend; g += model::kMaxColumns) {
                 const int count = std::min(extend - g, model::kMaxColumns);
                 const bool last = g + count == extend;
-                const int depth = !continuing || !last || !copy.empty() ? 0 : alone ? r.spec : shared_drafts();
+                const int depth =
+                    !continuing || !last || !copy.empty()
+                        ? 0
+                        : std::min(alone ? r.spec : shared_drafts(), static_cast<int>(total - sequence.size() - 1));
                 chance = 1.0;
                 if (wide)
                     m_.stage_residuals(g, count);

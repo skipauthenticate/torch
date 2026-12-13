@@ -27,6 +27,8 @@
 //       its block checkpoints: board_gates.py agents-dry), which share their blocks. X (greedy) and Z (sampled) fully
 //       prefilled on an empty cache; then Y, X and Z in turn, where X and Z restore the longest block Y saved: their
 //       tokens must equal the fully prefilled ones.
+//   batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens
+//       Short requests must use only the draft positions that can affect the output.
 //   batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...
 //       One slot per prompt: each takes its prompt and one token (one after another), then every slot decodes TOKENS
 //       more at once from there (greedy, the server's speculation): the tokens per second of all slots together, and
@@ -243,6 +245,44 @@ struct Engine {
         return r;
     }
 };
+
+int budget(char** argv) {
+    Engine e(argv[2], argv[3], argv[4], argv[5], 1);
+    auto prompt = read_tokens(argv[6]);
+    prompt.resize(std::min<size_t>(prompt.size(), 129));
+    for (bool sample : {false, true}) {
+        runtime::Request r = e.request(prompt, 12);
+        r.sample = sample;
+        r.sampling.temperature = 1.0f;
+        r.sampling.top_k = 20;
+        r.sampling.top_p = 0.95f;
+        r.seed = 77;
+        r.spec = r.draft_depth = 0;
+        e.generators[0]->forget();
+        const auto reference = e.generate(0, r).sequence;
+        expect(reference.size() == prompt.size() + 12, "short reference");
+        r.spec = r.draft_depth = 5;
+        for (const char* policy : {"fixed", "adaptive-stop"}) {
+            r.policy = policy;
+            r.carry_policy = true;
+            for (int n : {12, 1, 2, 3, 4, 6, 7, 8}) {
+                r.max_tokens = n;
+                e.generators[0]->forget();
+                const auto out = e.generate(0, r);
+                expect(out.sequence.size() == prompt.size() + static_cast<size_t>(n) &&
+                           std::equal(out.sequence.begin(), out.sequence.end(), reference.begin()),
+                       "short request differs from direct generation");
+                expect(out.window_tokens == n - 1, "verification passed the output limit");
+                const auto& drafts = out.variants.at(0).drafts.at(0);
+                expect(static_cast<int>(drafts.size()) == std::clamp(n - 2, 0, r.spec), "initial draft depth");
+                if (n <= 2)
+                    expect(out.verified_drafts == 0, "verified unused drafts");
+            }
+        }
+    }
+    progress("budget: all short requests matched direct generation");
+    return 0;
+}
 
 int prefix(char** argv) {
     constexpr size_t kBlock = 3000;
@@ -469,6 +509,8 @@ int main(int argc, char** argv) try {
         return requests(argc, argv);
     if (argc >= 8 && std::strcmp(argv[1], "speed") == 0)
         return speed(argc, argv);
+    if (argc == 7 && std::strcmp(argv[1], "budget") == 0)
+        return budget(argv);
     if (argc == 8 && std::strcmp(argv[1], "prefix") == 0)
         return prefix(argv);
     if (argc >= 7 && std::strcmp(argv[1], "alone") == 0)
@@ -479,6 +521,7 @@ int main(int argc, char** argv) try {
                  "usage: batch_test windows MODEL CONTEXT STEPS PROMPT.tokens...\n"
                  "       batch_test requests MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
                  "       batch_test speed MODEL CONTEXT DRAFT VOCAB TOKENS PROMPT.tokens...\n"
+                 "       batch_test budget MODEL CONTEXT DRAFT VOCAB PROMPT.tokens\n"
                  "       batch_test prefix MODEL CONTEXT DRAFT VOCAB A.tokens B.tokens\n"
                  "       batch_test alone MODEL CONTEXT DRAFT VOCAB PROMPT.tokens...\n"
                  "       batch_test block MODEL CONTEXT DRAFT VOCAB X Y Z\n");
