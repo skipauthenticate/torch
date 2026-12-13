@@ -77,9 +77,11 @@ void attention_decode(const float* q, const float* gate, int64_t q_stride, const
 // than a window with 8 or 12 query heads per KV head take a whole column per block (12: 8 and 4 in two launches) and
 // need none. With pages, the rows are read where the page table puts them.
 int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns);
+// visible is the last column's number of visible positions (including itself), or zero when unknown.
+// With a positive value, the lists must be those of index_select at those positions.
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,
                             int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream,
-                            const int32_t* pages = nullptr);
+                            const int32_t* pages = nullptr, int visible = 0);
 
 }  // namespace torch::kernels

@@ -1649,9 +1649,9 @@ struct Model::Impl {
                                              blocks);
                                 },
                                 g);
-                            kernels::attention_decode_cells(q, q + D, 2 * D, st.k_cache[l], st.v_cache[l],
-                                                            c.attn + g * (QS / 2), c.attn_scratch, pos, H, HKV, scale,
-                                                            c.cells, n, stream, st.pages);
+                            kernels::attention_decode_cells(
+                                q, q + D, 2 * D, st.k_cache[l], st.v_cache[l], c.attn + g * (QS / 2), c.attn_scratch,
+                                pos, H, HKV, scale, c.cells, n, stream, st.pages, batched ? chunk_pos[g] + n : 0);
                         } else {
                             kernels::attention_decode(q, q + D, 2 * D, st.k_cache[l], st.v_cache[l],
                                                       c.attn + g * (QS / 2), c.attn_scratch, pos, H, HKV, scale,

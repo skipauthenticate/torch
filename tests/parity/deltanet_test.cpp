@@ -347,7 +347,7 @@ int main() {
     try {
         check_conv(6);
         check_step(4);
-        for (int n : {2, 3, 4, 5, 6, 7, 8, 9, 64, 219, 256, 4096})
+        for (int n : {2, 3, 4, 5, 6, 7, 8, 9, 11, 64, 127, 128, 129, 219, 255, 256, 257, 4096})
             check_qwen4(n);
         for (auto [columns, accepted] :
              std::vector<std::pair<int, int>>{{1, 1},

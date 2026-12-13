@@ -561,11 +561,17 @@ __device__ __forceinline__ void halves_to_floats(const uint4& raw, float* f) {
     }
 }
 
-template <int kG, bool kPart = false>  // kPart: heads h0 .. h0 + kG - 1 of each KV head's, not all of them
+template <int kG, bool kPart = false, bool kFlat = false,
+          bool kDense = false>  // kPart: heads h0 .. h0 + kG - 1 of each KV head's, not all of them
 __global__ void __launch_bounds__(kColumnThreads, 2)
     attention_columns_kernel(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                              const uint16_t* v_cache, float* out, int heads, int kv_heads, int h0, float scale,
                              IndexCells cells, const int32_t* pages) {
+    if constexpr (kFlat) {
+        kv_heads = 2;
+        q_stride = 512;
+        pages = nullptr;
+    }
     constexpr int kHalf = kG / 2, kQuarter = kG / 4, kRing = kColumnRing, kAhead = kColumnAhead;
     // query heads hb .. hb + kG - 1 of column t
     const int kv = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid % kWarp, warp = tid / kWarp;
@@ -594,10 +600,10 @@ __global__ void __launch_bounds__(kColumnThreads, 2)
     // Cells 4g .. 4g + 3 of the list are block g's four rows or four consecutive tail rows: cache rows first + 0..3,
     // where a cell past the list reads the column's last row, or with no tail cells the last complete block's (it is
     // never used). The block is read whether or not g is selected, so the read need not wait for the cell counts.
-    const int last_row = tail - 1 + max(ncells - kIndexPool * nsel, 0);
+    const int last_row = kDense ? ncells - 1 : tail - 1 + max(ncells - kIndexPool * nsel, 0);
     const auto group_rows = [&](const uint16_t* cache, int g, const uint16_t** rows) {
-        const int block = list[min(g, kIndexTopBlocks - 1)];
-        const int first = g < nsel ? block * kIndexPool : tail + kIndexPool * (g - nsel);
+        const int block = kDense ? g : list[min(g, kIndexTopBlocks - 1)];
+        const int first = kDense || g < nsel ? block * kIndexPool : tail + kIndexPool * (g - nsel);
 #pragma unroll
         for (int r = 0; r < kIndexPool; ++r)
             rows[r] = cache + static_cast<uint32_t>(kv_row(pages, min(first + r, last_row))) * row_len;
@@ -664,8 +670,9 @@ __global__ void __launch_bounds__(kColumnThreads, 2)
 #pragma unroll
     for (int k = 0; k < kG * kHeadDim / kColumnThreads; ++k)
         query[tid + k * kColumnThreads] = staged[k];
-    for (int i = tid; i < nsel; i += kColumnThreads)
-        blocks[i] = list[i];
+    if constexpr (!kDense)
+        for (int i = tid; i < nsel; i += kColumnThreads)
+            blocks[i] = list[i];
     __syncthreads();
     list = blocks;
     for (int c = 0; c < scored; ++c) {
@@ -981,19 +988,28 @@ int64_t attention_cells_scratch_floats(int heads, int kv_heads, int columns) {
 void attention_decode_cells(const float* q, const float* gate, int64_t q_stride, const uint16_t* k_cache,
                             const uint16_t* v_cache, float* out, float* scratch, const int32_t* pos, int heads,
                             int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream,
-                            const int32_t* pages) {
+                            const int32_t* pages, int visible) {
     if (columns < 1 || columns > 65535)
         throw Error("attention_decode_cells takes 1 to 65,535 columns.");
     // A whole column per block (prefill batches): the 8 query heads of a KV head; of 12, the first 8 and the last 4 in
     // a second launch (a block of 12 would hold 120 KB of weights: one block of 4 warps an SM; blocks of 4 read each
     // K and V row three times).
-    const auto columns_kernel = [&]<int kG, bool kPart>(int h0) {
-        const auto kernel = attention_columns_kernel<kG, kPart>;
+    const auto columns_kernel = [&]<int kG, bool kPart, bool kFlat = false, bool kDense = false>(int h0) {
+        const auto kernel = attention_columns_kernel<kG, kPart, kFlat, kDense>;
         TORCH_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                               static_cast<int>(kColumnShared<kG>)));
         kernel<<<dim3(kv_heads, columns), kColumnThreads, kColumnShared<kG>, stream>>>(
             q, gate, q_stride, k_cache, v_cache, out, heads, kv_heads, h0, scale, cells, pages);
     };
+    // A short Qwen4 prompt in a contiguous cache. Before the index drops any
+    // block, the cell number is the cache row. Longer lists use the selected blocks.
+    // Smaller batches and longer contexts did not consistently benefit on Orin.
+    if (columns >= 32 && !pages && heads == 16 && kv_heads == 2 && q_stride == 512 && visible >= columns &&
+        visible <= 6144) {
+        if (visible <= kIndexPool * kIndexTopBlocks)
+            return columns_kernel.template operator()<8, false, true, true>(0);
+        return columns_kernel.template operator()<8, false, true>(0);
+    }
     if (columns > kMaxColumns && heads == kv_heads * 8)
         return columns_kernel.template operator()<8, false>(0);
     if (columns > kMaxColumns && heads == kv_heads * 12) {

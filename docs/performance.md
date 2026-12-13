@@ -926,6 +926,92 @@ tokens with seed 7 also matched. In a separate test, the SHA-256 checksum matche
 the release calculation for 2,288,517,120 bytes of prediction scores across all
 2,304 output positions. The timed tests did not write the scores.
 
+### Qwen4 prompt attention and recurrent updates
+
+I used the same nine requests and settings as in the expert output test above.
+Each request started with an empty context. The first four rates are medians
+in tokens per second. For the last rate, I divided the total number of output
+tokens by the total time for generation.
+
+| Work | Torch 0.8.14 | Before both changes | Both changes |
+|---|---:|---:|---:|
+| Fresh prompt | 962.71 | 1,035.26 | 1,044.14 |
+| Code review | 69.625 | 70.68 | 70.74 |
+| Prose | 66.365 | 66.79 | 66.875 |
+| Repeated text | 143.20 | 389.36 | 389.44 |
+| All replies | 82.10 | 94.68 | 94.72 |
+
+The three columns use two, three and two runs, respectively. The ordinary draft
+checks use at most six positions. Neither change applies to those checks. The
+changes can run when Torch checks a long passage from the prompt. The timing
+of earlier checks can also change the decisions of the draft model.
+
+#### Attention for the first 6,144 positions on Qwen4
+
+Attention reads earlier positions to calculate each new token. For the first 2,048 positions,
+all the complete groups of four positions fit in the index. Torch can use the position numbers
+directly. After that point, it reads the selected groups from the index. Both calculations
+use a fixed row width when 16 query heads share two pairs of key and value heads and the
+cache occupies one continuous range of memory. Other layouts use the original calculation.
+
+I measured both versions of the attention calculation on the Jetson AGX Orin for seven rounds
+per case. I compared all output bytes. All 150 cases matched. Two cases with 24 tokens took
+longer. The new code only runs for groups of at least 32 tokens that end within the first
+6,144 positions. All 110 cases in this range were faster.
+
+| Positions visible at the end of the group | Cases | Median speed gain | Smallest speed gain |
+|---|---:|---:|---:|
+| Up to 2,048 | 44 | 3.76% | 2.40% |
+| 2,049 to 6,144 | 66 | 2.98% | 0.84% |
+
+
+I compared the prompt times with and without this change twice. I ran the
+previous version between the two tests. In total the 18 prompts took 313
+milliseconds less. Generation took 19.5 milliseconds more. The next change
+uses this version of attention.
+
+#### Share the update and decay factors in each recurrent head
+
+Each head uses 128 threads to update different columns of the same state matrix.
+For a given token, all 128 threads use the same update and decay factors. Each thread
+can compute both factors for one token. The threads store the factors for up to 128
+tokens in shared memory. They finish using the previous group before writing a new group.
+
+I tested this change on a Jetson AGX Orin with 16 key heads and 32 value heads.
+The test compared every output and final state byte at 32 sizes from two to 4,096
+positions. All matched. I kept the previous calculation below eight positions.
+The shared calculation ran faster at all 26 sizes from eight positions up.
+These speed gains apply to the recurrent step alone. Each comparison used the
+median of nine measurements per version.
+
+| Positions | Speed gain |
+|---|---:|
+| 8 | 1.5% |
+| 11 | 1.6% |
+| 128 | 6.0% |
+| 129 | 5.7% |
+| 219 | 6.8% |
+| 4,096 | 7.5% |
+
+For this step I also ran the previous version between the two tests. All 18
+prompts and all 18 complete requests took less time. The prompts saved 358
+milliseconds in total. The replies saved 407 milliseconds in total. Four replies
+took longer.
+
+#### Repeat the same draft decisions
+
+I repeated the nine requests with the same 580 checks and 2,369 proposals in
+each version. All nine prompts took less time with each change. The first change
+saved 176 milliseconds on prompts. The second saved another 155 milliseconds.
+Together they saved 67 milliseconds on generation. Most of the difference came
+from one prose reply. Three individual replies took longer. The total time fell
+for all nine requests. The measurements do not establish a speed gain for every input.
+
+All 4,608 generated tokens in the two ordinary tests of both changes matched
+Torch 0.8.14. The 384 sampled tokens with seed 7 also matched. In a separate
+test, the SHA-256 checksum matched all 2,288,517,120 bytes of prediction scores
+for 2,304 output positions.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.
