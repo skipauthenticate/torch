@@ -827,6 +827,51 @@ separate test compared the checksum of all 2,288,517,120 bytes of prediction sco
 generation. The checksums matched. The 384 tokens in a separate sampling run also matched the
 installed version (temperature 1, top-p 0.95, top-k 20, seed 7).
 
+### Small groups of Qwen4 experts
+
+Qwen4 assigns eight experts to each token. An expert is a part of the model that processes selected tokens.
+A short prompt or the last part of a long prompt can give each expert only a few tokens.
+
+For these small groups, each block of threads reads 16 rows of Q6_K weights. Each group of 32 threads
+decodes the values it needs. It multiplies them by eight inputs at a time. Each output keeps the original
+order of floating-point operations. The first and last partial lines use two-byte reads so that a matrix
+can start at any two-byte offset in a 16-byte line.
+
+The code uses the number of experts in the current pass only when the processor already has that count.
+For the gate and up matrices, the limit is 2,048 assignments and an average of 20 assignments per expert.
+For the down matrix, the limit is 512 and an average of eight. Larger groups keep the existing calculation.
+
+I tested the change on a Jetson AGX Orin with Qwen4-35B-A3B UD-Q6_K_XL. I used the same draft
+settings as the preceding test. Each request had a fresh prompt of 4,107 tokens and 256 output
+tokens. The prompt ran in two groups of 4,096 and 11 tokens. The last group used the new code.
+During generation, only the long checks of proposed copies used the new code.
+
+I repeated each of nine requests with the same proposal decisions in both versions. The first
+request of each pair supplied the times for the draft policy in the second request. I alternated
+which version ran first. I measured each request with its own timer. The table gives medians
+in tokens per second.
+
+| Calculation | Fresh prompt | Review | Prose | Repeated text |
+|---|---:|---:|---:|---:|
+| Previous | 1,030.99 | 70.06 | 66.69 | 386.74 |
+| Small groups | 1,035.89 | 70.08 | 66.90 | 392.09 |
+
+Each version used 582 checks. The new version saved 164 milliseconds across all nine prompts.
+All the prompts took less time. Generation saved 40 milliseconds in total. Two prose replies took
+longer. Small changes in review and prose speeds can result from timing variation.
+
+In two ordinary comparisons, I reversed the run order. All 18 prompts finished faster. Together
+they saved 342 milliseconds. Generation saved 60 milliseconds, with 10 of 18 replies faster.
+The median generation speeds changed by −0.26% for review, −0.04% for prose and +0.55% for
+repeated text. The number of proposals and checks varied between runs.
+
+I ran the new code three times with the ordinary draft policy. All 6,912 output tokens matched
+Torch 0.8.14. A separate check gave the same checksum for 2,288,517,120 bytes of prediction
+scores as direct generation. The Jetson passed the matrix tests, including tests with expert
+matrices at all eight two-byte offsets in a 16-byte line.
+All 384 output tokens in a sampling test also matched the release (temperature 1, top-p 0.95,
+top-k 20 and seed 7).
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

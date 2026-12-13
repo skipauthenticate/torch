@@ -118,7 +118,8 @@ void check_collapse(int n_embd, int cols, int columns, bool recompute, uint32_t 
 // gate/up shape the input is the column's (gathered by route), for the down shape each route's own (as h is), stored
 // at the route's row through the slots' index. `every`: the list holds every expert, as a layer that waits for no
 // route counts lists them (the unrouted ones' buckets are empty).
-void check_experts(Type type, int rows, int cols, bool per_route, int columns, uint32_t seed, bool every = false) {
+void check_experts(Type type, int rows, int cols, bool per_route, int columns, uint32_t seed, bool every = false,
+                   bool offset = false) {
     constexpr int kExperts = 12, k = 10;
     const int units = cols / 32, routes = columns * k;
     std::vector<std::vector<uint8_t>> host;
@@ -126,8 +127,10 @@ void check_experts(Type type, int rows, int cols, bool per_route, int columns, u
     std::vector<const uint8_t*> table(kExperts);
     for (int e = 0; e < kExperts; ++e) {
         host.push_back(random_matrix(type, rows, cols, seed + static_cast<uint32_t>(e)));
+        const size_t leading = offset ? static_cast<size_t>(2 * (e % 8)) : 0;
+        host.back().insert(host.back().begin(), leading, 0);
         mats.push_back(std::make_unique<DeviceBuffer<uint8_t>>(host.back()));
-        table[static_cast<size_t>(e)] = mats.back()->get();
+        table[static_cast<size_t>(e)] = mats.back()->get() + leading;
     }
     std::mt19937 rng(seed);
     std::vector<int32_t> ids(static_cast<size_t>(routes));
@@ -160,6 +163,9 @@ void check_experts(Type type, int rows, int cols, bool per_route, int columns, u
     DeviceBuffer<uint8_t> columns_memory(kernels::q8_columns_bytes(units, b.slots + 64));
     kernels::Q8Columns xc = kernels::q8_columns_at(columns_memory.get(), units, b.slots + 64);
     xc.columns = b.slots;
+    int active = 0;
+    if (!every)
+        TORCH_CUDA_CHECK(cudaMemcpy(&active, b.n_list, sizeof(active), cudaMemcpyDeviceToHost));
     if (per_route) {  // h in slot order: each slot's route's own input
         std::vector<int32_t> slot_route(static_cast<size_t>(b.slots));
         TORCH_CUDA_CHECK(
@@ -172,11 +178,13 @@ void check_experts(Type type, int rows, int cols, bool per_route, int columns, u
                             units, slotted.begin() + static_cast<std::ptrdiff_t>(s2) * units);
         DeviceBuffer<BlockQ8> dslotted(slotted);
         kernels::q8_to_columns(dslotted.get(), xc, nullptr);
-        kernels::gemm_q8_experts(type, dtable.get(), b, kExperts, rows, cols, xc, b.slot_route, got.get(), nullptr);
+        kernels::gemm_q8_experts(type, dtable.get(), b, kExperts, rows, cols, xc, b.slot_route, got.get(), nullptr,
+                                 active);
     } else {
         kernels::q8_gather_columns(xq.get(), units, b, k, xc, nullptr);
         DeviceBuffer<float> slots_out(static_cast<size_t>(rows) * b.slots);
-        kernels::gemm_q8_experts(type, dtable.get(), b, kExperts, rows, cols, xc, nullptr, slots_out.get(), nullptr);
+        kernels::gemm_q8_experts(type, dtable.get(), b, kExperts, rows, cols, xc, nullptr, slots_out.get(), nullptr,
+                                 active);
         // scatter the slot results to route order on the host
         std::vector<int32_t> slot_route(static_cast<size_t>(b.slots));
         TORCH_CUDA_CHECK(
@@ -558,6 +566,9 @@ int main() {
             for (const int columns : {23, 1, 5, 19})
                 for (const bool every : {false, true})
                     check_experts(t, 2048, 512, true, columns, 410u, every);
+        // Exercise both small Q6_K kernels with every two-byte offset in an aligned line.
+        check_experts(Type::Q6_K, 512, 2048, false, 11, 712u, false, true);
+        check_experts(Type::Q6_K, 2048, 512, true, 5, 713u, false, true);
         check_bf16(320, 10240, 37, 0.25f, 500u);      // a mixer's down projection, its SiLU
         check_bf16(320, 10240, 70, 0.25f, 501u, 4);   // with its inject rows paired in
         check_bf16(10240, 320, 9, 0.0f, 502u);        // up (the short-row kernel's shape)

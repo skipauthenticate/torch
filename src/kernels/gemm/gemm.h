@@ -136,8 +136,9 @@ bool gemm_q8_experts_supports(Type type);
 // For each listed expert e (W_e = table[e], rows x cols of `type`) and each of its slots s: y[o * rows + r] = W_e[r] .
 // x_s with o = index[s] (index null: o = s; padding slots are not stored), bitwise gemv_q8 on that column. table is a
 // device array of n_expert pointers (a resident expert's matrix or a staged copy: the same bytes).
+// active is a host hint for kernel selection: experts with routes in this pass, or zero if unknown.
 void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets& b, int n_expert, int rows, int cols,
-                     const Q8Columns& x, const int32_t* index, float* y, cudaStream_t stream);
+                     const Q8Columns& x, const int32_t* index, float* y, cudaStream_t stream, int active = 0);
 
 // Copies the IQ grids to the GPU for the expert formats. Call once before the first gemm_q8_experts.
 void upload_gemm_tables();

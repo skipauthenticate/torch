@@ -1874,6 +1874,7 @@ struct Model::Impl {
                 cudaMemcpyAsync(bk.list, list, sizeof(int32_t) * pass.size(), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaMemcpyAsync(bk.n_list, list + NE, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             TORCH_CUDA_CHECK(cudaEventRecord(table_copied[static_cast<size_t>(slot)], stream));
+            const int active = ahead ? 0 : static_cast<int>(pass.size());
             // Short chunks run gate, up and h as three launches: the fused kernel decodes each row block once for
             // all its slots, which pays only when the buckets are large (one layer, Orin: 1,024 columns 10.4 ms fused
             // against 9.7, 4,096 columns 18.3 against 22.8).
@@ -1881,13 +1882,13 @@ struct Model::Impl {
                 !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E, xg,
                                                 hc, stream)) {
                 kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr, c.gate_routes,
-                                         stream);
+                                         stream, active);
                 kernels::gemm_q8_experts(L.up_exps.type, c.expert_table + NE, bk, NE, FF, E, xg, nullptr, c.up_routes,
-                                         stream);
+                                         stream, active);
                 kernels::expert_h_columns(c.gate_routes, c.up_routes, bk, NE, hc, stream);  // the pass's slots only
             }
             kernels::gemm_q8_experts(L.down_exps.type, c.expert_table + 2 * NE, bk, NE, E, FF, hc, bk.slot_route, c.y,
-                                     stream);
+                                     stream, active);
             if (ticket >= 0)
                 prefill_reads->release(ticket, stream);  // its bytes are free once these kernels have run
             else if (ticket != kResidentPass)
