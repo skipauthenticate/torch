@@ -108,7 +108,10 @@ TORCH_DUMP_STAGES=router,...` writes the named stages' values per position and l
   stream:40960 --draft-vocab VOCAB` picks one RMS per stream and a 40,960-row head subset; `bench/draft_acceptance.py
   vocab` writes VOCAB.
 - `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7).
-  `--spec-policy fixed|adaptive|adaptive-stop` chooses how many a window verifies (default adaptive-stop).
+  `--spec-policy fixed|adaptive|adaptive-stop|adaptive-tight` chooses how many a window verifies (default adaptive-stop).
+  With `--quiet`, exact prefill and greedy selection, adaptive policies can also check a longer copy from the prompt.
+  The draft limit applies to model predictions. Torch checks every copied position with the full model.
+  A request that needs raw prediction scores keeps the short windows.
 - `--swap N` makes up to N missed experts resident after each window, and `--swap-prompt M` caps it during the
   prompt (M4 runs `--spec 5 --swap 32 --swap-prompt 0`).
 - `--check-draft-kv` decodes the history again after a speculative run and requires the draft layer's K/V to match,

@@ -214,11 +214,18 @@ int main() {
     auto reply = passage;
     reply.insert(reply.end(), passage.begin(), passage.begin() + 36);
     CHECK(model::matching_continuation(reply, 128, 36).size() == 128);
+    const auto tail = model::matching_reply_tail(reply, 144, 36);
+    CHECK(tail.size() == 144 && tail.front() == passage[36] && tail.back() == passage.back());
+    CHECK(model::matching_reply_tail(reply, 145, 36).empty());  // would copy output as well as prompt
+    CHECK(model::matching_reply_tail(reply, 128, 0).empty());
+    CHECK(model::matching_reply_tail(reply, 128, reply.size() + 1).empty());
+    CHECK(model::matching_reply_tail(ambiguous, 2, 8).empty());
     reply[passage.size() + 15] = -1;  // an edit after copying the first 15 tokens
     CHECK(model::matching_continuation(reply, 128).size() == 128);
     CHECK(model::matching_continuation(reply, 128, 36).empty());
     std::fill_n(reply.begin() + static_cast<std::ptrdiff_t>(passage.size()), 16, -1);  // a different introduction
     CHECK(model::matching_continuation(reply, 128, 36).size() == 128);
+    CHECK(model::matching_reply_tail(reply, 128, 36).empty());  // the introduction differs
     check_validation();
     check_shapes();
     check_learning();

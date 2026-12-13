@@ -281,10 +281,12 @@ ms. The host's work per token is the embedding row, the PLE rows, one graph laun
   checks each proposed token: a greedy request against its argmax, a sampled one against its own draw, so the tokens
   are the same either way. An agent's edits copy the files it read, often many turns earlier.
   Once a passage has given 24 tokens in windows in a row (a draft window counts when its tokens continue the
-  passage), the next check is one prefill chunk of 64 positions, then 128, then 256 while every token is right,
-  scored (or drawn, for a sampled request) at every position, up to the passage's first stop id. Streamed, sampled and
-  tool-call requests take these chunks too; a request with penalties keeps the short checks, since their counts follow
-  one window's columns. The engine saves the state in unused prompt memory before the chunk and keeps every DeltaNet
+  passage), the usual check covers 64 positions. Each full match doubles the next check up to 256 positions.
+  For greedy generation, Torch can check the remaining output in one chunk if it fits. The whole answer so far
+  and its proposed continuation must match one contiguous passage in the original prompt. An image or a stop
+  token in the proposed passage prevents this shortcut. The model still computes scores at every position.
+  Streamed, sampled and tool-call requests can use the usual checks. Requests with penalties use short checks
+  to update the token counts after each window. The engine saves the state in unused prompt memory before the chunk and keeps every DeltaNet
   layer's inputs and every attention layer's raw indexer keys (0.24 GiB). A wrong token restores that state and runs
   the convolutions and recurrences again over the columns before it, so the tokens before an edit stay, with bitwise
   the state a chunk of just those tokens leaves (`copy_window_test`). A chunk that keeps under half of its positions

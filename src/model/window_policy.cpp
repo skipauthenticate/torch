@@ -57,6 +57,20 @@ std::span<const int32_t> matching_continuation(std::span<const int32_t> history,
     return result;
 }
 
+std::span<const int32_t> matching_reply_tail(std::span<const int32_t> history, int depth, size_t generated) {
+    if (!generated || generated > history.size())
+        return {};
+    const auto next = matching_continuation(history, depth);
+    if (next.empty())
+        return {};
+    const size_t from = static_cast<size_t>(next.data() - history.data());
+    if (from < generated || from + next.size() > history.size() - generated)
+        return {};  // the entire source, including the continuation, must be in the prompt
+    const auto before = history.subspan(from - generated, generated);
+    return std::equal(before.begin(), before.end(), history.last(generated).begin()) ? next
+                                                                                     : std::span<const int32_t>{};
+}
+
 WindowPolicy::WindowPolicy(int max_drafts, std::vector<double> seed_costs, bool tight)
     : max_drafts_(max_drafts), tight_(tight), seed_(std::move(seed_costs)) {
     if (max_drafts < 0 || max_drafts > 7)

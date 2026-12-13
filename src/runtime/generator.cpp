@@ -418,12 +418,20 @@ Result Generator::generate(const Request& r, const Observer& o) {
             const auto short_copy =
                 text(model::matching_continuation(sequence, std::min(depth, model::kMaxColumns - 1)));
             if (!short_copy.empty() && depth >= kCopyFirst && run >= gate) {
-                const auto passage = text(
-                    model::matching_continuation(sequence, std::min(depth, reach), sequence.size() - prompt.size()));
                 const auto stop = [&](int32_t id) {
                     return id == static_cast<int32_t>(m_.config().eos_token) ||
                            std::find(r.stop_ids.begin(), r.stop_ids.end(), id) != r.stop_ids.end();
                 };
+                // A greedy reply that has copied from its first token can finish in one check. Require
+                // room for the whole remaining output and keep the usual ramp for edits or a stop token.
+                const size_t generated_count = sequence.size() - prompt.size();
+                if (!r.sample && depth > reach && static_cast<size_t>(depth) == total - sequence.size() - 1) {
+                    const auto tail = text(model::matching_reply_tail(sequence, depth, generated_count));
+                    if (tail.size() == static_cast<size_t>(depth) && std::none_of(tail.begin(), tail.end(), stop))
+                        return tail;
+                }
+                const auto passage =
+                    text(model::matching_continuation(sequence, std::min(depth, reach), generated_count));
                 // a passage that ends sooner goes in short windows: a narrow chunk costs more a token
                 const auto end = std::find_if(passage.begin(), passage.end(), stop);
                 if (end - passage.begin() >= kCopyFirst)

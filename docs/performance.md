@@ -725,6 +725,36 @@ The Jetson also passed `hc_test`, `norm_test`, `gemv_test` and `gemm_test`.
 Eight of nine prompts finished faster. Total generation time fell by 0.24 seconds.
 The small drop in the prose median needs further measurements.
 
+### Check a copied reply in one final pass
+
+A greedy reply can continue a passage from the prompt. After at least 24 copied tokens in a row,
+Torch checks whether the reply has matched that passage from its first token. If the whole
+continuation fits, Torch can verify the remaining positions together. The full model predicts
+every token. At a difference, Torch keeps the matching prefix and the corrected token.
+
+The command-line test now uses the server's long copy checks for quiet greedy runs with
+adaptive speculation and exact prefill. The original command-line limit was five copied tokens
+at `--spec 5`. This difference explains most of the gain for repeated text. A future edit in a
+copied passage can still waste work. The measurements below do not predict the speed of edits.
+
+I compared all 248,320 raw scores at each of the 2,304 output positions against direct generation.
+All 2,288,517,120 bytes matched. This included three final checks of 219 positions each.
+I excluded score recording from the timing runs.
+
+These are median tokens per second over two runs of nine prompts per build.
+Both builds used the same timer and the settings in the draft layer comparison above.
+
+| Measurement | 0.8.14 code | Combined changes | Change |
+|---|---:|---:|---:|
+| Prompt processing | 962.714 | 984.645 | +2.28% |
+| Code review | 69.625 | 70.385 | +1.09% |
+| Prose | 66.365 | 66.570 | +0.31% |
+| Repeated text | 143.200 | 380.560 | +165.75% |
+
+All 4,608 output token IDs matched. The time for nine requests averaged 66.03 seconds
+before the changes and 61.59 seconds after them. Small differences, especially on prose,
+can result from run-to-run variation.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

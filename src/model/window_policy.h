@@ -38,6 +38,9 @@ namespace torch::model {
 // With a generated suffix, skip a passage that the output has already started to edit.
 std::span<const int32_t> matching_continuation(std::span<const int32_t> history, int depth, size_t generated = 0);
 
+// Only propose the rest of a reply when a single passage of the prompt accounts for all the output so far.
+std::span<const int32_t> matching_reply_tail(std::span<const int32_t> history, int depth, size_t generated);
+
 class WindowPolicy {
 public:
     static constexpr int kBuckets = 8;
