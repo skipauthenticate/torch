@@ -29,7 +29,7 @@ server (greedy, thinking off). 767 tokens at 83.5 tok/s; the prompt took 0.4 s.<
 
 ## Speed
 
-Tokens per second on a Jetson AGX Orin 64 GB with a 262,144-token context:
+Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context:
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -44,9 +44,11 @@ a 2,300-token file at 303 tok/s
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
 once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
 We measured Qwen4-35B-A3B with [Torch 0.8.15](docs/performance.md#measurements-for-the-new-prompt-calculations-and-score-search)
-on the command line (4,107 tokens after formatting, two runs per request). We measured Qwen3.8-Flash-Next IQ3_S
+on the command line, two runs per request: the nine prompts in `bench/speed/` (4,107 tokens after formatting) in one
+process after a warm-up, with `--prefill 4096`, the MTP draft file, the shipped 40,960-row draft vocabulary and
+`--spec 5 --spec-policy adaptive-stop`; `bench/speed_table.py` runs it. We measured Qwen3.8-Flash-Next IQ3_S
 with Torch 0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0.
-[How it is measured](docs/benchmarking.md) · [All measurements](docs/performance.md)</sub>
+[How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
 

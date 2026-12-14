@@ -1,13 +1,13 @@
 # Benchmarking
 
 Speed claims in this project are measured the same way every time, so numbers from different changes and different
-people can be compared.
+people can be compared. There are two sets of prompts: `bench/speed/` for the README's speed table, and
+`bench/workloads/` for comparing changes.
 
 ## Workloads
 
-Each benchmark run sends three kinds of requests to the engine's HTTP server, three fresh prompts of each kind, 4,096
-prompt tokens and 256 generated tokens per request, through the chat template with thinking off, greedy (temperature
-0, seed recorded):
+Both sets have three kinds of requests and three prompts of each kind. Each request generates 256 tokens, greedy,
+through the chat template with thinking off:
 
 | Workload | Prompt | Why |
 | --- | --- | --- |
@@ -15,31 +15,66 @@ prompt tokens and 256 generated tokens per request, through the chat template wi
 | **Prose** | Synthetic prose and "Summarize the passage above in detail, then write a short story inspired by it." | Ordinary chat-like text, where drafts are accepted less often |
 | **Repetition** | The same kind of prose and "Repeat the passage above word for word, from the beginning." | Fully predictable output: shows what copy-mode speculation can do |
 
-The prompts are written by `bench/workloads/make_workloads.py` (synthetic Python modules for code review, synthetic
-passages from a fixed word pool for prose and repetition, seeds 1-3) and committed as token ids, tokenized with the
-base model's tokenizer at a pinned revision. Seeds 101-103 of the same generator are held out for calibrating the
-expert placement (`bench/run_workloads.py --calibrate`); benchmark prompts are never used for calibration.
+Every prompt starts with a nonce, so no prompt can reuse another's state.
 
-**Until M6** (sparse attention and prefill) the prompts are 1,455-1,529 tokens instead of 4,096, so prompt plus
-generated tokens stay below the 2,048 positions where dense attention is exact, and the prompt is fed one token at a
-time. Attention reads ~55 MB less per token at that length than at 4,096 (~0.3 ms at 180 GB/s, about 1% of a token),
-so decode numbers carry over within ~1%. Until M7 (the server) `bench/run_workloads.py` runs the requests through
-`torch run` and writes `bench/results/<date>-<commit>.json`.
+## The README's speed table
+
+The nine prompts in `bench/speed/` are 4,096-token texts: 4,107 tokens with the Qwen4-35B-A3B chat template, from the
+model's own tokenizer (`bench/speed/manifest.json` has their sha256s). `bench/speed_table.py` runs them the way the
+README's Qwen4-35B-A3B row was measured:
+
+```sh
+python3 bench/speed_table.py --torch build/torch --model Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
+    --draft mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+It runs the nine prompts in one `torch run` process after a warm-up request (`prose-3`), twice, with `--context 262144
+--prefill 4096 --quiet -n 256 --draft DRAFT --draft-variants stream:40960 --draft-vocab
+calibration/85a51187-Qwen4-UD-Q6_K_XL/draft-vocab.txt --spec 5 --spec-policy adaptive-stop`. Then it prints the median
+decode tok/s of each workload and the median prompt tok/s. `--fast-prefill` gives the prompt rate for the last column;
+repetition decodes slower with it. The README's numbers come from a Jetson AGX Orin 64 GB at MAXN (`nvpmodel -q`) on
+JetPack 7 (L4T R39.2.1, CUDA 13.2), with nothing else using the GPU.
+
+Three of those settings make most of the difference, and `torch run` leaves them off unless they are given:
+
+- `--prefill 4096` reads the prompt in chunks. Without it the prompt goes one token at a time (about 45 tok/s instead
+  of 1,000), and the long copy checks are off: repetition runs at about a third of the speed.
+- `--draft-variants stream:40960 --draft-vocab VOCAB` gives the draft head the 40,960 rows of the shipped list. Without
+  it every draft step reads the full 540 MB head, and code review and prose are about a fifth slower.
+- One process with a warm-up: a fresh process per prompt is 2-5% slower.
+
+The server sets the first two by default.
+
+## Workload comparisons
+
+`bench/run_workloads.py` compares changes on the prompts of `bench/workloads/`. They are written by
+`bench/workloads/make_workloads.py` (synthetic Python modules for code review, synthetic passages from a fixed word pool
+for prose and repetition, seeds 1-3) and committed as token ids, tokenized with the base model's tokenizer at a pinned
+revision. They are 1,455-1,529 tokens long. That length dates from before sparse attention, when prompt plus generated
+tokens had to stay below the 2,048 positions where dense attention was exact; they keep it so results stay comparable.
+With the README's settings they decode about as fast as the README's prompts. Seeds 101-103 of the same generator are
+held out for calibrating the expert placement (`bench/run_workloads.py --calibrate`); benchmark prompts are never used
+for calibration.
+
+It runs each prompt in a fresh `torch run --quiet --profile --prefill 4096` process and writes a result file, such as
+`bench/results/<date>-<commit>.json`. Pass the speculative settings with `--spec-args`:
+
+```sh
+python3 bench/run_workloads.py --torch build/torch --model SHARD1 --out bench/results/DATE-COMMIT.json \
+    --spec-args "--draft DRAFT --draft-variants stream:40960 --draft-vocab VOCAB --spec 5 --spec-policy adaptive-stop"
+```
 
 ## What is reported
 
 - **Decode tok/s**: generated tokens divided by decode time, as the engine reports it (prompt time excluded). The
-  median of the three requests of each workload, and each request's own value.
-- **Prompt tok/s** and **time to first token**.
-- **Expert residency and hit rate** per workload, the prefetch predictors' hit rates, and the minimum free memory
-  during the run.
-- **The slowest verify window** in ms and the number of windows above 200 ms per request (a few stalled windows per run
-  can decide a median).
-- **Output text**, and its sha256, so a speedup can be checked for identical output.
+  median of each workload's requests, and each request's own value.
+- **Prompt tok/s** (`bench/speed_table.py`). `torch run` prints prompt times to 0.1 s.
+- **Expert residency, hits, misses and hedged reads**, and the lowest free memory during the run
+  (`bench/run_workloads.py`).
+- **The generated ids' sha256**, so a speedup can be checked for identical output.
 
-`torch bench` writes all of it, with the engine commit, JetPack release (`/etc/nv_tegra_release`), `nvpmodel -q`,
-`jetson_clocks` state, the model and draft file sha256s and the exact command, to `bench/results/<date>-<commit>.json`.
-Each milestone pull request commits its result file.
+`bench/run_workloads.py` writes them with the engine commit, the JetPack release (`/etc/nv_tegra_release`),
+`nvpmodel -q`, the GPU's top clock, the model and the speculative arguments.
 
 Report each workload separately. Averages hide the difference between predictable and ordinary text.
 

@@ -1,0 +1,62 @@
+{
+ "tokenizer": "Qwen4-35B-A3B UD-Q6_K_XL shard 1, from `torch inspect --export-tokenizer`",
+ "tokenizer_sha256": "0dd9372eb536ad322e7b100a34171793420f3cef4c1a4d06372a31ad432538ec",
+ "chat_template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+ "warmup": "prose-3.tokens",
+ "prompts": [
+  {
+   "file": "review-1.tokens",
+   "workload": "review",
+   "tokens": 4107,
+   "sha256": "cc1048cefd375986babbb1edeafe801a0203de5de36d7d68967b84ca73401575"
+  },
+  {
+   "file": "review-2.tokens",
+   "workload": "review",
+   "tokens": 4107,
+   "sha256": "0d1741c436794ad7bba65339bc984ed3b6015c1b8fb38d6b8dcd126bf61f18e9"
+  },
+  {
+   "file": "review-3.tokens",
+   "workload": "review",
+   "tokens": 4107,
+   "sha256": "767e2fe58c4a39ce09cb5e0eaa8c24a89c91baa8dfcbed3849a93bf688cf7ee3"
+  },
+  {
+   "file": "prose-1.tokens",
+   "workload": "prose",
+   "tokens": 4107,
+   "sha256": "a41a9a86d7197b4973428c4c2672ac58642bbed314a1f1d924a4a97f721effbc"
+  },
+  {
+   "file": "prose-2.tokens",
+   "workload": "prose",
+   "tokens": 4107,
+   "sha256": "ba0ce6935a0fafae633c234533ac2cd2a9af6800e90414a2846afcbb2f4623d9"
+  },
+  {
+   "file": "prose-3.tokens",
+   "workload": "prose",
+   "tokens": 4107,
+   "sha256": "64cdea95e52a926da0af4fcfeced57015a114fca1158744c9b4c2c8721f565cc"
+  },
+  {
+   "file": "repetition-1.tokens",
+   "workload": "repetition",
+   "tokens": 4107,
+   "sha256": "7d4069fac77c11a5c34d09b26ee966b46a688850123eea443d5bd7d7f253bddf"
+  },
+  {
+   "file": "repetition-2.tokens",
+   "workload": "repetition",
+   "tokens": 4107,
+   "sha256": "c25648f2330d7c472bf309ab4588d1a8dafd6550c97fdfc709010f94c45df60f"
+  },
+  {
+   "file": "repetition-3.tokens",
+   "workload": "repetition",
+   "tokens": 4107,
+   "sha256": "05df32e1006a35e8529fdebc70b6074a1940d296784fa7c592ff20dbb32d5a06"
+  }
+ ]
+}
