@@ -4,10 +4,10 @@
   run_workloads.py --torch BUILD/torch --model SHARD1 --out RESULT.json [--workload review] [--placement COUNTS]
                    [--spec-args "ARGS"]
       For each benchmark prompt of the workload (or all three): feeds the prompt and generates 256 tokens greedily
-      with `torch run --quiet --profile`, and records decode tok/s (generated tokens over their decode time; the
-      prompt is excluded), ms per token, the resident experts, expert hits, misses and hedged reads (all of the run
-      and those of the generation), MemAvailable after loading, at its lowest while the run went (sampled every
-      0.5 s) and at the end, and the sha256 of the generated ids. ARGS are passed to torch run as they are, for
+      with `torch run --quiet --profile --prefill 4096`, and records decode tok/s (generated tokens over their decode
+      time; the prompt is excluded), ms per token, the resident experts, expert hits, misses and hedged reads (all of
+      the run and those of the generation), MemAvailable after loading, at its lowest while the run went (sampled
+      every 0.5 s) and at the end, and the sha256 of the generated ids. ARGS are passed to torch run as they are, for
       speculative decoding, for example:
         --draft DRAFT.gguf --draft-variants stream:40960 --draft-vocab VOCAB --spec 5 --spec-policy adaptive-stop
         --swap 32 --swap-prompt 0
@@ -154,6 +154,7 @@ def main():
                    "model": Path(args.model).name, "model_bytes": Path(args.model).stat().st_size,
                    "placement": Path(args.placement).name if args.placement else "",
                    "spec_args": " ".join(a if "/" not in a else Path(a).name for a in args.spec_args.split()), "generated_per_request": args.n,
+                   "prefill": 4096,  # results without this key fed the prompt one token at a time
                    "board": board()})
     if args.placement:
         result["placement_sha256"] = hashlib.sha256(Path(args.placement).read_bytes()).hexdigest()
@@ -162,7 +163,7 @@ def main():
         requests = []
         for seed in (1, 2, 3):
             cmd = [args.torch, "run", args.model, "--tokens", f"@{WORKLOADS / f'{name}-bench-{seed}.tokens'}",
-                   "-n", str(args.n), "--quiet", "--profile", *extra]
+                   "-n", str(args.n), "--quiet", "--profile", "--prefill", "4096", *extra]
             start = time.time()
             out, lowest = run(cmd)
             ids = re.search(r"generated tokens: ([0-9,]+)", out).group(1)

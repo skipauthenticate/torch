@@ -7,7 +7,7 @@
   repetition  a synthetic passage, then a request to repeat it word for word
 
 Every prompt is one user message in the model's chat format with thinking off, trimmed so prompt plus 256 generated
-tokens stay below 2,048 positions (dense attention is exact there until sparse attention lands in M6). Token ids come
+tokens stay below 2,048 positions (where dense attention was exact, before sparse attention). Token ids come
 from the base model's tokenizer at a pinned revision, checked by sha256; they reproduce the reference tokenization of
 tests/model/reference.json. Output: bench/workloads/<workload>-<bench|calib>-<seed>.tokens (comma-separated ids)
 and manifest.json.
