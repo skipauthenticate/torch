@@ -1184,6 +1184,33 @@ I also ran the command line without the timers on one prompt of each
 kind. All 384 greedy output tokens matched, as did all 384 sampled tokens
 with seed 7, temperature 1, top-p 0.95 and top-k 20.
 
+### Measurements for `torch run`'s server defaults
+
+Torch 0.8.16 reads prompts in 4,096-token chunks in quiet `torch run` runs, and drafts from the shipped vocabulary
+with `--spec` on a shipped model file, as the server does. I compared it with the installed 0.8.15 on the Jetson AGX
+Orin at MAXN on 2026-12-14. The rates are medians in generated tokens per second:
+
+| Qwen4-35B-A3B UD-Q6_K_XL | Code review | Prose | Repetition |
+| --- | ---: | ---: | ---: |
+| Issue #41's command, 0.8.15 | 56.4 | 55.1 | 125.1 |
+| Issue #41's command, 0.8.16 | 70.3 | 68.2 | 342.8 |
+| README prompts with only the draft file, 0.8.16 | 73.4 | 69.8 | 395.3 |
+| README command, 0.8.15, one run | 73.2 | 69.8 | 394.6 |
+| `bench/speed_table.py`, 0.8.16, two runs | 73.2 | 69.9 | 395.9 |
+
+Issue #41's command is `bench/run_workloads.py` from 0.8.15, a fresh process per prompt, with only the draft file,
+`--spec 5 --spec-policy adaptive-stop` and `--swap 32`. Its requests generated the same tokens with both versions,
+and so did the README prompts. `bench/speed_table.py` read the prompts at 1,070 tokens per second, and at 1,093 with
+`--fast-prefill`.
+
+A sampled request (temperature 0.7, seed 7, `--spec 5`) generated the same tokens with the shipped vocabulary as with
+the full draft head, at 63.2 instead of 50.0 tok/s. A quiet `--route-counts` run wrote a byte-identical file, and its
+prompt took 1.7 s instead of 33.4 s.
+
+Qwen3.8-Flash-Next IQ3_S drafts from its 81,920-row list. On the repository's 1.5K-token prompts, against 0.8.15 with
+`--prefill 4096` and the full head, code review went from 35.1 to 38.9 and prose from 38.6 to 41.6, with the same
+tokens. Repetition, best of two alternating runs of each version, was 0.0% to 0.9% faster per prompt.
+
 ### Several requests at once
 
 `--slots N` (architecture decision 16), UD-Q6_K_XL with the draft file, every expert resident, 2026-12-08 and (0.8.8) 2026-12-09.

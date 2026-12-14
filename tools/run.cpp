@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/budget.h"
@@ -75,7 +76,8 @@ constexpr const char* kUsage =
     "  --prefix-disk-gib N   checkpoint disk limit in GiB (default 8 with --prefix-disk)\n"
     "  --prefill N     feed the prompt in prefill chunks of up to N tokens (1-4096), each kept whole; every\n"
     "                  position's state must equal --window 8's bit for bit; a chunk prints (and writes to --logits\n"
-    "                  and --json) its last position only\n"
+    "                  and --json) its last position only. Default with --quiet: 4096 unless --window or --accept is\n"
+    "                  given; otherwise windows of --window tokens\n"
     "  --window-last N with --prefill, feed the prompt's last N tokens as windows (each position printed) and the\n"
     "                  rest as prefill chunks (model parity on prompts with images)\n"
     "  --accept K      keep only K tokens of each prompt window and run the next window from there (tests rollback)\n"
@@ -110,10 +112,12 @@ constexpr const char* kUsage =
     "                  its (width / 32) x (height / 32) image tokens. Needs --vision and --prefill\n"
     "  --vision-max-tokens N  room for images of up to N tokens (default: the largest --image)\n"
     "  --draft-variants LIST  comma-separated HNORM:HEAD, HNORM stream or pooled, HEAD full or a number of\n"
-    "                  --draft-vocab ids (default stream:full); each keeps its own draft K/V cache\n"
+    "                  --draft-vocab ids (default stream:full; with --spec on a pinned model file, stream with the\n"
+    "                  shipped list's ids, at most 81,920); each keeps its own draft K/V cache\n"
     "  --check-draft-kv  with one draft variant, replay the final request and compare its active draft K/V rows\n"
     "                  bit for bit against an independent, one-row draft pass\n"
-    "  --draft-vocab FILE  token ids, most frequent first, whitespace-separated (bench/draft_acceptance.py vocab)\n"
+    "  --draft-vocab FILE  token ids, most frequent first, whitespace-separated (bench/draft_acceptance.py vocab;\n"
+    "                  default with --spec on a pinned model file and no --draft-variants: the shipped list)\n"
     "  --acceptance-report FILE  print each variant's acceptance per depth and write it to FILE (JSON lines)\n";
 
 using Clock = std::chrono::steady_clock;
@@ -162,6 +166,40 @@ int parse_count(const char* text, const char* option, int lo) {
     if (*end != '\0' || v < lo || v > INT32_MAX)
         throw Error(std::string(option) + " takes a whole number of at least " + std::to_string(lo) + ".");
     return static_cast<int>(v);
+}
+
+std::vector<int32_t> read_vocab(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    if (!in)
+        throw Error("Cannot read " + path.string() + ".");
+    std::vector<int32_t> ids;
+    for (long id; in >> id;)
+        ids.push_back(static_cast<int32_t>(id));
+    return ids;
+}
+
+// The calibration shipped for a pinned model file, by the name of its shard 1, in the source tree next to this
+// binary's build folder or where scripts/install.sh puts it; empty for any other file. The same map as CALIBRATIONS
+// in server/torch_server/__main__.py: keep them in step.
+std::filesystem::path shipped_calibration(const std::filesystem::path& shard1) {
+    static constexpr std::pair<std::string_view, std::string_view> kCalibrations[] = {
+        {"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "ed59f920"},
+        {"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", "f5d175de-UD-IQ3_XXS"},
+        {"Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", "85a51187-Qwen4-UD-Q6_K_XL"},
+    };
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec)
+        return {};
+    for (const auto& [file, folder] : kCalibrations) {
+        if (shard1.filename().string() != file)
+            continue;
+        for (const char* root : {"../calibration", "../share/torch/calibration"})
+            if (const auto dir = (exe.parent_path() / root / folder).lexically_normal();
+                std::filesystem::is_directory(dir, ec))
+                return dir;
+    }
+    return {};
 }
 
 std::vector<model::DraftVariant> parse_variants(std::string_view list) {
@@ -282,6 +320,8 @@ int run(int argc, char** argv) {
     std::string spec_policy = "adaptive-stop";
     bool carry_policy = false;
     bool check_kv = false;
+    // --window or --accept given; --draft-variants given
+    bool windows_chosen = false, variants_given = false;
     std::filesystem::path draft_path, report_path;
     std::vector<model::DraftVariant> variants{{}};
     std::vector<int32_t> vocab;
@@ -348,6 +388,7 @@ int run(int argc, char** argv) {
                 window = std::atoi(value());
                 if (window < 1 || window > model::kMaxColumns)
                     throw Error("--window takes 1 to " + std::to_string(model::kMaxColumns) + " tokens.");
+                windows_chosen = true;
             } else if (arg == "--checkpoint-at") {
                 checkpoint_at = parse_tokens(value());
                 if (std::find(checkpoint_at.begin(), checkpoint_at.end(), 0) != checkpoint_at.end())
@@ -366,8 +407,10 @@ int run(int argc, char** argv) {
                 keep = std::atoi(value());
                 if (keep < 1)
                     throw Error("--accept takes a number of tokens of at least 1.");
+                windows_chosen = true;
             } else if (arg == "--accept-from") {
                 accept_from = std::atoi(value());
+                windows_chosen = true;
             } else if (arg == "--profile") {
                 profile = true;
             } else if (arg == "--quiet") {
@@ -425,13 +468,9 @@ int run(int argc, char** argv) {
                 draft_depth = parse_count(value(), "--draft-depth", 1);
             } else if (arg == "--draft-variants") {
                 variants = parse_variants(value());
+                variants_given = true;
             } else if (arg == "--draft-vocab") {
-                const char* path = value();
-                std::ifstream in(path);
-                if (!in)
-                    throw Error(std::string("Cannot read ") + path + ".");
-                for (long id; in >> id;)
-                    vocab.push_back(static_cast<int32_t>(id));
+                vocab = read_vocab(value());
             } else if (arg == "--acceptance-report") {
                 report_path = value();
             } else if (arg == "--vision") {
@@ -474,6 +513,17 @@ int run(int argc, char** argv) {
             throw Error("--spec needs --draft and one --draft-variants variant.");
         if (spec > 0)
             draft_depth = spec;
+        // As the server: quiet runs read prompts in the widest chunks unless their windows were chosen, and
+        // speculative runs on a pinned model file draft from the shipped vocabulary.
+        if (quiet && options.prefill_columns == 0 && !windows_chosen)
+            options.prefill_columns = model::kMaxPrefillColumns;
+        if (spec > 0 && !variants_given && vocab.empty())
+            if (const std::filesystem::path dir = shipped_calibration(options.model); !dir.empty()) {
+                vocab = read_vocab(dir / "draft-vocab.txt");
+                variants[0].head_rows = static_cast<int>(std::min<size_t>(vocab.size(), 81920));  // as the server
+                std::printf("draft head: %s from %s\n", variant_name(variants[0]).c_str(),
+                            (dir / "draft-vocab.txt").c_str());
+            }
         if (check_kv && (!drafting || variants.size() != 1))
             throw Error("--check-draft-kv needs one draft variant.");
         if (options.prefill_columns > 0 && (keep < model::kMaxColumns || accept_from > 0))
@@ -707,7 +757,7 @@ int run(int argc, char** argv) {
                 static_cast<unsigned long long>(s.hedged));
             if (options.lend_from > 0)
                 std::printf("of them in the KV cache's lent tail: %d\n", s.tenants);
-            std::printf("MemAvailable at the end %.2f GiB\nprompt in %.1f s (%s %d)\n",
+            std::printf("MemAvailable at the end %.2f GiB\nprompt in %.3f s (%s %d)\n",
                         static_cast<double>(mem_available()) / static_cast<double>(kGiB), prompt_s,
                         options.prefill_columns > 0 ? "prefill chunks of" : "window",
                         options.prefill_columns > 0 ? options.prefill_columns : window);

@@ -33,7 +33,7 @@ Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-to
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **73.6** | **69.7** | **395.1** | **1,067** | **1,093** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **73.2** | **69.9** | **395.9** | **1,070** | **1,093** |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
@@ -43,7 +43,7 @@ answers look like. Repetition benefits from long copies within the prompt. In a 
 a 2,300-token file at 303 tok/s
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
 once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
-We measured Qwen4-35B-A3B with [Torch 0.8.15](docs/performance.md#measurements-for-the-new-prompt-calculations-and-score-search)
+We measured Qwen4-35B-A3B with [Torch 0.8.16](docs/performance.md#measurements-for-torch-runs-server-defaults)
 on the command line, two runs per request: the nine prompts in `bench/speed/` (4,107 tokens after formatting) in one
 process after a warm-up, with `--prefill 4096`, the MTP draft file, the shipped 40,960-row draft vocabulary and
 `--spec 5 --spec-policy adaptive-stop`; `bench/speed_table.py` runs it. We measured Qwen3.8-Flash-Next IQ3_S

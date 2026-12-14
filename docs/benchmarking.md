@@ -35,7 +35,9 @@ decode tok/s of each workload and the median prompt tok/s. `--fast-prefill` give
 repetition decodes slower with it. The README's numbers come from a Jetson AGX Orin 64 GB at MAXN (`nvpmodel -q`) on
 JetPack 7 (L4T R39.2.1, CUDA 13.2), with nothing else using the GPU.
 
-Three of those settings make most of the difference, and `torch run` leaves them off unless they are given:
+Three of those settings make most of the difference. Since 0.8.16 `torch run` sets the first two by default, as the
+server does: quiet runs read prompts in 4,096-token chunks, and `--spec` on a shipped model file drafts from the
+shipped vocabulary. Earlier versions need them given:
 
 - `--prefill 4096` reads the prompt in chunks. Without it the prompt goes one token at a time (about 45 tok/s instead
   of 1,000), and the long copy checks are off: repetition runs at about a third of the speed.
@@ -43,7 +45,6 @@ Three of those settings make most of the difference, and `torch run` leaves them
   it every draft step reads the full 540 MB head, and code review and prose are about a fifth slower.
 - One process with a warm-up: a fresh process per prompt is 2-5% slower.
 
-The server sets the first two by default.
 
 ## Workload comparisons
 
@@ -68,7 +69,7 @@ python3 bench/run_workloads.py --torch build/torch --model SHARD1 --out bench/re
 
 - **Decode tok/s**: generated tokens divided by decode time, as the engine reports it (prompt time excluded). The
   median of each workload's requests, and each request's own value.
-- **Prompt tok/s** (`bench/speed_table.py`). `torch run` prints prompt times to 0.1 s.
+- **Prompt tok/s** (`bench/speed_table.py`). `torch run` prints prompt times to 1 ms (0.1 s before 0.8.16).
 - **Expert residency, hits, misses and hedged reads**, and the lowest free memory during the run
   (`bench/run_workloads.py`).
 - **The generated ids' sha256**, so a speedup can be checked for identical output.
