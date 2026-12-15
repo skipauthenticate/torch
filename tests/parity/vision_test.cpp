@@ -21,7 +21,7 @@ using test::DeviceBuffer;
 namespace {
 
 float from_f16(uint16_t bits) {
-    return static_cast<float>(std::bit_cast<_Float16>(bits));
+    return static_cast<float>(std::bit_cast<__fp16>(bits));
 }
 
 // The patch values: bit for bit the processor's rescale and normalization, in merge order.
@@ -185,7 +185,7 @@ void check_attention(int patches, int heads) {
     const std::vector<float> rq = test::random_floats(q.size(), -2, 2, 13),
                              rk = test::random_floats(k.size(), -2, 2, 14);
     const std::vector<float> rv = test::random_floats(v.size(), -2, 2, 15);
-    const auto f16 = [](float x) { return std::bit_cast<uint16_t>(static_cast<_Float16>(x)); };
+    const auto f16 = [](float x) { return std::bit_cast<uint16_t>(static_cast<__fp16>(x)); };
     for (int h = 0; h < heads; ++h)
         for (int p = 0; p < patches; ++p)
             for (int d = 0; d < 72; ++d) {

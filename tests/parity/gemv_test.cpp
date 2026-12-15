@@ -42,7 +42,7 @@ BlockQ8 quantize_block(const float* x) {
         b.q[i] = static_cast<int8_t>(amax == 0.0f ? 0 : static_cast<int>(std::round(x[i] / d)));
         sum += b.q[i];
     }
-    b.d = std::bit_cast<uint16_t>(static_cast<_Float16>(d));
+    b.d = std::bit_cast<uint16_t>(static_cast<__fp16>(d));
     b.sum = static_cast<int16_t>(sum);
     return b;
 }
@@ -91,7 +91,7 @@ std::vector<uint8_t> random_matrix(Type t, int rows, int cols, uint32_t seed) {
     std::uniform_real_distribution<float> scale(0.001f, 0.02f);
     for (size_t block = 0; block < m.size() / s.bytes; ++block) {
         for (int offset : s.offsets) {
-            const uint16_t h = std::bit_cast<uint16_t>(static_cast<_Float16>(scale(rng)));
+            const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
             std::memcpy(m.data() + block * s.bytes + offset, &h, 2);
         }
     }

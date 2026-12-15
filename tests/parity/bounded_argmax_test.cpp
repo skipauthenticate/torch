@@ -38,7 +38,7 @@ std::vector<uint8_t> random_weights(size_t size) {
         byte = static_cast<uint8_t>(rng());
     std::uniform_real_distribution<float> scale(-0.02f, 0.02f);
     for (size_t i = 0; i < size; i += 34) {
-        const uint16_t h = std::bit_cast<uint16_t>(static_cast<_Float16>(scale(rng)));
+        const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
         std::memcpy(weights.data() + i, &h, sizeof(h));
     }
     return weights;

@@ -41,7 +41,7 @@ std::vector<uint8_t> random_matrix(Type t, int rows, int cols, uint32_t seed) {
     std::uniform_real_distribution<float> scale(0.001f, 0.02f);
     for (size_t b = 0; b < m.size() / block; ++b)
         for (const size_t at : scales) {
-            const uint16_t h = std::bit_cast<uint16_t>(static_cast<_Float16>(scale(rng)));
+            const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
             std::memcpy(m.data() + b * block + at, &h, 2);
         }
     return m;

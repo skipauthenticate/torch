@@ -28,10 +28,10 @@ using test::DeviceBuffer;
 namespace {
 
 uint16_t to_f16(float x) {
-    return std::bit_cast<uint16_t>(static_cast<_Float16>(x));
+    return std::bit_cast<uint16_t>(static_cast<__fp16>(x));
 }
 float from_f16(uint16_t bits) {
-    return static_cast<float>(std::bit_cast<_Float16>(bits));
+    return static_cast<float>(std::bit_cast<__fp16>(bits));
 }
 
 // The score of one pooled key against one column's query, in the order indexer.h gives.
