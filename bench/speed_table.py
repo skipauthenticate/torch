@@ -7,8 +7,8 @@
       tokens each, with the README's settings: --context 262144 --prefill 4096, the draft file with a 40,960-row draft
       head from VOCAB (default: the shipped list for Qwen4-35B-A3B UD-Q6_K_XL) and --spec 5 --spec-policy
       adaptive-stop. Does that --runs times, then prints the median decode tok/s of each workload and the median
-      prompt tok/s over all runs. torch run prints prompt times to 0.1 s, so a 4,107-token prompt's rate moves in
-      steps of about 2.5%. With --fast-prefill the prompts are read with BF16 activations: the README's last column.
+      prompt tok/s over all runs (torch run 0.8.15 and earlier print prompt times to 0.1 s, steps of about 2.5% for
+      a 4,107-token prompt). With --fast-prefill the prompts are read with BF16 activations: the README's last column.
 
 Standard library only.
 """
@@ -73,7 +73,8 @@ def main():
             prompt_rates.append(tokens / seconds)
             ids.setdefault(name, set()).add(sha)
     medians = " | ".join(f"{w} {statistics.median(rates[w]):.1f}" for w in WORKLOADS)
-    print(f"{medians} | prompt {statistics.median(prompt_rates):,.0f} tok/s (medians of {a.runs} run{'s' * (a.runs > 1)})")
+    runs = f"{a.runs} run{'s' * (a.runs > 1)}"
+    print(f"{medians} | prompt {statistics.median(prompt_rates):,.0f} tok/s (medians of {runs})")
     if any(len(s) > 1 for s in ids.values()):
         sys.exit("the runs generated different ids")
 

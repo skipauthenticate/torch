@@ -3,6 +3,23 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.16] - 2026-12-14
+
+### Changed
+
+- `torch run --quiet` reads prompts in chunks of 4,096 tokens, as the server does, unless `--prefill`, `--window` or
+  `--accept` is given. Before, a quiet run without `--prefill` read its prompt one token at a time and left out the
+  long copy checks.
+- `torch run --spec` on a pinned model file drafts from the shipped vocabulary, as the server does, unless
+  `--draft-variants` or `--draft-vocab` is given. Before, every draft step read the whole draft head.
+- `torch run` prints prompt times to the millisecond instead of to 0.1 s, so `bench/speed_table.py` can tell the
+  README's two prompt columns apart.
+- On the Jetson AGX Orin with Qwen4-35B-A3B UD-Q6_K_XL, the command from issue #41 (`bench/run_workloads.py` with
+  only the draft file, `--spec 5 --spec-policy adaptive-stop` and `--swap 32`) went from 56.4 / 55.1 / 125.1 to
+  70.3 / 68.2 / 342.8 generated tokens per second on code review, prose and repetition. Every request generated the
+  same tokens as 0.8.15, greedy and sampled. See the
+  [measurements](docs/performance.md#measurements-for-torch-runs-server-defaults).
+
 ## [0.8.15] - 2026-12-13
 
 ### Changed
