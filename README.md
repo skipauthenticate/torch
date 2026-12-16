@@ -121,10 +121,12 @@ For scripts and C programs there is also `torch run` and a small C API (`include
 
 | Supported hardware | Needs |
 | --- | --- |
-| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), about 85 GB of free NVMe space (55 GB for Qwen4-35B-A3B) |
+| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), or JetPack 6 (CUDA 12.6) community-tested; about 85 GB of free NVMe space (55 GB for Qwen4-35B-A3B) |
 
 That is the only device. Supporting one board is what lets every kernel, memory decision and default fit the Orin's
-unified memory, small L2 cache and 16 streaming multiprocessors.
+unified memory, small L2 cache and 16 streaming multiprocessors. We test on JetPack 7. On JetPack 6, CI builds Torch
+with its compilers and a user measured the speed table within 2% ([#41](https://github.com/skipauthenticate/torch/issues/41)),
+but we don't run it ourselves ([JetPack 6](docs/install.md#jetpack-6)).
 
 ## How it works
 

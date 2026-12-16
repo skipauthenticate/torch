@@ -112,26 +112,56 @@ need_space() {  # need_space DIR BYTES WHAT
 # ---- checks ---------------------------------------------------------------------------------------------------------
 NVCC="${CUDACXX:-}"
 [ -n "$NVCC" ] || NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
+# JetPack 6 is community-tested (docs/install.md). Its Ubuntu 22.04 has CMake 3.22 and Python 3.10, older than the
+# build and the server need, so there the installer fetches these pinned builds into SHARE/tools.
+CMAKE=cmake PYTHON=python3 FETCH=() TOOLS=0
+[ "$(uname -m)" = aarch64 ] && grep -qx 'VERSION_ID="22.04"' /etc/os-release 2>/dev/null && TOOLS=1
+CMAKE_VERSION=3.31.12 CMAKE_SHA256=83f8fd91d2038a56556e1400390fcfe42f79602940c494f6c6f1cdae7f9e7f40
+CMAKE_URL=https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-linux-aarch64.tar.gz
+PYTHON_VERSION=3.12.16 PYTHON_SHA256=f6ef16a71467610f47734e0621aaf4e7d3ea14e8000ca62999e43a02e25065a0
+PYTHON_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-$PYTHON_VERSION%2B20261211-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
 check_system() {
     local failed=0 apt=() version
     ok() { printf '  ok       %s\n' "$1"; }
     missing() { printf '  MISSING  %s\n' "$1"; failed=1; [ -z "${2:-}" ] || apt+=("$2"); }
+    pinned() {  # pinned WHAT NAME FOUND: the build in SHARE/tools/NAME, fetched after the licenses if it is not there
+        if [ -d "$SHARE/tools/$2" ]; then
+            ok "$1 ($SHARE/tools/$2)"
+        else
+            printf '  fetch    %s into %s (found %s)\n' "$1" "$SHARE/tools/$2" "$3"
+            FETCH+=("$2")
+        fi
+    }
     echo "checking the system"
     if [ "$GPU_CHECK" = 1 ]; then
         version=$(dpkg-query -W -f='${Version}' nvidia-jetpack 2>/dev/null || true)
-        case "$version" in 7.*) ok "JetPack $version" ;; *) missing "JetPack 7 (nvidia-jetpack: ${version:-not installed})" ;; esac
+        case "$version" in
+            7.*) ok "JetPack $version" ;;
+            6.*) ok "JetPack $version, community-tested: Torch is tested on JetPack 7 (docs/install.md)" ;;
+            *) missing "JetPack 7, or 6 community-tested (nvidia-jetpack: ${version:-not installed})" ;;
+        esac
         if tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | grep -q 'nvidia,tegra234'; then
             ok "Jetson AGX Orin (tegra234, sm_87)"
         else
             missing "a Jetson AGX Orin (tegra234, sm_87)"
         fi
         version=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p' || true)
-        case "$version" in 13.*) ok "CUDA $version ($NVCC)" ;; *) missing "CUDA 13.x nvcc (set CUDACXX; found: ${version:-none})" ;; esac
+        case "$version" in
+            13.* | 12.[6-9]) ok "CUDA $version ($NVCC)" ;;
+            *) missing "CUDA 13.x nvcc, or 12.6 or newer on JetPack 6 (set CUDACXX; found: ${version:-none})" ;;
+        esac
         version=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
         if [ "$version" -ge 60 ]; then ok "memory ${version} GiB"; else missing "64 GB of memory (found ${version} GiB)"; fi
     fi
     version=$(cmake --version 2>/dev/null | sed -n 's/cmake version \([0-9.]*\).*/\1/p' || true)
-    if [ -n "$version" ] && printf '3.24\n%s\n' "$version" | sort -C -V; then ok "cmake $version"; else missing "cmake >= 3.24 (found ${version:-none})" cmake; fi
+    if [ -n "$version" ] && printf '3.24\n%s\n' "$version" | sort -C -V; then
+        ok "cmake $version"
+    elif [ "$TOOLS" = 1 ]; then
+        CMAKE=$SHARE/tools/cmake/bin/cmake
+        pinned "cmake $CMAKE_VERSION" cmake "${version:-none}"
+    else
+        missing "cmake >= 3.24 (found ${version:-none})" cmake
+    fi
     if command -v ninja >/dev/null; then ok "ninja $(ninja --version)"; else missing "ninja" ninja-build; fi
     if printf '#include <span>\nint main() { std::span<int> s; return static_cast<int>(s.size()); }\n' |
         "${CXX:-c++}" -std=c++20 -x c++ - -o /dev/null 2>/dev/null; then
@@ -142,6 +172,9 @@ check_system() {
     version=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
     if [ "$version" = 3.12 ] && python3 -c 'import venv, ensurepip' 2>/dev/null; then
         ok "python 3.12 with venv"
+    elif [ "$TOOLS" = 1 ]; then
+        PYTHON=$SHARE/tools/python/bin/python3
+        pinned "python $PYTHON_VERSION" python "${version:-none}"
     else
         missing "python 3.12 with venv (found ${version:-none})" python3-venv
     fi
@@ -216,6 +249,23 @@ EOF
     echo "wrote $PREFIX/bin/torch-server ($SHARD1)"
 }
 
+# ---- tools ----------------------------------------------------------------------------------------------------------
+# JetPack 6: the pinned CMake and Python the checks listed, each checked against its sha256 before it is unpacked.
+fetch() {  # fetch NAME: SHARE/tools/NAME from its pinned build
+    local url sha tgz="$SHARE/tools/$1.tar.gz"
+    case "$1" in cmake) url=$CMAKE_URL sha=$CMAKE_SHA256 ;; *) url=$PYTHON_URL sha=$PYTHON_SHA256 ;; esac
+    rm -rf "$SHARE/tools/$1.part"
+    mkdir -p "$SHARE/tools/$1.part"
+    echo "downloading $url"
+    curl --fail --location --retry 5 --retry-delay 10 --silent --show-error --output "$tgz" "$url"
+    [ "$(sha256sum "$tgz" | cut -d' ' -f1)" = "$sha" ] || die "$url does not have the sha256 in this script."
+    tar -xzf "$tgz" -C "$SHARE/tools/$1.part" --strip-components 1
+    rm "$tgz"
+    mv "$SHARE/tools/$1.part" "$SHARE/tools/$1"
+    echo "wrote $SHARE/tools/$1/"
+}
+for name in "${FETCH[@]}"; do fetch "$name"; done
+
 # ---- build ----------------------------------------------------------------------------------------------------------
 if step build; then
     echo "building into $SHARE/build"
@@ -226,8 +276,8 @@ if step build; then
         rm -rf "${SHARE:?}/build"
         echo "removed $SHARE/build: it was configured from $cache_src"
     fi
-    nice -n 10 cmake -S "$SRC" -B "$SHARE/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$NVCC" >/dev/null
-    wrapped nice -n 10 cmake --build "$SHARE/build" --target torch torch_engine_shared -j "$JOBS"
+    nice -n 10 "$CMAKE" -S "$SRC" -B "$SHARE/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$NVCC" >/dev/null
+    wrapped nice -n 10 "$CMAKE" --build "$SHARE/build" --target torch torch_engine_shared -j "$JOBS"
     for f in "bin/torch:$SHARE/build/torch:755" "lib/libtorch_engine.so:$SHARE/build/libtorch_engine.so:644" \
         "include/torch_engine.h:$SRC/include/torch_engine.h:644"; do
         IFS=: read -r to from mode <<<"$f"
@@ -239,7 +289,7 @@ fi
 # ---- server ---------------------------------------------------------------------------------------------------------
 if step server; then
     if [ ! -x "$SHARE/venv/bin/python" ]; then
-        python3 -m venv "$SHARE/venv"
+        "$PYTHON" -m venv "$SHARE/venv"
         echo "wrote $SHARE/venv/"
     fi
     "$SHARE/venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --require-hashes -r "$SRC/server/requirements.txt"
@@ -337,7 +387,7 @@ elif step draft; then
     else
         mkdir_p "$SHARE/draft"
         if [ ! -x "$SHARE/draft-venv/bin/python" ]; then
-            python3 -m venv "$SHARE/draft-venv"
+            "$PYTHON" -m venv "$SHARE/draft-venv"
             echo "wrote $SHARE/draft-venv/"
         fi
         "$SHARE/draft-venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --require-hashes \
