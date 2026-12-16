@@ -45,6 +45,19 @@ shipped vocabulary. Earlier versions need them given:
   it every draft step reads the full 540 MB head, and code review and prose are about a fifth slower.
 - One process with a warm-up: a fresh process per prompt is 2-5% slower.
 
+The power mode matters too. TideBreaker34 ran `bench/speed_table.py` with Torch 0.8.16 in both modes on another
+Jetson AGX Orin 64 GB, on JetPack 6 (L4T R36, CUDA 12.6), and reported the results in
+[#41](https://github.com/skipauthenticate/torch/issues/41#issuecomment-7752794204). Tokens per second:
+
+| Power mode | Code review | Prose | Repetition | Prompt |
+| --- | ---: | ---: | ---: | ---: |
+| MAXN | 74.1 | 70.3 | 398.9 | 1,087 |
+| MODE_50W | 59.0 | 55.6 | 275.3 | 736 |
+
+MODE_50W was about a fifth slower on code review and prose, and almost a third slower on repetition and prompts. At
+MAXN that board came within 2% of the README's row on every column, so the JetPack version made no measurable
+difference.
+
 
 ## Workload comparisons
 
