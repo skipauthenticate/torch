@@ -22,14 +22,17 @@ Without `--quant`, the installer uses the model file it installed last (it write
 
 ## What it does
 
-1. **Checks** JetPack 7 (`nvidia-jetpack` 7.x), a Jetson AGX Orin (tegra234, sm_87), CUDA 13.x (`CUDACXX`, `nvcc`
-   on the path or `/usr/local/cuda`), 64 GB of memory, cmake 3.24 or later, ninja, a C++20 compiler, Python 3.12 with
-   `venv`, curl and sha256sum. When something is missing it prints the one `sudo apt-get install` line to run.
+1. **Checks** JetPack 7 (`nvidia-jetpack` 7.x) or [JetPack 6](#jetpack-6), a Jetson AGX Orin (tegra234, sm_87),
+   CUDA 13.x, or 12.6 or newer on JetPack 6 (`CUDACXX`, `nvcc` on the path or `/usr/local/cuda`), 64 GB of memory,
+   cmake 3.24 or later, ninja, a C++20 compiler, Python 3.12 with `venv`, curl and sha256sum. When something is
+   missing it prints the one `sudo apt-get install` line to run. On JetPack 6 it lists CMake and Python as `fetch`
+   instead when the system's are too old.
 2. **Licenses**: prints the model repositories' licenses and links (for a Qwen4-35B-A3B or Muse Glimmer file one
    repository, Apache-2.0) and needs `--accept-model-licenses` or a typed `yes` before anything is downloaded. This
    project's code is MIT; the model files are not part of it (NOTICE).
 3. **build**: CMake Release into `PREFIX/share/torch/build` (`nice`, 4 jobs; `--jobs N`), then installs
-   `PREFIX/bin/torch`, `PREFIX/lib/libtorch_engine.so` and `PREFIX/include/torch_engine.h`.
+   `PREFIX/bin/torch`, `PREFIX/lib/libtorch_engine.so` and `PREFIX/include/torch_engine.h`. On JetPack 6 the pinned
+   CMake and Python the checks listed are fetched first.
 4. **server**: a virtual environment in `PREFIX/share/torch/venv` with `server/requirements.txt` (`--no-deps
    --require-hashes`), the `torch_server` package in `PREFIX/share/torch/server`, the shipped calibration in
    `PREFIX/share/torch/calibration` (the placement and draft vocabulary the server uses by default,
@@ -66,6 +69,20 @@ Without `--quant`, the installer uses the model file it installed last (it write
 
 `--steps build,server,models,draft,smoke` runs some of these; `--wrap CMD` runs the build and the smoke test through
 CMD (a shared machine's GPU lock).
+
+## JetPack 6
+
+We build and test Torch on JetPack 7. JetPack 6 is community-tested: CI builds Torch on every change with JetPack 6's
+compilers (GCC 11 and CUDA 12.6 on Ubuntu 22.04, without a GPU), and a user measured the README's speed table on
+JetPack 6 with CUDA 12.6 within 2% of ours ([#41](https://github.com/skipauthenticate/torch/issues/41)), but we don't
+run it ourselves. The installer accepts JetPack 6 with CUDA 12.6 or newer and says so in its checks.
+
+Ubuntu 22.04 has CMake 3.22 and Python 3.10, older than the build and the server need. When the system's are too old,
+the installer fetches pinned builds into `PREFIX/share/torch/tools` after the licenses are accepted, each checked
+against the sha256 in the script before it is unpacked: CMake 3.31.12 from Kitware's releases and Python 3.12.16 from
+python-build-standalone. The rest comes from apt: `sudo apt-get install -y ninja-build g++ curl`.
+
+If Torch fails on JetPack 6, open an issue with your JetPack, L4T and CUDA versions and the installer's output.
 
 ## Disk space
 
@@ -121,6 +138,11 @@ draft steps into an empty prefix (each file verified in place, links to the boar
 the UD-Q4_K_XL choice, hashing included), then the smoke step (both files give the recorded ids). The Glimmer-Q8_0
 choice's `torch-server`, with its drafter and the server's default context, answered a chat request. The
 repository's headers gave the pinned sizes and sha256s of the three files.
+
+For JetPack 6 on 2026-12-16, in NVIDIA's CUDA 12.6 Ubuntu 22.04 image on Arm without a GPU, as the `jetpack6-build`
+CI job runs it: the installer fetched CMake 3.31.12 and Python 3.12.16, built the engine with GCC 11.4 and CUDA 12.6
+without a warning and made the server's environment; every other target built, the parity tests included, and the 16
+unit tests passed. A second run found both tools in place. Not run on a JetPack 6 board.
 
 On a shared board the smoke test can find too little memory when another job has just released the GPU (the engine
 says so in `smoke.log`); `--steps smoke` runs it again. Not verified on a newly flashed board.

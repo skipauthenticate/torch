@@ -3,6 +3,15 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- JetPack 6, community-tested: `scripts/install.sh` accepts JetPack 6 with CUDA 12.6 or newer, and on its Ubuntu 22.04
+  fetches pinned, sha256-checked builds of CMake 3.31.12 and Python 3.12.16 into `PREFIX/share/torch/tools` when the
+  system's are too old. CI builds Torch on every change with JetPack 6's compilers (GCC 11 and CUDA 12.6). We test on
+  JetPack 7 and don't run JetPack 6 ourselves ([JetPack 6](docs/install.md#jetpack-6)).
+
 ## [0.9.3] - 2026-12-30
 
 ### Added

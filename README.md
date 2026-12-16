@@ -134,10 +134,12 @@ The server listens only on your machine unless you give it an API key.
 
 | Supported hardware | Needs |
 | --- | --- |
-| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13) and NVMe space for the model files |
+| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), or JetPack 6 (CUDA 12.6) community-tested; NVMe space for the model files |
 
 That is the only device. Supporting one board lets every kernel, memory decision and default fit the Orin's unified
-memory, small L2 cache and 16 streaming multiprocessors.
+memory, small L2 cache and 16 streaming multiprocessors. We test on JetPack 7. On JetPack 6, CI builds Torch with its
+compilers and a user measured the speed table within 2% ([#41](https://github.com/skipauthenticate/torch/issues/41)),
+but we don't run it ourselves ([JetPack 6](docs/install.md#jetpack-6)).
 
 ## How it works
 
