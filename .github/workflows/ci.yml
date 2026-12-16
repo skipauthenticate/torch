@@ -147,6 +147,23 @@ jobs:
               { echo "docs/model-files.md does not show $name and $sha"; exit 1; }
           done < scripts/models.sha256
 
+  # JetPack 6's compilers on Arm (Ubuntu 22.04, GCC 11, CUDA 12.6), which we don't run ourselves (docs/install.md): the
+  # installer fetches its pinned CMake and Python and builds the engine and the server's environment, then every other
+  # target builds, parity tests included, and the unit tests run. The runner has no GPU.
+  jetpack6-build:
+    runs-on: ubuntu-24.04-arm
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl g++ git ninja-build
+      - uses: actions/checkout@v5
+      - run: scripts/install.sh --no-gpu-check --accept-model-licenses --steps build,server --prefix "$RUNNER_TEMP/prefix"
+      - run: |
+          share=$RUNNER_TEMP/prefix/share/torch
+          "$share/tools/cmake/bin/cmake" --build "$share/build"
+          "$share/tools/cmake/bin/ctest" --test-dir "$share/build" -L unit --output-on-failure
+
   fuzz:
     runs-on: ubuntu-24.04
     env:

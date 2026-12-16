@@ -6,16 +6,17 @@ How to build the engine, run its tests, and find your way around the code.
 
 | Tool | Version | Notes |
 | --- | --- | --- |
-| JetPack | 7.x (L4T R39) | On the Orin. Earlier JetPack releases are not supported |
-| CUDA | 13.x | Comes with JetPack 7; the engine compiles for `sm_87` only |
+| JetPack | 7.x (L4T R39) | On the Orin. 6.x (L4T R36) is community-tested ([install.md](install.md#jetpack-6)); earlier releases are not supported |
+| CUDA | 13.x | Comes with JetPack 7 (JetPack 6: 12.6); the engine compiles for `sm_87` only |
 | CMake | 3.24 or newer | |
 | Ninja | any recent | Recommended generator |
-| C++ compiler | GCC 13 or newer, Clang 18, or Apple Clang | C++20 |
+| C++ compiler | GCC 11 or newer, Clang 18, or Apple Clang | C++20 |
 | Python | 3.10 or newer | Server, tools and test fixtures; CI uses 3.12 |
 
 The host-only parts (the GGUF reader, the format reference code, `torch inspect` and their tests) build on any Linux
-or macOS machine. CI builds them with GCC 13 and Clang 18 on Ubuntu 24.04 and with Apple Clang on macOS 14. Windows
-is not supported: the reader uses POSIX `pread` and `mmap`.
+or macOS machine. CI builds them with GCC 13 and Clang 18 on Ubuntu 24.04 and with Apple Clang on macOS 15. It also
+builds everything, the GPU engine and the parity tests included, with JetPack 6's GCC 11 and CUDA 12.6 on Ubuntu 22.04
+(Arm, no GPU). Windows is not supported: the reader uses POSIX `pread` and `mmap`.
 
 ## Building
 
