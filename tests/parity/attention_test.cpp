@@ -24,10 +24,10 @@ constexpr int kKvHeads = 2, kD = 256, kMaxCtx = 2048;
 constexpr int kRowLen = kKvHeads * kD;
 
 uint16_t to_f16(float x) {
-    return std::bit_cast<uint16_t>(static_cast<_Float16>(x));
+    return std::bit_cast<uint16_t>(static_cast<__fp16>(x));
 }
 double from_f16(uint16_t bits) {
-    return static_cast<double>(std::bit_cast<_Float16>(bits));
+    return static_cast<double>(std::bit_cast<__fp16>(bits));
 }
 
 // The angle is a float product with a float powf; its few-ulp error scales with theta, which is at most
