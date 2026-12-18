@@ -208,8 +208,8 @@ both conditions on both files, and so does `--fast-prefill` on the IQ3_S file.
 
 **Qwen4-35B-A3B.** Each file has its own reference from the second implementation (commit `a274a394`), made with
 `tests/model/make_reference.py` from its server with everything on the GPU (both files fit), flash attention on and the
-n-gram table on the CPU: `tests/model/reference-qwen4-ud-q8_k_xl.json` and `reference-qwen4-ud-q6_k_xl.json`.
-Measured on the Orin on 2026-12-04:
+n-gram table on the CPU: `tests/model/reference-qwen4-ud-q8_k_xl.json`, `reference-qwen4-ud-q6_k_xl.json` and
+`reference-qwen4-gsq-rco-iq3_xxs.json`. Measured on the Orin on 2026-12-04 (the GSQ-RCO IQ3_XXS file on 2026-12-18):
 
 | Pair | Greedy tokens agreeing | Mean KL | Largest top-5 gap |
 | --- | ---: | ---: | ---: |
@@ -217,8 +217,9 @@ Measured on the Orin on 2026-12-04:
 | Reference, prompt batches of 512 vs 8 (UD-Q8_K_XL) | 130 positions compared | 0.00088 | 0.93 |
 | Torch vs the reference, UD-Q8_K_XL | 154 of 160 (5 near-ties, 1 miss) | 0.00729 | 2.38 |
 | Torch vs the reference, UD-Q6_K_XL | 155 of 160 (5 near-ties) | 0.00622 | 2.04 |
+| Torch vs the reference, GSQ-RCO IQ3_XXS | 158 of 160 (2 near-ties) | 0.00749 | 2.19 |
 
-Twice the larger spread is 0.00518, which both files exceed. Two prompts carry the excess, "The capital of France is"
+Twice the larger spread is 0.00518, which all three files exceed. Two prompts carry the excess, "The capital of France is"
 (0.0206 on UD-Q8_K_XL) and "Q: What is 17 times 23?" (0.0103); on the other three Torch is within the reference's own
 spread (0.0012 to 0.0030). They are the prompts on which the reference moves most against itself: its greedy runs with
 flash attention on and off part at the 9th and the 2nd token. Every block of Torch's forward pass equals a numpy
@@ -240,6 +241,10 @@ So on this model the reference is no closer to the exact computation than Torch 
 error. For Qwen4 the gate is the float32 computation: Torch's mean KL against it no larger than the reference's, and
 its top-1 agreement with it no lower. The other three prompts still need their float32 run (about 8 s a token on the
 Orin's CPU), and so does UD-Q6_K_XL, whose Q6_K experts float_reference.py does not read yet.
+
+How far each smaller file is from UD-Q8_K_XL: Torch on it against UD-Q8_K_XL's reference, whose tokens it is fed
+(2026-12-18). UD-Q6_K_XL: 153 of 160 top-1 (5 near-ties), mean KL 0.0126. GSQ-RCO IQ3_XXS: 148 of 160 (4
+near-ties), mean KL 0.0547, from 0.0121 on the code prompt to 0.0845 on photosynthesis.
 
 **Long prompts.** The three prompts of 4,046, 4,028 and 32,700 tokens use a reference with the experts of 4 layers on
 the CPU: with 2, its 33,000-token context would leave about 7.1 GiB. Torch reads each prompt in prefill chunks of 4,096

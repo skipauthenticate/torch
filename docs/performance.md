@@ -269,6 +269,7 @@ output head once, 8 routed experts per layer; the indexer, the token embedding a
 | UD-Q8_K_XL (BF16 attention, DeltaNet, shared experts and mixer up rows; Q8_0 experts) | 37.7 GiB | 4.01 GB | 1.07 GB | 5.08 GB |
 | UD-Q6_K_XL (Q8_0 dense; Q6_K experts) | 28.3 GiB | 2.53 GB | 0.83 GB | 3.36 GB |
 | UD-Q4_K_XL, not run | 23.0 GiB | 2.41 GB | 0.67 GB | 3.08 GB |
+| GSQ-RCO IQ3_XXS (IQ1_M to IQ3_S experts; K-quant attention and DeltaNet, a Q6_K head) | 14.5 GiB | 1.89 GB | 0.38 GB | 2.27 GB |
 
 All 10,240 experts of either file stay resident, so nothing is read from the SSD but the n-gram rows. Measured on the
 Orin on 2026-12-04 with Torch 0.6.0 and `bench/run_workloads.py` (the 1,455-1,529-token benchmark prompts, 256 greedy
@@ -327,6 +328,35 @@ mixer's 4 inject rows running in one launch per chunk instead of one per 8 colum
 0.9 s is the n-gram rows: the read pool's buffer search made their reads take 1.2 s instead of 0.3 s, and the second
 layer waited for them. The rest is the short-row kernel taking the experts' Q6_K down projections, and the mixers'
 down and inject rows sharing one quantized input.
+
+### The GSQ-RCO IQ3_XXS file
+
+ISTA DASLab's file ([model-files.md](model-files.md#the-gsq-rco-iq3_xxs-file)) against UD-Q6_K_XL with the README's
+command (the nine prompts of `bench/speed/`, two runs, each file with its own shipped 40,960-row vocabulary), one
+build, one session on the Orin on 2026-12-18. Medians in tok/s, tokens per window in parentheses; the `--fast-prefill`
+column from the same prompts with one generated token:
+
+| File, draft layer | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| UD-Q6_K_XL, `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 73.4 (2.97) | 69.7 (2.38) | 395.7 (42.5) | 1,078 | 1,105 |
+| GSQ-RCO IQ3_XXS, `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 78.4 (2.74) | 70.7 (2.22) | 225.6 (15.9) | 812 | 842 |
+| GSQ-RCO IQ3_XXS, its own `blk.40` (Q4_K) | 77.2 (2.70) | 71.2 (2.24) | 224.1 (15.9) | 786 | 815 |
+
+Both draft layers gave the same tokens; the installer passes the Q8_0 file. On review-1 (`TORCH_DECODE_STAGES=1`):
+
+- **Decoding** gains less than the bytes would give (2.27 GB a token against 3.36): one token at a time, a window
+  takes 21.8 ms of GPU time against 24.3. The dense matrices take 6.7 ms against 9.2; the routed and shared experts
+  5.5 ms against 6.4 for 0.38 GB against 0.83, since decoding the IQ grids costs more than reading the bytes.
+- **The output head** is Q6_K, which the bounded search for the highest score does not take (it reads 286 MB of the
+  Q8_0 head's 540): every window reads all 417 MB. 2.55 ms a window against 1.68 one token at a time, 3.0 ms of a
+  31.6 ms speculative window against 1.8 of 37.0.
+- **Prompts** take 5.1 s against 3.8 s: the prompt kernels of the IQ formats and the K-quants are slower than those of
+  Q8_0 and Q6_K.
+- **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
+  107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
+- **Fused expert launches** (`moe_gate_up` and `moe_down` taking the IQ formats) were tried and dropped. Their experts
+  took as long at one column (5.5 ms a window), 0.1 ms less at three, and 0.3 to 2.2 ms more at two, four, five and
+  six; a speculative run decoded 65.7 tok/s against 67.2 with the window kernels.
 
 ### Images
 

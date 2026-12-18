@@ -20,6 +20,7 @@ CALIBRATIONS = {
     "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf": "ed59f920",
     "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf": "f5d175de-UD-IQ3_XXS",
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": "85a51187-Qwen4-UD-Q6_K_XL",
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": "38e9fe26-Qwen4-IQ3_XXS",
 }
 
 

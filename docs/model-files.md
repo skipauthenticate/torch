@@ -141,6 +141,40 @@ LayerNorm), 16-pixel patches whose two temporal kernels are F32, a 48 x 48 table
 deepstack layers. The same file serves both quants. The F16 and F32 files beside it hold the same weights rounded or
 widened; the engine reads the BF16 one ([architecture.md](architecture.md), "Images").
 
+### The GSQ-RCO IQ3_XXS file
+
+The smallest choice: repository
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), revision
+`38e9fe26` (`38e9fe264223145a2c0b52e77d569da0a1161e9f`), files at the repository's root. Repository license:
+Apache-2.0 (card metadata), as the base model's. Its quantization search (GSQ-RCO) picks a format for each layer's
+routed experts, one for gate and up and one for down, for 3.25 bits per weight over the model without its
+embeddings; the repository's `tensor-allocation/` folder lists every tensor's format.
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 | `6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033` |
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 | `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a` |
+
+Shard 2 is the repository's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` under the shard's name: the n-gram table of
+UD-Q6_K_XL's shard 2, byte for byte, so a hard link to that file serves both. The vision encoder holds the same 334
+tensors as `mmproj-BF16.gguf` above, byte for byte; only two metadata keys differ (`general.quantized_by` and
+`general.repo_url` are not in it). Shard 1 (14.46 GiB of tensors) differs from UD-Q6_K_XL's in its formats:
+
+- **Routed experts**, 11.28 GiB, all resident: gate and up IQ3_S in 18 layers, IQ2_S in 9, IQ2_XXS in 5, IQ2_XS in 4,
+  IQ3_XXS in 3 and IQ1_M in 1; down IQ3_S in 30 layers, IQ2_S and IQ3_XXS in 4 each, IQ2_XS and IQ2_XXS in 1 each.
+- **The other matrices**: attention and DeltaNet projections Q4_K, Q5_K, IQ4_XS or Q6_K, the output head Q6_K; the
+  shared experts and the mixers' down and inject rows Q8_0, as in UD-Q6_K_XL; the token embedding BF16.
+- **The draft layer** (`blk.40`, 0.49 GB): Qwen's updated multi-token-prediction block of 2026-12-07, its 17
+  matrices Q4_K. The installer passes UD-Q6_K_XL's draft file instead (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, above): on the
+  README's prompts it decoded code review 1.6% faster and read prompts 3.3% faster, prose 0.7% slower, with the same
+  tokens ([performance.md](performance.md#the-gsq-rco-iq3_xxs-file)).
+
+Read per generated token before speculation: 2.27 GB (1.89 GB of dense matrices and output head, 0.38 GB of routed
+experts) against UD-Q6_K_XL's 3.36 (2.53 and 0.83), counted as in
+[performance.md](performance.md#qwen4-35b-a3b). The price is quality: on the parity prompts its mean KL from
+UD-Q8_K_XL is 0.0547, against UD-Q6_K_XL's 0.0126 ([development.md](development.md#model-parity)).
+
 ## The tokenizer
 
 `torch inspect --header-only --export-tokenizer DIR shard1` writes `DIR/tokenizer.json` (Hugging Face `tokenizers`
@@ -188,7 +222,9 @@ project defines (architecture decision 12):
 
 About 85 GB of free NVMe space for a Qwen3.8-Flash-Next file: the two shards (83.6 GB) and the draft layer (1.48 GB).
 Building that draft layer also needs 5.2 GB for its BF16 intermediate, which make_draft.py keeps to resume and to
-quantize from. Qwen4-35B-A3B UD-Q6_K_XL needs 52.2 GB and UD-Q8_K_XL 62.3 GB: their draft layer is in shard 1.
+quantize from. Qwen4-35B-A3B UD-Q6_K_XL needs 52.2 GB and UD-Q8_K_XL 62.3 GB: their draft layer is in shard 1. The
+GSQ-RCO IQ3_XXS file needs 37.3 GB, 21.8 GB of it UD-Q6_K_XL's shard 2. The installer adds each Qwen4 file's vision
+encoder (0.9 GB) and the draft file (2.0 GB).
 
 ## Verifying
 
