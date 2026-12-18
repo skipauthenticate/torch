@@ -44,13 +44,24 @@ constexpr int kStripe = 256;  // contiguous indices per stripe; a vocabulary of 
 constexpr int kFew = 64;      // top_k up to this draws among the top-k tokens alone (draw_few)
 constexpr int kStripes = kThreads;
 constexpr int kLanes = kWarp;
+constexpr int kBins = 128;         // a small top-k's candidates: how far below the peak a value is, in eighths
+constexpr int kCandidates = 1024;  // at most this many, or the selection over the whole vocabulary runs
 
 struct Shared {
-    unsigned int count[kLanes][65];  // radix histograms, one copy per lane so no two lanes of a warp share an address
-    unsigned long long mass[kLanes][65];  // (65 wide so the lanes of a warp also fall in different banks)
+    union {  // radix histograms, one copy per lane so no two lanes of a warp share an address; or the candidates
+        unsigned int count[kLanes][65];
+        float candidate_p[kCandidates];
+    };
+    union {  // (65 wide so the lanes of a warp also fall in different banks)
+        unsigned long long mass[kLanes][65];
+        int candidate_v[kCandidates];
+    };
     unsigned int count_total[64];
     unsigned long long mass_total[64];
-    unsigned long long stripe_weight[kStripes];  // per stripe, then the exclusive prefixes over stripes
+    union {
+        unsigned long long stripe_weight[kStripes];  // per stripe, then the exclusive prefixes over stripes
+        unsigned int bins[kBins];                    // the candidates' histogram
+    };
     unsigned long long stripe_prefix[kStripes];
     unsigned long long tile[kStripe];
     unsigned long long reduce[kThreads / kWarp];
@@ -63,6 +74,7 @@ struct Shared {
     int few;                           // draw_few: the top-k tokens gathered
     float few_p[kFew], order_p[kFew];  // as gathered, then in (p descending, index ascending) order
     int few_v[kFew], order_v[kFew];
+    int limit, candidates;  // the candidates' bins (0: none) and their count
 };
 
 // A selection boundary in the order (p descending, index ascending): tokens with p above `bits` are in, and so are
@@ -285,13 +297,14 @@ __device__ Boundary select_boundary(Shared& sh, const float* probs, int vocab, u
 // the shorter one, and min_p then drops some; the draw walks them in increasing index order in fixed-point mass. One
 // pass gathers the top-k tokens; top-p, min-p and the draw then take a few dozen values instead of four selections and
 // scans of the whole vocabulary. mass_target 0: no top-p.
+// probs == nullptr: the top-k tokens are already in few_* (sample_column_kernel's candidates).
 __device__ int draw_few(Shared& sh, const float* probs, int vocab, const Boundary& by_count,
                         unsigned long long mass_target, float min_p_threshold, double u) {
     const int tid = threadIdx.x;
-    if (tid == 0)
+    if (tid == 0 && probs)
         sh.few = 0;
     __syncthreads();
-    for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
+    for (int v4 = tid; probs && v4 < vocab / 4; v4 += kThreads) {
         const float4 four = reinterpret_cast<const float4*>(probs)[v4];
         const float p[4] = {four.x, four.y, four.z, four.w};
 #pragma unroll
@@ -426,22 +439,92 @@ __global__ void __launch_bounds__(kThreads)
         return;
     }
 
-    // 3. softmax.
+    // 3. softmax. A small top-k (draw_few) also counts how far below the peak each value is, in eighths down to 16,
+    // and keeps the scaled logits in probs: the top-k values lie in the first bins holding top_k values, and any value
+    // two bins below the top-k-th is at least an eighth below every top-k value, so its probability is strictly
+    // smaller. Those bins' values are the candidates, drawn from as draw_few draws from the whole vocabulary.
     peak = block_max(peak);
+    const bool small_k = params.top_k > 0 && params.top_k < vocab && params.top_k <= kFew;
+    for (int i = tid; small_k && i < kBins; i += kThreads)
+        sh.bins[i] = 0;
+    __syncthreads();
     float sum = 0.0f;
     for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
         const float4 x = reinterpret_cast<const float4*>(probs)[v4];
         const float4 e = make_float4(expf(x.x - peak), expf(x.y - peak), expf(x.z - peak), expf(x.w - peak));
-        reinterpret_cast<float4*>(probs)[v4] = e;
+        if (small_k) {
+            const float d[4] = {(peak - x.x) * 8.0f, (peak - x.y) * 8.0f, (peak - x.z) * 8.0f, (peak - x.w) * 8.0f};
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                if (d[k] < kBins)
+                    atomicAdd(&sh.bins[static_cast<int>(d[k])], 1u);
+        } else {
+            reinterpret_cast<float4*>(probs)[v4] = e;
+        }
         sum += e.x, sum += e.y, sum += e.z, sum += e.w;
     }
     sum = block_sum(sum);
-    for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
-        const float4 e = reinterpret_cast<const float4*>(probs)[v4];
-        reinterpret_cast<float4*>(probs)[v4] = make_float4(e.x / sum, e.y / sum, e.z / sum, e.w / sum);
+    if (tid == 0) {
+        sh.limit = 0;
+        unsigned int n = 0;
+        for (int b = 0; small_k && isfinite(sum) && b + 1 < kBins; ++b)
+            if ((n += sh.bins[b]) >= static_cast<unsigned>(params.top_k)) {
+                if (n + sh.bins[b + 1] <= kCandidates)
+                    sh.limit = b + 2;
+                break;
+            }
+        sh.candidates = 0;
     }
     __syncthreads();
     const float p_max = 1.0f / sum;
+    const double u =
+        static_cast<double>(uniform(params.seed, static_cast<uint32_t>(*position + column), kPurposeSample));
+    if (const int limit = sh.limit; limit > 0) {
+        unsigned long long mine = 0;
+        for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
+            const float4 four = reinterpret_cast<const float4*>(probs)[v4];
+            const float x[4] = {four.x, four.y, four.z, four.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float p = expf(x[k] - peak) / sum;
+                mine += fixed_mass(p);
+                if ((peak - x[k]) * 8.0f < limit) {
+                    const int at = atomicAdd(&sh.candidates, 1);
+                    sh.candidate_p[at] = p, sh.candidate_v[at] = 4 * v4 + k;
+                }
+            }
+        }
+        unsigned long long mass_target = 0;
+        if (params.top_p < 1.0f)
+            mass_target = max(1ull, static_cast<unsigned long long>(static_cast<double>(params.top_p) *
+                                                                    static_cast<double>(block_sum_u64(sh, mine))));
+        __syncthreads();
+        const int n = sh.candidates;
+        for (int i = tid; i < n;
+             i += kThreads) {  // the top-k: each candidate's place in (p descending, index ascending)
+            const float p = sh.candidate_p[i];
+            const int v = sh.candidate_v[i];
+            int rank = 0;
+            for (int j = 0; j < n; ++j)
+                rank += sh.candidate_p[j] > p || (sh.candidate_p[j] == p && sh.candidate_v[j] < v);
+            if (rank < params.top_k)
+                sh.few_p[rank] = p, sh.few_v[rank] = v;
+        }
+        if (tid == 0)
+            sh.few = params.top_k;
+        const float min_p_threshold = params.min_p > 0.0f ? params.min_p * p_max : 0.0f;
+        const int token = draw_few(sh, nullptr, vocab, {0, 0, false}, mass_target, min_p_threshold, u);
+        if (tid == 0)
+            sampled[column] = token >= 0 ? token : 0;
+        return;
+    }
+    for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
+        const float4 e = reinterpret_cast<const float4*>(probs)[v4];
+        reinterpret_cast<float4*>(probs)[v4] = small_k ? make_float4(expf(e.x - peak) / sum, expf(e.y - peak) / sum,
+                                                                     expf(e.z - peak) / sum, expf(e.w - peak) / sum)
+                                                       : make_float4(e.x / sum, e.y / sum, e.z / sum, e.w / sum);
+    }
+    __syncthreads();
 
     // 4. top-k and top-p boundaries.
     Boundary by_count = {0, 0, false}, by_mass = {0, 0, false};
@@ -462,8 +545,6 @@ __global__ void __launch_bounds__(kThreads)
             by_mass = select_boundary<true>(sh, probs, vocab, mass_target);
     }
     const float min_p_threshold = params.min_p > 0.0f ? params.min_p * p_max : 0.0f;
-    const double u =
-        static_cast<double>(uniform(params.seed, static_cast<uint32_t>(*position + column), kPurposeSample));
     if (few) {
         const int token = draw_few(sh, probs, vocab, by_count, mass_target, min_p_threshold, u);
         if (tid == 0)

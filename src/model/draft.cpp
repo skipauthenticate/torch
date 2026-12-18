@@ -24,6 +24,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
 #include "kernels/sampling/argmax.h"
+#include "kernels/sampling/bounded_argmax.h"
 #include "model/config.h"
 #include "model/model.h"
 #include "model/weights.h"
@@ -81,6 +82,7 @@ struct Buffers {
     float *logits, *prob;
     kernels::ArgmaxResult *best, *scratch;
     BlockQ8 *q8, *q8_h;
+    void* head_input;  // kernels::head_argmax's prepared columns
 
     void lay_out(Layout& d, const Config& c, int context, size_t variants, size_t full) {
         const size_t E = static_cast<size_t>(c.n_embd), HCD = static_cast<size_t>(c.hc) * E;
@@ -115,8 +117,10 @@ struct Buffers {
         ids = d.take<int32_t>(K * full), table = d.take<const uint8_t*>(3 * K * full);
         columns = d.take<uint8_t>(K), rank = d.take<int8_t>(K * kMaxColumns), count = d.take<int32_t>(1);
         logits = d.take<float>(static_cast<size_t>(c.n_vocab) * full), prob = d.take<float>(full);
-        best = d.take<kernels::ArgmaxResult>(full), scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
+        best = d.take<kernels::ArgmaxResult>(full);
+        scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks * full);
         q8 = d.take<BlockQ8>(std::max(HCD, HD) * C / 32), q8_h = d.take<BlockQ8>(K * FF / 32 * full);
+        head_input = d.take<uint8_t>(kernels::head_input_bytes(static_cast<int>(full)));
     }
 };
 
@@ -172,6 +176,7 @@ struct Draft::Impl {
     std::vector<int32_t> vocab;  // head row -> token id, for variants with head_rows > 0
     Matrix head;                 // those rows of the output head, gathered at load
     bool planar = false;         // head re-laid for gemv_q6k_planar (Q6_K rows)
+    bool split = false;          // head re-laid for kernels::head_argmax (Q8_0 rows, with room for its estimates)
     std::shared_ptr<uint8_t> head_data;
     Buffers b;
     Host hb{};
@@ -226,10 +231,13 @@ struct Draft::Impl {
             head_data.reset(static_cast<uint8_t*>(hd), [](uint8_t* p) { cudaFreeHost(p); });
             // a pass of the slots' drafts is a launch of up to slot_count() columns (run_jobs)
             planar = out.type == Type::Q6_K && kernels::q6k_planar_supports(out.cols, trunk.slot_count());
+            split = out.type == Type::Q8_0 && out.cols == kernels::kOutputWidth && 2 * rows <= cfg.n_vocab;
             for (int i = 0; i < rows; ++i) {
                 const uint8_t* row = out.data + rb * static_cast<uint64_t>(vocab[static_cast<size_t>(i)]);
                 if (planar)
                     kernels::q6k_planar(row, out.cols, i, rows, head_data.get());
+                else if (split)
+                    kernels::split_head(row, i, rows, head_data.get());
                 else
                     std::memcpy(head_data.get() + rb * static_cast<uint64_t>(i), row, rb);
             }
@@ -250,6 +258,7 @@ struct Draft::Impl {
           vocab(first.vocab),
           head(first.head),
           planar(first.planar),
+          split(first.split),
           head_data(first.head_data) {
         allocate();
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -510,12 +519,17 @@ struct Draft::Impl {
         experts(L);
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
-        if (dv.head_rows > 0 && planar)
-            kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream);
-        else
-            matvec(rows, b.mixed, b.logits, true);
-        kernels::argmax(b.logits, rows.rows, b.scratch, b.best, stream);
-        kernels::argmax_prob(b.logits, rows.rows, b.best, b.prob, stream);
+        if (dv.head_rows > 0 && split) {
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+                                 b.logits + dv.head_rows, b.scratch, b.best, b.prob, 1, stream);
+        } else {
+            if (dv.head_rows > 0 && planar)
+                kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream);
+            else
+                matvec(rows, b.mixed, b.logits, true);
+            kernels::argmax(b.logits, rows.rows, b.scratch, b.best, stream);
+            kernels::argmax_prob(b.logits, rows.rows, b.best, b.prob, stream);
+        }
         TORCH_CUDA_CHECK(
             cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult), cudaMemcpyDeviceToHost, stream));
         TORCH_CUDA_CHECK(cudaMemcpyAsync(hb.prob, b.prob, sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -758,14 +772,20 @@ struct Draft::Impl {
             experts_column(L, c);
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject, J);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
-        if (dv.head_rows > 0 && planar)
-            kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream, J);
-        else
-            matvec(rows, b.mixed, b.logits, true, J);
-        for (int c = 0; c < J; ++c) {
-            const float* logits = b.logits + static_cast<size_t>(c) * static_cast<size_t>(rows.rows);
-            kernels::argmax(logits, rows.rows, b.scratch, b.best + c, stream);
-            kernels::argmax_prob(logits, rows.rows, b.best + c, b.prob + c, stream);
+        if (dv.head_rows > 0 && split) {
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+                                 b.logits + static_cast<size_t>(J) * static_cast<size_t>(dv.head_rows), b.scratch,
+                                 b.best, b.prob, J, stream);
+        } else {
+            if (dv.head_rows > 0 && planar)
+                kernels::gemv_q6k_planar(head.data, head.rows, dv.head_rows, head.cols, b.q8, b.logits, stream, J);
+            else
+                matvec(rows, b.mixed, b.logits, true, J);
+            for (int c = 0; c < J; ++c) {
+                const float* logits = b.logits + static_cast<size_t>(c) * static_cast<size_t>(rows.rows);
+                kernels::argmax(logits, rows.rows, b.scratch, b.best + c, stream);
+                kernels::argmax_prob(logits, rows.rows, b.best + c, b.prob + c, stream);
+            }
         }
         TORCH_CUDA_CHECK(cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult) * static_cast<size_t>(J),
                                          cudaMemcpyDeviceToHost, stream));
@@ -878,7 +898,7 @@ void Draft::run(int variant, int position, std::span<const int32_t> next, int de
     Impl::Job job{impl_.get(), variant, position, next, depth, &out, &more};
     impl_->check(job);
     if (impl_->full_cols == 1) {
-        const auto on = impl_->trunk.stream_lock();
+        const auto on = impl_->trunk.draft_lock();
         impl_->run(job);
     } else {
         impl_->trunk.gather(&job, Impl::run_jobs);

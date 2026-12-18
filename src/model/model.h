@@ -283,6 +283,9 @@ public:
     // The stream's lock, which the calls above take themselves: work on stream() outside them (the draft layer, the
     // vision encoder) holds it.
     std::unique_lock<std::mutex> stream_lock() const;
+    // stream_lock() for the draft layer's passes, which may run beside accept()'s replay of the DeltaNet state: they
+    // read none of the state it writes.
+    std::unique_lock<std::mutex> draft_lock() const;
 
 private:
     friend class Draft;

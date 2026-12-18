@@ -18,4 +18,15 @@ void bounded_argmax(OutputIndex* index, const uint8_t* weights, const BlockQ8* x
 void output_logits(const OutputIndex* index, const uint8_t* weights, float* logits, int first, int columns,
                    cudaStream_t stream);
 
+// The draft's head: `rows` Q8_0 rows of kOutputWidth weights, which split_head re-lays at load into the high four
+// bits of every weight, the low four bits and the block scales, in the rows' bytes. head_argmax finds each column's
+// winner as bounded_argmax does (the same row and score as gemv_q8 and argmax over the first `used` rows) and its
+// probability as argmax_prob would give it over estimates: the full scores of the rows that could win, and for the
+// others their high bits' product with the low bits at their mean. work and estimates hold used x columns floats;
+// input holds head_input_bytes(columns); scratch, kArgmaxBlocks per column.
+size_t head_input_bytes(int columns);
+void split_head(const uint8_t* q8_row, int row, int rows, uint8_t* out);
+void head_argmax(const uint8_t* head, int rows, int used, const BlockQ8* x, void* input, float* work, float* estimates,
+                 ArgmaxResult* scratch, ArgmaxResult* out, float* prob, int columns, cudaStream_t stream);
+
 }  // namespace torch::kernels

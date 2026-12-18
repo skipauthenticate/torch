@@ -132,7 +132,10 @@ ExpertStore::ExpertStore(const model::Config& config, const std::vector<model::L
     *mailbox_ = Mailbox{};
     last_use_ = mapped_alloc<uint32_t>(n_route_counts_);
     clear_stamps();
-    TORCH_CUDA_CHECK(cudaStreamCreateWithFlags(&copies_, cudaStreamNonBlocking));
+    // at the model's stream's priority, above its commits' (Model::Impl::side): the next window waits for the swaps
+    int least = 0, greatest = 0;
+    TORCH_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    TORCH_CUDA_CHECK(cudaStreamCreateWithPriority(&copies_, cudaStreamNonBlocking, greatest));
     TORCH_CUDA_CHECK(cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming));
     thread_ = std::thread([this] { serve(); });
 }

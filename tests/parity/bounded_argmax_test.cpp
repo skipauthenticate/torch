@@ -111,6 +111,45 @@ int main() try {
             }
         }
     }
+    // The draft's head (split_head, head_argmax): the same winner and score as gemv_q8 and argmax over the first
+    // `used` rows; with every row able to win (identical rows), argmax_prob's probability of the exact scores.
+    constexpr int head_rows = 40960;
+    DeviceBuffer<uint8_t> input(kernels::head_input_bytes(8));
+    DeviceBuffer<float> work(head_rows * 8), estimates(head_rows * 8), prob(8), exact_prob(8);
+    DeviceBuffer<kernels::ArgmaxResult> scratch(kernels::kArgmaxBlocks * 8), best(8);
+    for (int trial = 0; trial < 3; trial++) {
+        auto hw = random_weights(head_rows * bytes);
+        if (trial == 2)
+            for (int row = 1; row < head_rows; row++)
+                std::copy_n(hw.begin(), bytes, hw.begin() + row * bytes);
+        std::vector<uint8_t> split(hw.size());
+        for (int row = 0; row < head_rows; row++)
+            kernels::split_head(hw.data() + row * bytes, row, head_rows, split.data());
+        DeviceBuffer<uint8_t> plain(hw), head(split);
+        x.upload(activations(width * 8, static_cast<uint32_t>(30 + trial)));
+        kernels::quantize_q8(x.get(), width * 8, q.get(), nullptr);
+        for (const int used : {head_rows, 1003}) {
+            for (int n = 1; n <= 8; n++) {
+                kernels::gemv_q8(Type::Q8_0, plain.get(), used, width, q.get(), output.get(), nullptr, n);
+                kernels::argmax(output.get(), used, tmp.get(), top.get(), nullptr, n);
+                for (int c = 0; c < n; c++)
+                    kernels::argmax_prob(output.get() + c * used, used, top.get() + c, exact_prob.get() + c, nullptr);
+                const auto ref = top.download();
+                const auto ref_prob = exact_prob.download();
+                TORCH_CUDA_CHECK(cudaMemset(best.get(), 0xff, best.bytes()));
+                kernels::head_argmax(head.get(), head_rows, used, q.get(), input.get(), work.get(), estimates.get(),
+                                     scratch.get(), best.get(), prob.get(), n, nullptr);
+                const auto got = best.download();
+                const auto got_prob = prob.download();
+                for (int c = 0; c < n; c++) {
+                    CHECK(std::memcmp(&got[c], &ref[c], sizeof(ref[c])) == 0);
+                    CHECK(got_prob[c] > 0.0f && got_prob[c] <= 1.0f);
+                    if (trial == 2)
+                        CHECK(got[c].index == 0 && got_prob[c] == ref_prob[c]);
+                }
+            }
+        }
+    }
     return test::test_exit_code();
 } catch (const std::exception& e) {
     std::fprintf(stderr, "bounded_argmax_test: %s\n", e.what());

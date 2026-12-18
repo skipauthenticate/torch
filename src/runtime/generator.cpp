@@ -509,7 +509,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
             }
             for (int j = 0; j < std::min(use, n); ++j)  // draft j was verified with every earlier one accepted
                 ++out.depth_tried[static_cast<size_t>(j)], out.depth_accepted[static_cast<size_t>(j)] += j < n - 1;
-            if (!wide && n <= use && !m_.accept(n))
+            if (!wide && !m_.accept(n))  // a whole window too: its commit then runs beside the drafting
                 throw Error(m_.error());
             const double this_verify_ms = ms_since(verify_start);
             out.verify_ms += this_verify_ms;
