@@ -3,6 +3,19 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.17] - 2026-12-18
+
+### Added
+
+- `tool_choice` `required` and a named function (`{"type": "function", "function": {"name": NAME}}`) in
+  `torch_server`. Before, both were refused with 400. The server writes the start of the call, `<tool_call>` and
+  `<function=` with the name when it is known, and the model writes the rest. With thinking on, the call starts after
+  the model's reasoning. Clients that force a call for structured output, such as Instructor and Pydantic AI, now
+  work. See [Tool calls](docs/server.md#tool-calls).
+- On the Jetson AGX Orin, Qwen4-35B-A3B UD-Q6_K_XL and Qwen3.8-Flash-Next IQ3_S returned the forced call, with
+  arguments of the schema's types, in all eight test requests each: thinking on and off, greedy and sampled, streamed
+  and not, one tool or two. Requests that force no call run as in 0.8.16.
+
 ## [0.8.16] - 2026-12-14
 
 ### Changed

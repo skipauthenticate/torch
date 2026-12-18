@@ -69,7 +69,7 @@ There is no `/v1/completions`.
 | Field | |
 | --- | --- |
 | `messages` | Roles `system`, `developer` (merged into the system message by the template), `user`, `assistant` and `tool`; content a string, a list of text parts (and, in a user message, `image_url` parts: [Images](#images)), or null for an assistant. An assistant's `reasoning_content` and `tool_calls` go back into the template. |
-| `tools`, `tool_choice`, `parallel_tool_calls` | Function tools; `tool_choice` `auto` (the default) or `none`. See [Tool calls](#tool-calls) |
+| `tools`, `tool_choice`, `parallel_tool_calls` | Function tools; `tool_choice` `auto` (the default), `none`, `required` or a named function. See [Tool calls](#tool-calls) |
 | `max_tokens`, `max_completion_tokens` | Default: what the context has left, or `--max-tokens-default` when that is given and smaller |
 | `temperature` | 0 to 2, default 1.0; 0 is greedy |
 | `top_p` | Above 0 to 1, default 0.95 |
@@ -91,8 +91,8 @@ The defaults are the model file's recommended sampling (temperature 1.0, top_k 2
 a request turns it off, as in the model's template. Penalties count only the tokens this request has generated.
 
 Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
-`logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, `tool_choice`
-`required` or a named function, `n` above 1, `response_format` other than text, `logprobs`, `top_logprobs`, a
+`logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
+`tool_choice` that names none of the request's tools, `n` above 1, `response_format` other than text, `logprobs`, `top_logprobs`, a
 non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
 
@@ -152,9 +152,16 @@ Requests:
   `=`; no two alike), optional `description` and `parameters` (a JSON schema object). They reach the template as
   sent. `strict` has no effect: there is no constrained decoding, and the server does not validate arguments against
   the schema. `tools: []` is no tools.
-- `tool_choice`: `auto` (the default) or `none`. With `none` the tools stay in the prompt, so it keeps its cached
-  prefix, and no call is read: a call the model writes anyway comes back as text in `content`. `required` and a named
-  function would need constrained decoding and are refused.
+- `tool_choice`: `auto` (the default), `none`, `required`, or `{"type": "function", "function": {"name": NAME}}`
+  naming one of the request's tools. With `none` the tools stay in the prompt, so it keeps its cached prefix, and no
+  call is read: a call the model writes anyway comes back as text in `content`. With `required` or a name the server
+  writes the start of the call itself, as if the model had: `<tool_call>` and `<function=`, then the name for a named
+  function (and for `required` when the request has one tool; otherwise the model picks the name), and the model
+  writes the rest. With thinking on the model reasons first: the server stops it at `</think>`, adds the call's start
+  and goes on, which reads the reasoning in again once, at prompt speed (penalties then count from the call's start).
+  Only the start is forced: the model could still name a function the request does not define or write a block that
+  does not parse, and the answer then comes back as below. A `max_tokens` too small for the reasoning and the call's
+  start ends the answer with `finish_reason` `length` and no call.
 - `parallel_tool_calls: false` ends the answer at the first complete call.
 - History: an assistant message's `tool_calls` with `function.arguments` as JSON text (as the API sends it), as an
   object, or empty; `role: "tool"` messages after the assistant message that made the calls, in the same order (the

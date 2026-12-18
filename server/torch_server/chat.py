@@ -145,6 +145,23 @@ class Chat:
     def encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
+    @functools.cached_property
+    def call_gap(self):
+        """What the template writes between </think> and a call (Qwen4-35B-A3B nothing, Qwen3.8-Flash-Next a blank
+        line), found by rendering one."""
+        f = {"type": "function", "function": {"name": "f", "arguments": {}}}
+        text = self.render([{"role": "user", "content": "x"},
+                            {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [f]}],
+                           True, None, False, [{"type": "function", "function": {"name": "f", "parameters": {}}}])
+        m = re.search(r"</think>(\s*)<tool_call>", text)
+        return m.group(1) if m else ""
+
+    def call_start(self, name, after_think):
+        """The ids a forced call starts with: up to its function's name, or (name None) up to where the model writes
+        one; after_think: they follow the model's </think>, so the template's gap comes first."""
+        text = "<tool_call>\n<function" + (f"={name}>\n" if name else "")  # "=" merges with a name's first letters
+        return self.encode((self.call_gap if after_think else "") + text)
+
     def prompt(self, messages, enable_thinking, reasoning_effort, tools=None):
         """(ids, stable): the conversation with the generation prompt, and how many of its ids a later turn will share:
         the common prefix with the same messages rendered without the generation prompt.

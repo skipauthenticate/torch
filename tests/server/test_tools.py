@@ -260,9 +260,10 @@ class Server(unittest.TestCase):
             ({"tools": [{"type": "function", "function": {"name": "f"}}] * 2}, "tools[1]"),
             ({"tools": [{"type": "function", "function": {"name": "f", "parameters": "x"}}]}, "tools[0]"),
             ({"tools": {"f": 1}}, "tools"),
-            ({"tools": TOOLS, "tool_choice": "required"}, "tool_choice"),
-            ({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
-             "tool_choice"),
+            ({"tool_choice": "required"}, "tool_choice"),
+            ({"tools": TOOLS, "tool_choice": "any"}, "tool_choice"),
+            ({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}}, "tool_choice"),
+            ({"tools": TOOLS, "tool_choice": {"type": "function", "name": "get_weather"}}, "tool_choice"),
             ({"functions": [{"name": "f"}]}, "functions"),
             ({"messages": orphan}, "messages[1]"),
             ({"messages": [{"role": "tool", "content": "x"}]}, "messages[0]"),
@@ -291,6 +292,92 @@ class Server(unittest.TestCase):
     def test_models_reports_the_context(self):
         status, text = self.s.request("GET", "/v1/models")
         self.assertEqual(json.loads(text)["data"][0]["context_length"], 4096)
+
+
+class Forced(unittest.TestCase):
+    """tool_choice required or a named function: the server writes the call's start, the model the rest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s = Running()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+
+    def named(self, name="get_weather"):
+        return {"type": "function", "function": {"name": name}}
+
+    def test_thinking_off_starts_the_call_after_the_prompt(self):
+        start = T.CHAT.call_start("get_weather", False)
+        rest = T.CHAT.encode("<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")
+        answer(*start, *rest)
+        status, r = self.s.chat({"tools": TOOLS, "reasoning_effort": "none", "tool_choice": self.named(),
+                                 "max_tokens": 100})
+        self.assertEqual(status, 200, r)
+        prompt = last_ids()[: -len(start)]
+        self.assertEqual(last_ids(), prompt + start)
+        self.assertEqual(T.last_params().max_tokens, 100 - len(start))
+        c = r["choices"][0]
+        self.assertEqual((c["finish_reason"], c["message"]["content"]), ("tool_calls", None))
+        self.assertEqual(calls_of(c), [("get_weather", {"city": "Paris"})])
+        self.assertEqual(r["usage"]["completion_tokens"], len(start) + len(rest) + 1)
+        self.assertEqual(r["usage"]["prompt_tokens"], len(prompt))
+
+    def test_required_lets_the_model_name_the_tool(self):
+        start = T.CHAT.call_start(None, False)
+        self.assertEqual(start, [TOOL_CALL] + T.CHAT.encode("\n<function"))
+        answer(*start, "=search_files>\n<parameter=pattern>\nParis\n</parameter>\n</function>\n</tool_call>")
+        _, r = self.s.chat({"tools": TOOLS, "reasoning_effort": "none", "tool_choice": "required"})
+        self.assertEqual(calls_of(r["choices"][0]), [("search_files", {"pattern": "Paris"})])
+        # with one tool, required names it
+        answer(*T.CHAT.call_start("get_weather", False),
+               "<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>")
+        _, r = self.s.chat({"tools": TOOLS[:1], "reasoning_effort": "none", "tool_choice": "required"})
+        self.assertEqual(calls_of(r["choices"][0]), [("get_weather", {"city": "Oslo"})])
+
+    def test_thinking_on_starts_the_call_after_the_reasoning(self):
+        reasoning = T.CHAT.encode("The user wants the weather.\n")
+        start = T.CHAT.call_start("get_weather", True)
+        rest = T.CHAT.encode("<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")
+        answer(*reasoning, END_THINK, *start, *rest)
+        for stream in (False, True):
+            status, r = self.s.chat({"tools": TOOLS, "tool_choice": self.named(), "max_tokens": 200, "stream": stream,
+                                     "stream_options": {"include_usage": True}})
+            self.assertEqual(status, 200, r)
+            ids = last_ids()  # the second call: the prompt, the reasoning with </think>, the call's start
+            self.assertEqual(ids[-len(start) - len(reasoning) - 1:], reasoning + [END_THINK] + start)
+            self.assertEqual(T.last_params().max_tokens, 200 - len(reasoning) - 1 - len(start))
+            if stream:
+                evs, _ = events(r)
+                deltas = [e["choices"][0] for e in evs[:-1] if e["choices"]]
+                self.assertEqual("".join(d["delta"].get("reasoning_content", "") for d in deltas),
+                                 "The user wants the weather.\n")
+                streamed = [d["delta"]["tool_calls"][0]["function"] for d in deltas if "tool_calls" in d["delta"]]
+                self.assertEqual([(f["name"], json.loads(f["arguments"])) for f in streamed],
+                                 [("get_weather", {"city": "Paris"})])
+                self.assertEqual((deltas[-1]["finish_reason"], evs[-2]["usage"]["completion_tokens"]),
+                                 ("tool_calls", len(reasoning) + 1 + len(start) + len(rest) + 1))
+            else:
+                c = r["choices"][0]
+                self.assertEqual((c["finish_reason"], c["message"]["reasoning_content"]),
+                                 ("tool_calls", "The user wants the weather."))
+                self.assertEqual(calls_of(c), [("get_weather", {"city": "Paris"})])
+                self.assertEqual(r["usage"]["completion_tokens"], len(reasoning) + 1 + len(start) + len(rest) + 1)
+
+    def test_reasoning_that_takes_max_tokens_leaves_no_call(self):
+        reasoning = T.CHAT.encode("Thinking about it at length.\n")
+        answer(*reasoning, END_THINK, "\n\nok")
+        for cut in (len(reasoning) - 1, len(reasoning) + 2):  # inside the reasoning; after it, before the call's start
+            _, r = self.s.chat({"tools": TOOLS, "tool_choice": "required", "max_tokens": cut})
+            c = r["choices"][0]
+            self.assertEqual((c["finish_reason"], c["message"]["content"], r["usage"]["completion_tokens"]),
+                             ("length", "", min(cut, len(reasoning) + 1)), cut)
+            self.assertNotIn("tool_calls", c["message"])
+
+
+def calls_of(choice):
+    return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in choice["message"]["tool_calls"]]
 
 
 @unittest.skipUnless(importlib.util.find_spec("openai") or os.environ.get("CI"), "the openai package is not installed")
@@ -325,6 +412,15 @@ class OfficialClient(unittest.TestCase):
         self.assertEqual(final.choices[0].finish_reason, "tool_calls")
         self.assertEqual([(c.function.name, c.function.arguments) for c in final.choices[0].message.tool_calls],
                          [(c.function.name, c.function.arguments) for c in m.tool_calls])
+        # forced: required, and a named function
+        start = T.CHAT.call_start("search_files", True)
+        answer(*T.CHAT.encode("Search.\n"), END_THINK, *start, "<parameter=pattern>\nx\n</parameter>\n</function>\n"
+               "</tool_call>")
+        for choice in ("required", {"type": "function", "function": {"name": "search_files"}}):
+            f = self.client.chat.completions.create(model="any", messages=messages, tools=TOOLS[1:2] if choice ==
+                                                    "required" else TOOLS, tool_choice=choice)
+            self.assertEqual([(c.function.name, json.loads(c.function.arguments))
+                              for c in f.choices[0].message.tool_calls], [("search_files", {"pattern": "x"})])
         # the next turn: the client's own message objects back, with the results
         answer(END_THINK, "\n\nParis is cloudy; trip.md mentions it.")
         follow = messages + [m.model_dump(exclude_none=True)] + [
