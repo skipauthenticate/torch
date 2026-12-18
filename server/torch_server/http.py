@@ -20,7 +20,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import engine as E
-from .chat import END_IDS, NAME, ChatError, Output
+from .chat import END_IDS, END_THINK, NAME, ChatError, Output
 
 log = logging.getLogger("torch_server")
 
@@ -217,7 +217,7 @@ class Worker(threading.Thread):
                 return False
 
             try:
-                status, stats, raised = self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
+                status, stats, raised = self.generate(job, on_tokens, on_progress)
                 message = self.engine.error() if status not in (E.OK, E.CANCELLED) else None
                 if raised is not None:
                     log.error("callback failed: %r", raised)
@@ -229,6 +229,45 @@ class Worker(threading.Thread):
                 log.info("client gone: the engine stopped %d tokens and %.0f ms after it was seen",
                          job.generated - job.gone_at[1], 1000 * (time.monotonic() - job.gone_at[0]))
             job.events.put(("done", status, stats, message))
+
+    def generate(self, job, on_tokens, on_progress):
+        """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
+        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start."""
+        if job.force is None:
+            return self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
+        left = job.params["max_tokens"] - len(job.force)
+        if not job.thinking:
+            if left < 1:
+                return self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
+            on_tokens(job.force)
+            return self.engine.generate(job.ids + job.force, job.stable, job.params | {"max_tokens": left}, on_tokens,
+                                        on_progress)
+        thought = []
+
+        def reasoning(tokens):
+            thought.extend(tokens)
+            return on_tokens(tokens)
+
+        first = job.params | {"stop_ids": job.params["stop_ids"] + [END_THINK]}
+        status, stats, raised = self.engine.generate(job.ids, job.stable, first, reasoning, on_progress)
+        left -= len(thought)
+        if status != E.OK or raised or job.gone or thought[-1:] != [END_THINK]:
+            return status, stats, raised  # failed, cancelled, or the reasoning never ended
+        if left < 1:
+            stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call
+            return status, stats, raised
+        on_tokens(job.force)
+        status, after, raised = self.engine.generate(job.ids + thought + job.force, job.stable,
+                                                     job.params | {"max_tokens": left}, on_tokens, on_progress)
+        # one request's stats: the first call's prompt; reading the reasoning in again counts as decode time
+        windows = sum(s.generated_tokens / s.tokens_per_window for s in (stats, after) if s.tokens_per_window > 0)
+        generated = stats.generated_tokens + after.generated_tokens
+        after.tokens_per_window = generated / windows if windows else 0
+        after.generated_tokens = generated + len(job.force)
+        after.decode_seconds += stats.decode_seconds + after.prompt_seconds
+        for k in ("prompt_tokens", "cached_tokens", "prompt_seconds", "restored_tier", "restore_seconds"):
+            setattr(after, k, getattr(stats, k))
+        return status, after, raised
 
 
 class Server(ThreadingHTTPServer):
@@ -356,10 +395,18 @@ class Handler(BaseHTTPRequestHandler):
         if tools and not s.chat.tool_format:
             raise RequestError(400, "This model file's chat template has no tool format this server can parse.",
                                "tools")
-        choice = body.get("tool_choice")
-        if choice not in (None, "auto", "none"):
-            raise RequestError(400, "tool_choice must be auto or none: this server cannot force a call (required or a "
-                                    "named function).", "tool_choice")
+        choice, forcing, name = body.get("tool_choice"), False, None
+        if choice == "required" or isinstance(choice, dict):  # a call is forced: the server writes its start
+            f = choice.get("function") if isinstance(choice, dict) else None
+            if isinstance(choice, dict) and (choice.get("type") != "function" or not isinstance(f, dict)
+                                             or f.get("name") not in (schemas or {})):
+                raise RequestError(400, "A named tool_choice must be {\"type\": \"function\", \"function\": {\"name\": "
+                                        "NAME}} with the name of one of the request's tools.", "tool_choice")
+            if not schemas:
+                raise RequestError(400, "tool_choice required needs tools.", "tool_choice")
+            forcing, name = True, f["name"] if f else next(iter(schemas)) if len(schemas) == 1 else None
+        elif choice not in (None, "auto", "none"):
+            raise RequestError(400, "tool_choice must be auto, none, required or a named function.", "tool_choice")
         if choice == "none":  # the tools stay in the prompt (it keeps its cached prefix); calls stay text
             schemas = None
         if _number(body, "n", 1, 128, 1, integer=True) != 1:
@@ -476,6 +523,7 @@ class Handler(BaseHTTPRequestHandler):
         output = Output(s.chat, thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
         job = Job(self.connection, ids, stable, params, output)
         job.ext, job.thinking, job.created = ext, thinking, int(time.time())
+        job.force = s.chat.call_start(name, thinking) if forcing else None
         job.id = "chatcmpl-" + uuid.uuid4().hex
         return job, stream, usage
 

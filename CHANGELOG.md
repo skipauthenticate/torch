@@ -3,6 +3,16 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `tool_choice` `required` and a named function (`{"type": "function", "function": {"name": NAME}}`) in
+  `torch_server`. Before, both were refused with 400. The server writes the start of the call, `<tool_call>` and
+  `<function=` with the name when it is known, and the model writes the rest. With thinking on, the call starts after
+  the model's reasoning. Clients that force a call for structured output, such as Instructor and Pydantic AI, now
+  work. See [Tool calls](docs/server.md#tool-calls).
+
 ## [0.8.16] - 2026-12-14
 
 ### Changed

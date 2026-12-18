@@ -3,7 +3,8 @@
  * and up to options.slots requests at once (one session for all of them).
  *
  * options.model names a text file of comma-separated token ids, read again at every request: the answer, cut at
- * max_tokens and after a stop id (greedy or sampled alike). Windows of TORCH_STUB_WINDOW tokens
+ * max_tokens and after a stop id (greedy or sampled alike). A prompt that ends with the answer's first two or more ids
+ * (the start of a call the server wrote) gets the rest of it, as a model would go on. Windows of TORCH_STUB_WINDOW tokens
  * when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window (default
  * 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each image's
  * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. The
@@ -289,6 +290,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     const int32_t count = status == TORCH_ENGINE_OK ? read_answer(e->answer_path, answer, MAX_IDS) : 0;
     uint64_t seed = p->has_seed ? p->seed : (uint64_t)time(NULL) * 2654435761u;
     int32_t at = 0;
+    for (int32_t k = count < n_ids ? count : n_ids; k >= 2 && !at; --k)
+        if (!memcmp(answer, ids + n_ids - k, sizeof(int32_t) * (size_t)k))
+            at = k;
     const int32_t window = p->speculative ? e->window : 1;
     int32_t windows = 0;
     while (status == TORCH_ENGINE_OK && generated < p->max_tokens && count > 0) {
