@@ -1,4 +1,4 @@
-// Dequantization of the 13 formats in the model's two shards: the single definition of every block layout, shared by
+// Dequantization of the 16 formats of the supported model files: the single definition of every block layout, shared by
 // the CPU reference and (from M2) the GPU kernels.
 //
 // dequant8<T>(row, i, out) writes elements [i, i + 8) of one row as F32, for i % 8 == 0. In every format here eight
@@ -194,6 +194,33 @@ TORCH_HD void dequant8<Type::Q6_K>(const uint8_t* row, int64_t i, float* out) {
     }
 }
 
+// 256 elements in 66 bytes: d (f16) @0, then eight bytes per 32-element sub-block @2: the grid indices of its four
+// groups of eight elements, and a u32 holding four 7-bit sign indices (bits 0-27) and a 4-bit scale (bits 28-31) worth
+// d * (0.5 + s) / 4. The eighth sign bit makes the number of negative signs even, as in IQ3_XXS.
+template <>
+TORCH_HD void dequant8<Type::IQ2_XXS>(const uint8_t* row, int64_t i, float* out) {
+    const uint8_t* b = row + i / 256 * 66;
+    const int g = static_cast<int>(i % 256 / 8);
+    const uint8_t* sub = b + 2 + 8 * (g / 4);
+    const uint32_t aux = load_u32(sub + 4);
+    const float d = fp16_to_f32(load_u16(b)) * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    const unsigned signs7 = aux >> 7 * (g % 4) & 127;
+    grid8(kIq2xxsGrid[sub[g % 4]], signs7 | (std::popcount(signs7) & 1u) << 7, d, out);
+}
+
+// 256 elements in 74 bytes: d (f16) @0, qs[32] (u16) @2, scales[8] @66. Group g of eight elements is grid entry
+// qs[g] & 511 with the 7-bit sign index qs[g] >> 9 (the eighth sign bit makes the number of negative signs even); each
+// 32-element sub-block has two 4-bit scales, one per 16 elements, worth d * (0.5 + s) / 4.
+template <>
+TORCH_HD void dequant8<Type::IQ2_XS>(const uint8_t* row, int64_t i, float* out) {
+    const uint8_t* b = row + i / 256 * 74;
+    const int g = static_cast<int>(i % 256 / 8);
+    const int scale = b[66 + g / 4] >> 4 * (g % 4 / 2) & 0xf;
+    const float d = fp16_to_f32(load_u16(b)) * (0.5f + static_cast<float>(scale)) * 0.25f;
+    const unsigned q = load_u16(b + 2 + 2 * g), signs7 = q >> 9;
+    grid8(kIq2xsGrid[q & 511], signs7 | (std::popcount(signs7) & 1u) << 7, d, out);
+}
+
 // 256 elements in 82 bytes: d (f16) @0, qs[32] @2, signs[32] @34, qh[8] @66, scales[8] @74. Group g of eight elements
 // is grid entry qs[g] plus 2 high bits from qh[g / 4], with sign byte signs[g]; each 32-element sub-block has two
 // 4-bit scales, one per 16 elements, worth d * (0.5 + s) / 4.
@@ -236,6 +263,29 @@ TORCH_HD void dequant8<Type::IQ3_S>(const uint8_t* row, int64_t i, float* out) {
     const int index1 = b[2 + 2 * g] | (qh << (8 - 2 * (g % 4)) & 256);
     const int index2 = b[3 + 2 * g] | (qh << (7 - 2 * (g % 4)) & 256);
     grid8(kIq3sGrid[index1] | static_cast<uint64_t>(kIq3sGrid[index2]) << 32, b[74 + g], d, out);
+}
+
+// The F16 scale of an IQ1_M block: the top nibbles of its four u16 scale words @48, the first word's lowest.
+TORCH_HD float iq1m_scale(const uint8_t* b) {
+    return fp16_to_f32(static_cast<uint16_t>(load_u16(b + 48) >> 12 | (load_u16(b + 50) >> 8 & 0xf0) |
+                                             (load_u16(b + 52) >> 4 & 0xf00) | (load_u16(b + 54) & 0xf000)));
+}
+
+// 256 elements in 56 bytes: qs[32] @0, qh[16] @32, scales (four u16) @48. Group g of eight elements is entry
+// qs[g] | (h & 7) << 8 of kIq1sGrid (values -1, 0, 1), h being nibble g % 2 of qh[g / 2], plus an offset of -1/8 when
+// bit 3 of h is set and +1/8 otherwise. Sub-block j's two 3-bit scales (one per 16 elements) are bits 6 * (j % 2) and
+// 6 * (j % 2) + 3 of word j / 2, each worth d * (2s + 1), d being iq1m_scale().
+template <>
+TORCH_HD void dequant8<Type::IQ1_M>(const uint8_t* row, int64_t i, float* out) {
+    const uint8_t* b = row + i / 256 * 56;
+    const int g = static_cast<int>(i % 256 / 8);
+    const int scale = load_u16(b + 48 + 2 * (g / 8)) >> (6 * (g / 4 % 2) + 3 * (g % 4 / 2)) & 7;
+    const float d = iq1m_scale(b) * static_cast<float>(2 * scale + 1);
+    const int h = b[32 + g / 2] >> 4 * (g % 2);
+    const uint64_t grid = kIq1sGrid[b[g] | (h & 7) << 8];
+    const float delta = h & 8 ? -0.125f : 0.125f;
+    for (int t = 0; t < 8; ++t)
+        out[t] = d * (static_cast<float>(static_cast<int8_t>(grid >> 8 * t & 0xff)) + delta);
 }
 
 // The CPU reference: n elements (n % 8 == 0) of one row. Returns false for a type the engine does not dequantize.

@@ -76,6 +76,8 @@ Scales scale_fields(Type t) {
             return {176, {0, 2}};
         case Type::Q6_K:
             return {210, {208}};
+        case Type::IQ1_M:
+            return {56, {}};  // its F16 scale is the top nibbles of four u16 words @48: random_matrix sets it
         default:
             return {static_cast<int>(type_info(static_cast<uint32_t>(t))->block_bytes), {0}};
     }
@@ -93,6 +95,13 @@ std::vector<uint8_t> random_matrix(Type t, int rows, int cols, uint32_t seed) {
         for (int offset : s.offsets) {
             const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
             std::memcpy(m.data() + block * s.bytes + offset, &h, 2);
+        }
+        if (t == Type::IQ1_M) {
+            const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
+            for (int k = 0; k < 4; ++k) {
+                uint8_t& top = m[block * 56 + 49 + 2 * k];
+                top = static_cast<uint8_t>((top & 0xf) | (h >> 4 * k & 0xf) << 4);
+            }
         }
     }
     return m;
@@ -861,7 +870,7 @@ int main() {
         kernels::upload_iq_tables();
         check_quantize();
         for (Type t : {Type::Q8_0, Type::Q2_0, Type::IQ4_NL, Type::IQ4_XS, Type::Q4_K, Type::Q5_K, Type::Q6_K,
-                       Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
+                       Type::IQ1_M, Type::IQ2_XXS, Type::IQ2_XS, Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
             CHECK(kernels::gemv_q8_supports(t));
             check_format(t, 2560);
             if (type_info(static_cast<uint32_t>(t))->block_elements <= 64)
@@ -891,7 +900,7 @@ int main() {
         check_group({{Type::Q8_0, 37}, {Type::Q8_0, 37}}, true);
         // verify-window columns
         for (Type t : {Type::Q8_0, Type::Q2_0, Type::IQ4_NL, Type::IQ4_XS, Type::Q4_K, Type::Q5_K, Type::Q6_K,
-                       Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
+                       Type::IQ1_M, Type::IQ2_XXS, Type::IQ2_XS, Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
             check_columns(t, 37, 2560);
             if (type_info(static_cast<uint32_t>(t))->block_elements <= 64)
                 check_columns(t, 37, 640);
@@ -934,6 +943,17 @@ int main() {
         check_experts_window(Type::Q6_K, 512, 2048);
         check_down_window(Type::Q6_K, 37, 512);
         check_down_window(Type::Q6_K, 2048, 512);
+        // the formats of ISTA's GSQ-RCO IQ3_XXS Qwen4-35B-A3B's routed experts, at its shapes: gate and up rows of
+        // 2,048 values, down rows of 512
+        for (Type t : {Type::IQ1_M, Type::IQ2_XXS, Type::IQ2_XS, Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
+            check_experts(t, 512, 2048, true);
+            check_experts(t, 2048, 512, false);
+            check_columns(t, 37, 2048);
+            check_columns(t, 37, 512);
+            check_experts_window(t, 37, 2048);
+            check_down_window(t, 37, 512);
+            check_experts_down_window(t, 37, 512);
+        }
         // a window's experts in two launches: Qwen4-35B-A3B's Q6_K experts and its draft layer's Q8_0 ones, with a
         // Q8_0 shared expert
         check_moe_fused(Type::Q6_K);

@@ -217,6 +217,9 @@ struct Fmt<Type::Q8_0> {  // 32 values in 34 bytes: d @0, int8 @2
 __device__ __align__(16) uint64_t g_grid2s[1024];
 __device__ __align__(16) uint32_t g_grid3xxs[256];
 __device__ __align__(16) uint32_t g_grid3s[512];
+__device__ __align__(16) uint64_t g_grid2xxs[256];
+__device__ __align__(16) uint64_t g_grid2xs[512];
+__device__ __align__(16) uint32_t g_grid1m[2048];  // iq1m_grid(): values as byte_perm selectors
 
 // Four grid bytes g, negated where bits 0-3 of `signs` are set, as int8 bytes (gemv's set_signed).
 __device__ __forceinline__ uint32_t signed_word(uint32_t g, uint32_t signs) {
@@ -246,6 +249,74 @@ struct Fmt<Type::IQ2_S> {  // d @0, qs[32] @2, signs[32] @34, qh[8] @66, scales[
         const uint32_t sc = r.z >> 16 * i;
         const int total = (2 * static_cast<int>(sc & 0xf) + 1) * h0 + (2 * static_cast<int>(sc >> 4 & 0xf) + 1) * h1;
         return f16_to_f32(static_cast<uint16_t>(i == 0 ? r.x : r.y)) * dx * (0.125f * static_cast<float>(total));
+    }
+};
+
+template <>
+struct Fmt<Type::IQ2_XS> : Fmt<Type::IQ2_S> {  // d @0, qs[32] (u16) @2: per group a 9-bit grid index and a 7-bit sign
+                                               // index; scales[8] @66 as IQ2_S's
+    static constexpr int kBytes = 74;
+    __device__ static uint32_t word(const uint8_t* b, int s, int w) {
+        const uint32_t q = load_u16(b + 2 + 8 * s + 2 * (w / 2)), signs7 = q >> 9;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(g_grid2xs)[q & 511];
+        return signed_word(w % 2 == 0 ? entry.x : entry.y, w % 2 == 0 ? signs : signs >> 4);
+    }
+    __device__ static void words(const uint8_t* b, int s, int t, uint32_t& w0, uint32_t& w1) {
+        w0 = word(b, s, t), w1 = word(b, s, 4 + t);
+    }
+    __device__ static uint4 record(const uint8_t* ba, const uint8_t* bb, int s) {
+        return make_uint4(load_u16(ba), load_u16(bb), ba[66 + s] | static_cast<uint32_t>(bb[66 + s]) << 16, 0);
+    }
+};
+
+template <>
+struct Fmt<Type::IQ1_M> : Fmt<Type::IQ2_S> {  // qs[32] @0, qh[16] @32, scale words @48 (dot_q8.cuh): eight times a
+                                              // value is an int8 level; the record holds IQ2_S's scale nibbles
+    static constexpr int kBytes = 56;
+    __device__ static uint32_t word(const uint8_t* b, int s, int w) {
+        const int j = w / 2;
+        const uint32_t h = b[32 + 2 * s + j / 2] >> 4 * (j % 2), entry = g_grid1m[b[4 * s + j] | (h & 7) << 8];
+        return __byte_perm(h & 8 ? 0x0007fff7u : 0x000901f9u, 0, w % 2 == 0 ? entry : entry >> 16);
+    }
+    __device__ static void words(const uint8_t* b, int s, int t, uint32_t& w0, uint32_t& w1) {
+        w0 = word(b, s, t), w1 = word(b, s, 4 + t);
+    }
+    __device__ static uint32_t d_bits(const uint8_t* b) {  // the F16 scale: the scale words' top nibbles
+        return load_u16(b + 48) >> 12 | (load_u16(b + 50) >> 8 & 0xf0) | (load_u16(b + 52) >> 4 & 0xf00) |
+               (load_u16(b + 54) & 0xf000);
+    }
+    __device__ static uint32_t scales(const uint8_t* b, int s) {  // sub-unit s's two 3-bit scales as two nibbles
+        const uint32_t sc = load_u16(b + 48 + 2 * (s / 2)) >> 6 * (s % 2);
+        return (sc & 7) | (sc & 0x38) << 1;
+    }
+    __device__ static uint4 record(const uint8_t* ba, const uint8_t* bb, int s) {
+        return make_uint4(d_bits(ba), d_bits(bb), scales(ba, s) | scales(bb, s) << 16, 0);
+    }
+};
+
+template <>
+struct Fmt<Type::IQ2_XXS> {  // d @0, then 8 bytes per sub-unit @2 + 8s: four grid indices, a u32 of four 7-bit sign
+                             // indices and a 4-bit scale worth (2s + 1) / 8
+    static constexpr int kUnits = 8, kBytes = 66;
+    static constexpr bool kHalves = false, kSums = false;
+    __device__ static uint32_t word(const uint8_t* b, int s, int w) {
+        const int j = w / 2;
+        const uint32_t signs7 = load_u32_a2(b + 6 + 8 * s) >> 7 * j & 127;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(g_grid2xxs)[b[2 + 8 * s + j]];
+        return signed_word(w % 2 == 0 ? entry.x : entry.y, w % 2 == 0 ? signs : signs >> 4);
+    }
+    __device__ static void words(const uint8_t* b, int s, int t, uint32_t& w0, uint32_t& w1) {
+        w0 = word(b, s, t), w1 = word(b, s, 4 + t);
+    }
+    __device__ static uint4 record(const uint8_t* ba, const uint8_t* bb, int s) {
+        return make_uint4(load_u16(ba), load_u16(bb),
+                          load_u32_a2(ba + 6 + 8 * s) >> 28 | (load_u32_a2(bb + 6 + 8 * s) >> 28) << 16, 0);
+    }
+    __device__ static float value(const uint4& r, int i, int sum, int, float dx, int) {
+        const int s0 = 2 * static_cast<int>(r.z >> 16 * i & 0xf) + 1;
+        return f16_to_f32(static_cast<uint16_t>(i == 0 ? r.x : r.y)) * dx * (0.125f * static_cast<float>(s0 * sum));
     }
 };
 
@@ -2714,6 +2785,9 @@ void upload_gemm_tables() {
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid2s, kIq2sGrid, sizeof kIq2sGrid));
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid3xxs, kIq3xxsGrid, sizeof kIq3xxsGrid));
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid3s, kIq3sGrid, sizeof kIq3sGrid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid2xxs, kIq2xxsGrid, sizeof kIq2xxsGrid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid2xs, kIq2xsGrid, sizeof kIq2xsGrid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_grid1m, iq1m_grid(), sizeof g_grid1m));
 }
 
 size_t q8_columns_bytes(int units, int columns) {
@@ -2754,9 +2828,9 @@ bool gemm_q8_fits(int cols) {
 }
 
 bool gemm_q8_experts_supports(Type type) {
-    return type == Type::IQ2_S || type == Type::IQ3_XXS || type == Type::IQ3_S || type == Type::IQ4_XS ||
-           type == Type::IQ4_NL || type == Type::Q2_0 || type == Type::Q4_K || type == Type::Q5_K ||
-           type == Type::Q6_K || type == Type::Q8_0;
+    return type == Type::IQ1_M || type == Type::IQ2_XXS || type == Type::IQ2_XS || type == Type::IQ2_S ||
+           type == Type::IQ3_XXS || type == Type::IQ3_S || type == Type::IQ4_XS || type == Type::IQ4_NL ||
+           type == Type::Q2_0 || type == Type::Q4_K || type == Type::Q5_K || type == Type::Q6_K || type == Type::Q8_0;
 }
 
 void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets& b, int n_expert, int rows, int cols,
@@ -2765,8 +2839,8 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
     if (!gemm_q8_experts_supports(type) || rows % 16 != 0 || cols % static_cast<int>(info.block_elements) != 0 ||
         x.units != cols / 32 || x.columns < b.slots)
         throw Error(
-            "gemm_q8_experts takes IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K or Q8_0 experts (a "
-            "multiple of 16 rows of whole blocks) and their buckets' slots.");
+            "gemm_q8_experts takes IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0, Q4_K, Q5_K, "
+            "Q6_K or Q8_0 experts (a multiple of 16 rows of whole blocks) and their buckets' slots.");
     const auto row = static_cast<int64_t>(row_bytes(info, static_cast<uint64_t>(cols)));
     const GemmArgs a{nullptr, rows, cols / 32, row, x, 64, y, table, b, index};
     // Use the small kernel only when the host already has the route counts. Larger
@@ -2783,6 +2857,12 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
         }
     }
     switch (type) {
+        case Type::IQ1_M:
+            return launch_gemm<Type::IQ1_M>(a, stream);
+        case Type::IQ2_XXS:
+            return launch_gemm<Type::IQ2_XXS>(a, stream);
+        case Type::IQ2_XS:
+            return launch_gemm<Type::IQ2_XS>(a, stream);
         case Type::IQ2_S:
             return launch_gemm<Type::IQ2_S>(a, stream);
         case Type::IQ3_XXS:

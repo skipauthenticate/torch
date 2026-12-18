@@ -1,4 +1,4 @@
-// Tensor types as GGUF stores them: the GGUF tensor type ids, their block sizes, and the 13 the engine dequantizes.
+// Tensor types as GGUF stores them: the GGUF tensor type ids, their block sizes, and the 16 the engine dequantizes.
 #pragma once
 
 #include <cstdint>
@@ -6,7 +6,7 @@
 
 namespace torch {
 
-// GGUF tensor type ids. Only the 13 formats of the model's two shards are named; type_info() knows every id the
+// GGUF tensor type ids. Only the 16 formats of the supported model files are named; type_info() knows every id the
 // format assigns, so the reader accepts files that contain other types.
 enum class Type : uint32_t {
     F32 = 0,
@@ -15,11 +15,14 @@ enum class Type : uint32_t {
     Q4_K = 12,
     Q5_K = 13,
     Q6_K = 14,
+    IQ2_XXS = 16,
+    IQ2_XS = 17,
     IQ3_XXS = 18,
     IQ4_NL = 20,
     IQ3_S = 21,
     IQ2_S = 22,
     IQ4_XS = 23,
+    IQ1_M = 29,
     BF16 = 30,
     Q2_0 = 42,
 };
@@ -62,6 +65,12 @@ bool with_type(Type type, F&& f) {
         case Type::Q6_K:
             f.template operator()<Type::Q6_K>();
             return true;
+        case Type::IQ2_XXS:
+            f.template operator()<Type::IQ2_XXS>();
+            return true;
+        case Type::IQ2_XS:
+            f.template operator()<Type::IQ2_XS>();
+            return true;
         case Type::IQ3_XXS:
             f.template operator()<Type::IQ3_XXS>();
             return true;
@@ -77,6 +86,9 @@ bool with_type(Type type, F&& f) {
         case Type::IQ4_XS:
             f.template operator()<Type::IQ4_XS>();
             return true;
+        case Type::IQ1_M:
+            f.template operator()<Type::IQ1_M>();
+            return true;
         case Type::BF16:
             f.template operator()<Type::BF16>();
             return true;
@@ -87,7 +99,7 @@ bool with_type(Type type, F&& f) {
     return false;
 }
 
-// True for the 13 named Types.
+// True for the 16 named Types.
 inline bool dequantizes(uint32_t id) noexcept {
     return with_type(static_cast<Type>(id), []<Type>() {});
 }

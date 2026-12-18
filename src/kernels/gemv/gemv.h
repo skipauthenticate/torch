@@ -42,11 +42,15 @@ static_assert(sizeof(BlockQ8) == 36, "BlockQ8 is 36 bytes: two 16-bit fields and
 // Quantizes n floats (n % 32 == 0) into n / 32 blocks. Several vectors back to back quantize in one call.
 void quantize_q8(const float* x, int64_t n, BlockQ8* out, cudaStream_t stream);
 
-// Copies the IQ2_S, IQ3_XXS and IQ3_S grids to the GPU. Call once before the first gemv; throws torch::Error.
+// Copies the IQ formats' grids to the GPU. Call once before the first gemv; throws torch::Error.
 void upload_iq_tables();
 
-// True for the formats gemv_q8 multiplies: every quantized format of the model (Q2_0, Q4_K, Q5_K, Q6_K, Q8_0,
-// IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS).
+// IQ1_M's grid as the kernels read it (gemv and gemm): entry i of kIq1sGrid (formats/codebooks.h) with its value t
+// (-1, 0 or 1) plus 1 in nibble t, a byte_perm selector for the value's level. 2,048 entries.
+const uint32_t* iq1m_grid();
+
+// True for the formats gemv_q8 multiplies: every quantized format of the supported files (Q2_0, Q4_K, Q5_K, Q6_K,
+// Q8_0, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS).
 bool gemv_q8_supports(Type type);
 
 // Columns (verify windows): the dense entry points take `columns` (1 to kMaxColumns = 8) inputs and outputs, column

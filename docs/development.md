@@ -54,7 +54,7 @@ The unit tests:
 
 | Test | What it checks |
 | --- | --- |
-| `dequant` | The CPU reference dequantization of all 13 formats against the numpy reference's values in `tests/fixtures/quant_blocks.bin` |
+| `dequant` | The CPU reference dequantization of all 16 formats against the numpy reference's values in `tests/fixtures/quant_blocks.bin` |
 | `gguf` | The reader on `tests/fixtures/tiny.gguf`, and on truncated and corrupt headers the test builds |
 | `tokenizer_export` | `torch inspect --export-tokenizer` on small headers the test builds: JSON escapes, the added tokens' flags, unused ids left out, and the files it refuses |
 | `inspect_json`, `inspect_header_only` | `torch inspect` on the fixture, and on a copy of it cut inside the tensor data |
@@ -448,7 +448,7 @@ See [architecture.md](architecture.md#source-layout) for the source layout. What
 | Path | Contents |
 | --- | --- |
 | `src/core/` | `torch::Error`, CUDA error checks, the memory budget |
-| `src/formats/types.h` | GGUF type ids and block sizes; the 13 formats the engine dequantizes |
+| `src/formats/types.h` | GGUF type ids and block sizes; the 16 formats the engine dequantizes |
 | `src/formats/dequant.h` | Every block layout, and the CPU reference dequantization (`dequant8`, `dequant_row`) |
 | `src/formats/codebooks.h` | The IQ formats' codebooks, with their MIT license notice (see `NOTICE`) |
 | `src/gguf/` | The GGUF reader |

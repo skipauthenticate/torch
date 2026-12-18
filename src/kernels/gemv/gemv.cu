@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <string>
 #include <utility>
 
@@ -1749,6 +1750,15 @@ bool with_q8_type(Type type, F&& f) {
         case Type::IQ4_XS:
             f.template operator()<Type::IQ4_XS>();
             return true;
+        case Type::IQ2_XXS:
+            f.template operator()<Type::IQ2_XXS>();
+            return true;
+        case Type::IQ2_XS:
+            f.template operator()<Type::IQ2_XS>();
+            return true;
+        case Type::IQ1_M:
+            f.template operator()<Type::IQ1_M>();
+            return true;
         default:
             return false;
     }
@@ -1946,6 +1956,20 @@ void upload_iq_tables() {
             signed_grid[16 * i + n] = (kIq3xxsGrid[i] ^ m) + (m & 0x01010101u);  // set_signed's word
         }
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq3xxs_signed, signed_grid, sizeof signed_grid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq2xxs_grid, kIq2xxsGrid, sizeof kIq2xxsGrid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq2xs_grid, kIq2xsGrid, sizeof kIq2xsGrid));
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq1m_grid, iq1m_grid(), sizeof g_iq1m_grid));
+}
+
+const uint32_t* iq1m_grid() {
+    static const auto grid = [] {
+        std::array<uint32_t, 2048> g{};
+        for (int i = 0; i < 2048; ++i)
+            for (int t = 0; t < 8; ++t)  // value t (int8 -1, 0 or 1) as nibble t, plus 1
+                g[i] |= static_cast<uint32_t>(static_cast<int8_t>(kIq1sGrid[i] >> 8 * t & 0xff) + 1) << 4 * t;
+        return g;
+    }();
+    return grid.data();
 }
 
 bool gemv_q8_supports(Type type) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the test fixtures from this directory's numpy reference of the formats (reference.py, gguf_writer.py).
 
-quant_blocks.bin  For each of the 13 formats, one record: u32 type, u32 n, u32 nbytes, bytes[nbytes], f32[n], where
+quant_blocks.bin  For each of the 16 formats, one record: u32 type, u32 n, u32 nbytes, bytes[nbytes], f32[n], where
                   the floats are reference.py's dequantization of the bytes. Read by tests/unit/dequant_test.cpp.
 tiny.gguf         A small shard of a split file (metadata, an F32 tensor and a 3-D Q2_0 "experts" tensor), written
                   by gguf_writer.py. Read by tests/unit/gguf_test.cpp and the `torch inspect` tests.
@@ -40,6 +40,9 @@ SCALE_OFFSETS = {
     R.IQ3_S: (0,),
     R.IQ2_S: (0,),
     R.IQ4_XS: (0,),
+    R.IQ2_XXS: (0,),
+    R.IQ2_XS: (0,),
+    R.IQ1_M: (),  # its F16 scale is the top nibbles of four u16 fields @48: set below
 }
 
 
@@ -54,6 +57,10 @@ def quant_record(qtype: int) -> bytes:
         for offset in SCALE_OFFSETS[qtype]:
             scales = rng.uniform(0.5, 2.0, size=n_blocks).astype(np.float16)
             raw[:, offset : offset + 2] = scales.view(np.uint8).reshape(n_blocks, 2)
+        if qtype == R.IQ1_M:
+            d = rng.uniform(0.5, 2.0, size=n_blocks).astype(np.float16).view(np.uint16)
+            words = np.ascontiguousarray(raw[:, 48:56]).view("<u2") & 0x0FFF
+            raw[:, 48:56] = (words | (d[:, None] >> 4 * np.arange(4) & 15) << 12).astype("<u2").view(np.uint8)
     raw = raw.reshape(-1)
     assert raw.size == n_blocks * block_bytes
     values = R.dequantize(raw, qtype).astype("<f4")

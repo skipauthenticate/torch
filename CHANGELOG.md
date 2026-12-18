@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The IQ2_XXS, IQ2_XS and IQ1_M formats, which the routed experts of ISTA DASLab's GSQ-RCO IQ3_XXS Qwen4-35B-A3B
+  use: CPU dequantization, the decode and prompt kernels, and parity tests. The other formats' kernels are unchanged:
+  every shipped file's output is the same, bit for bit.
+
 ### Changed
 
 - Speculative windows on Qwen4-35B-A3B take less time, with the same tokens. The draft layer finds its winning row
