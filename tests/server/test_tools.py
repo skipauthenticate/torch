@@ -331,7 +331,8 @@ class Forced(unittest.TestCase):
         _, r = self.s.chat({"tools": TOOLS, "reasoning_effort": "none", "tool_choice": "required"})
         self.assertEqual(calls_of(r["choices"][0]), [("search_files", {"pattern": "Paris"})])
         # with one tool, required names it
-        answer(*T.CHAT.call_start("get_weather", False), "<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>")
+        answer(*T.CHAT.call_start("get_weather", False),
+               "<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>")
         _, r = self.s.chat({"tools": TOOLS[:1], "reasoning_effort": "none", "tool_choice": "required"})
         self.assertEqual(calls_of(r["choices"][0]), [("get_weather", {"city": "Oslo"})])
 
