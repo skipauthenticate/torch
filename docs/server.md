@@ -230,7 +230,9 @@ work as usual over the tokens that remain. The official client's `parse()` takes
   llguidance reads the tokenizer.
 - With tools (`tool_choice` `auto`) the answer is either tool calls or the JSON: `<tool_call>` may be its first token,
   and once the model has written it nothing more is constrained, so the calls come as without `response_format`. Text
-  before a call is not allowed. With `tool_choice` `none` the answer is the JSON.
+  before a call is not allowed. With `tool_choice` `none` the answer is the JSON. A model that would have answered in
+  text then has only the JSON or a call to choose from, and may call a tool the question does not need (see
+  [Measured](#measured)): send only the tools the turn may use.
 - With thinking on the model reasons first, as without `response_format` (with drafts): the server stops it at
   `</think>` and the JSON follows, which reads the reasoning in again once, at prompt speed, as for a forced call
   (penalties then count from the JSON's start). A `max_tokens` too small for the reasoning ends the answer with
@@ -355,6 +357,36 @@ sampling with fixed seeds), with `tests/server/board_gates.py URL tools`:
   on: two tasks (read a file and write one value to a new file; write a three-line file and edit one line) finished in
   4 and 5 requests (29 and 39 s), each follow-up keeping the previous request's prompt (`cached_tokens` 2,068 to
   2,743), the first prompt (2,073 tokens: the client's system prompt and tools) in 8.5 s.
+
+JSON answers, on the same board on 2026-12-18 (Torch 0.8.17 with them; one slot, `--context 262144`, the draft file),
+with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
+
+- Twelve schemas (nested objects, arrays of objects, enums, nullable fields, a union, bounded numbers, a pattern and
+  string lengths, quotes, backslashes and newlines in strings, French, Japanese, Hindi and emoji, `date-time`, `date`
+  and `uuid`, a recursive tree, a map) and `json_object`, greedy and seeded: every answer parsed and matched its
+  schema. Qwen4-35B-A3B UD-Q6_K_XL 26 of 26 with thinking off (also streamed and through the official client's
+  `parse()`, which gave the same answers) and 26 of 26 with thinking on (low effort; one schema streamed), and
+  Qwen3.8-Flash-Next IQ3_S the same, 26 of 26 and 26 of 26.
+- With tools and `response_format`, the weather prompt was answered with its call on both models. The sentiment prompt,
+  which needs no tool, came back as calls too, every time: file searches with thinking off, and with thinking on a
+  weather lookup (Qwen4) and a calculator call (Qwen3.8, whose reasoning had already found the answer).
+- The JSON decodes one token at a time, 1 to 3% slower than plain answers to the same prompts one token at a time: on
+  Qwen4 41.5 tok/s (24.1 ms a token) against 41.9, on Qwen3.8 25.0 (40.0 ms) against 25.6 (three prompts, JSON of 553
+  to 1,400 tokens); with drafts the plain answers ran at 67 to 86 and 45 to 47 tok/s. llguidance's share of the extra
+  time is a median of 29 to 35 us a token, at most 2.1 ms at an answer's first token.
+- llguidance's view of the tokenizer takes about 220 MiB of the server's memory from the first JSON request on, made
+  in about 2 s.
+- Four slots (`--slots 4 --kv-tokens 49152`, Qwen4): a JSON answer beside three plain ones gave each request's tokens
+  alone, greedy and seeded.
+- Through the C API on Qwen4 (and in `tests/api/torch_engine_test.c` on Qwen3.8), a mask that allows every token gave
+  the unconstrained tokens, greedy and seeded, with one mask call a token, and a mask of the even ids gave only even
+  ids.
+- Requests without `response_format` ran as on 0.8.17, against its build in the same session: the nine race prompts
+  with drafts gave the same tokens (twice each) at the same speed (medians 73.4 and 73.4 tok/s against 72.9 and 73.3
+  for code review, 69.9 and 64.0 against 69.7 and 70.0 for prose, 395 and 398 against 397 and 396 for repetition), and
+  four prompts one token at a time made exactly the same CUDA runtime calls (13,040 kernel launches, 1,024 graph
+  launches, 768 stream synchronizations, 1,314 asynchronous copies). Six requests through the server (rewrites,
+  hints, writing, thinking) gave 0.8.16's and 0.8.17's tokens.
 
 ## Tests
 
