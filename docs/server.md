@@ -2,7 +2,8 @@
 
 `torch_server` serves the model over the OpenAI chat API, on top of the engine's C API (`include/torch_engine.h`,
 `libtorch_engine.so`). It is Python 3.12 with the standard library plus `tokenizers`, `jinja2` and `markupsafe`
-(architecture decision 13), and Pillow for images (imported only when one comes), installed with hashes from
+(architecture decision 13), Pillow for images (imported only when one comes) and llguidance for
+[JSON answers](#json-answers) (imported only when one is asked for), installed with hashes from
 `server/requirements.txt`:
 
 ```sh
@@ -86,13 +87,14 @@ There is no `/v1/completions`.
 | `torch.speculative` (extension) | false: decode one token at a time for this request (default: speculative when the server has a draft file; the tokens are the same either way). A speculative request, greedy or sampled, also checks copies of up to 7 tokens of earlier text in its windows; they are verified like drafts, so the tokens are the same |
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
 | `torch.token_ids` (extension) | true: the answer's token ids in `torch.token_ids` |
+| `response_format` | `text` (the default), `json_object` or `json_schema`: see [JSON answers](#json-answers) |
 
 The defaults are the model file's recommended sampling (temperature 1.0, top_k 20, top_p 0.95). Thinking is on unless
 a request turns it off, as in the model's template. Penalties count only the tokens this request has generated.
 
 Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
 `logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
-`tool_choice` that names none of the request's tools, `n` above 1, `response_format` other than text, `logprobs`, `top_logprobs`, a
+`tool_choice` that names none of the request's tools, `n` above 1, `logprobs`, `top_logprobs`, a
 non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
 
@@ -150,8 +152,8 @@ Requests:
 
 - `tools`: objects with `type` `function` and `function.name` (1 to 256 characters without whitespace, `<`, `>` or
   `=`; no two alike), optional `description` and `parameters` (a JSON schema object). They reach the template as
-  sent. `strict` has no effect: there is no constrained decoding, and the server does not validate arguments against
-  the schema. `tools: []` is no tools.
+  sent. `strict` has no effect: calls are not constrained (only [JSON answers](#json-answers) are), and the server
+  does not validate arguments against the schema. `tools: []` is no tools.
 - `tool_choice`: `auto` (the default), `none`, `required`, or `{"type": "function", "function": {"name": NAME}}`
   naming one of the request's tools. With `none` the tools stay in the prompt, so it keeps its cached prefix, and no
   call is read: a call the model writes anyway comes back as text in `content`. With `required` or a name the server
@@ -199,6 +201,42 @@ Some agent clients require `--context 65536` or more. They read the limit from `
 
 Text leaves the server through a table of each token's bytes and an incremental UTF-8 decoder, so a character split
 across tokens is never cut; control tokens never appear as text.
+
+## JSON answers
+
+`response_format` asks for an answer that is JSON, as the OpenAI API defines it:
+
+- `{"type": "json_object"}`: any JSON object.
+- `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}, "strict": true}}`: a value of that schema.
+
+The answer's `content` is then that JSON, unless `max_tokens` cuts it (`finish_reason` `length`) or a stop string ends
+it. Before each token the server works out which tokens can continue the JSON, with llguidance
+(`server/torch_server/grammar.py`), and the engine draws only from those: every other token's logit becomes minus
+infinity before the argmax or the sampler (the C API's `allowed` callback, ABI 8), so temperature, seeds and penalties
+work as usual over the tokens that remain. The official client's `parse()` takes these answers.
+
+- The schema: JSON Schema's `type`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`,
+  `minItems`, `maxItems`, `enum`, `const`, `anyOf`, `allOf`, `oneOf` (where it equals `anyOf`), `$ref` within the
+  schema (recursive too), `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, the exclusive bounds,
+  `multipleOf`, and the formats `date-time`, `time`, `date`, `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `uuid`
+  and `uri`. With `strict: true` a schema that uses anything else is refused (400, with the reason); without it the
+  rest is ignored and the answer follows what remains. Annotations (`title`, `description`, `default`) are fine.
+- Object properties come in the order the schema lists them. Between JSON tokens there may be whitespace, at most 64
+  characters at a place (a model that wants to write something else cannot fill the answer with blank lines), and
+  none before or after the value.
+- `<think>`, `<tool_call>` and their closing tags are never drawn inside the JSON.
+- The JSON is generated one token at a time, without drafts or copy checks, and the mask costs some CPU time a token:
+  see [Measured](#measured). The first JSON answer after the server starts takes about 2 s more on the Orin, while
+  llguidance reads the tokenizer.
+- With tools (`tool_choice` `auto`) the answer is either tool calls or the JSON: `<tool_call>` may be its first token,
+  and once the model has written it nothing more is constrained, so the calls come as without `response_format`. Text
+  before a call is not allowed. With `tool_choice` `none` the answer is the JSON.
+- With thinking on the model reasons first, as without `response_format` (with drafts): the server stops it at
+  `</think>` and the JSON follows, which reads the reasoning in again once, at prompt speed, as for a forced call
+  (penalties then count from the JSON's start). A `max_tokens` too small for the reasoning ends the answer with
+  `finish_reason` `length` and no content; a model that ends its turn without closing its reasoning gives no content
+  either (`finish_reason` `stop`).
+- With `tool_choice` `required` or a named function the answer is the call: `response_format` does not apply.
 
 ## Sessions
 
@@ -320,8 +358,9 @@ sampling with fixed seeds), with `tests/server/board_gates.py URL tools`:
 
 ## Tests
 
-`tests/server/test_server.py` and `tests/server/test_tools.py` run the server against `tests/server/stub_engine.c`
-(the C API without a model: deterministic tokens, sessions, windows, chunks and cancel) and the real exported
+`tests/server/test_server.py`, `tests/server/test_tools.py` and `tests/server/test_json.py` run the server against
+`tests/server/stub_engine.c` (the C API without a model: deterministic tokens, sessions, windows, chunks, cancel and
+the JSON mask) and the real exported
 tokenizer; CI runs them on x86-64 and arm64 (job `server`), with the official `openai` client from
 `server/requirements-test.txt`:
 

@@ -6,10 +6,10 @@
  * max_tokens and after a stop id (greedy or sampled alike). A prompt that ends with the answer's first two or more ids
  * (the start of a call the server wrote) gets the rest of it, as a model would go on. Windows of TORCH_STUB_WINDOW
  * tokens when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window
- * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each image's
- * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A constrained
- * request (ABI 8: params.allowed) goes one token a window, each the answer's next one when the mask allows it, else
- * the lowest allowed id (counted as refused). The torch_stub_* functions let a test see the last request. */
+ * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each
+ * image's tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A
+ * constrained request (ABI 8: params.allowed) goes one token a window, each the answer's next one when the mask allows
+ * it, else the lowest allowed id (counted as refused). The torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>

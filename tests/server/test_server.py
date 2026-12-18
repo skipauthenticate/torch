@@ -481,7 +481,7 @@ class Basic(unittest.TestCase):
 
     def test_refused(self):
         for body, param in [({"tools": [{"type": "function"}]}, "tools[0]"), ({"n": 2}, "n"),
-                            ({"response_format": {"type": "json_object"}}, "response_format"),
+                            ({"response_format": {"type": "xml"}}, "response_format"),
                             ({"logprobs": True}, "logprobs"), ({"temperature": 3}, "temperature"),
                             ({"top_p": 0}, "top_p"), ({"seed": -1}, "seed"), ({"stop": [""]}, "stop"),
                             ({"reasoning_effort": "huge"}, "reasoning_effort"),

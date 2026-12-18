@@ -18,6 +18,11 @@
                                                    each one's ids and its stable length and checkpoints, as files)
   board_gates.py URL tools                         tool prompts, thinking off and on: calls parse and match their
                                                    schemas, streamed equals not, the follow-up keeps the prefix
+  board_gates.py URL json [on]                     JSON answers (response_format) for a dozen schemas, greedy and
+                                                   seeded, thinking off (on: low effort); off, the seeded one streamed
+                                                   and through the official client's parse() too (on: one streamed),
+                                                   all equal; every answer parses and validates; with tools, a call or
+                                                   the JSON as the prompt needs (needs `openai`)
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
 """
 import http.client
@@ -420,6 +425,159 @@ def tool_gate(url):
     sys.exit(1 if bad else 0)
 
 
+def json_gate(url, thinking):
+    import datetime
+    import uuid
+    from typing import Literal, Optional, Union
+
+    from openai import OpenAI
+    from openai.lib._parsing._completions import type_to_response_format_param
+    from pydantic import BaseModel, Field
+
+    class Person(BaseModel):
+        name: str
+        age: int = Field(ge=0)
+        tags: list[str]
+
+    class Address(BaseModel):
+        street: str
+        city: str
+        postcode: str
+
+    class Item(BaseModel):
+        sku: str
+        quantity: int
+        price_eur: float
+
+    class Order(BaseModel):
+        customer: str
+        ship_to: Address
+        items: list[Item]
+        total_eur: float
+
+    class Sentiment(BaseModel):
+        label: Literal["positive", "negative", "neutral"]
+        confidence: float = Field(ge=0, le=1)
+
+    class Book(BaseModel):
+        title: str
+        subtitle: Optional[str]
+        year: int
+        isbn: Optional[str]
+
+    class Quote(BaseModel):
+        text: str
+        author: str
+
+    class Translation(BaseModel):
+        french: str
+        japanese: str
+        hindi: str
+        emoji: str
+
+    class Stats(BaseModel):
+        celsius: list[float]
+        mean: float
+        count: int
+
+    class Settings(BaseModel):
+        dark_mode: bool
+        font_size: Union[int, str]
+        plugins: list[str]
+
+    class Tree(BaseModel):
+        name: str
+        children: list["Tree"]
+
+    class Code(BaseModel):
+        code: str = Field(pattern=r"^[A-Z]{3}-[0-9]{4}$")
+        note: str = Field(min_length=3, max_length=40)
+        score: float = Field(ge=0, le=1)
+        count: int = Field(gt=0, lt=100)
+
+    class Meeting(BaseModel):
+        start: datetime.datetime
+        id: uuid.UUID
+        day: datetime.date
+
+    class Counts(BaseModel):
+        words: dict[str, int]
+
+    cases = [
+        (Person, "Give me a record for the mathematician Ada Lovelace: name, the age she died at, three tags."),
+        (Order, "Make up an order of three office supplies shipped to an address in Lyon, with prices and total."),
+        (Sentiment, "Classify the sentiment: 'The battery died after an hour and support never answered.'"),
+        (Book, "Describe the novel Dune by Frank Herbert: title, subtitle if any, year, ISBN if you know it."),
+        (Quote, 'Quote someone saying "hello" in double quotes, mention the path C:\\Users\\ada\\notes.txt, and '
+                "put a line break in the text."),
+        (Translation, "Translate 'Good morning, friends!' into French, Japanese and Hindi, with one fitting emoji."),
+        (Stats, "Give five temperatures in Celsius, some below zero, with decimals; their mean and count."),
+        (Settings, "Settings for a code editor: dark mode on, font size 14, and two plugins."),
+        (Tree, "The folder tree of a small Python project with src and tests folders, at most three levels."),
+        (Code, "Invent a product code (three capitals, a dash, four digits), a short note, a score and a count."),
+        (Meeting, "A meeting on 14 March 2027 at 15:30 UTC with a new UUID, and its day."),
+        (Counts, "Count each word of: the cat and the hat and the bat"),
+        (None, "Three fruits and their colors, as a JSON object."),
+    ]
+    client = OpenAI(base_url=url + "/v1", api_key="unused")
+    extra = {"reasoning_effort": "low"} if thinking else {"chat_template_kwargs": {"enable_thinking": False}}
+    limit = 6144 if thinking else 1024
+    bad, speeds = 0, []
+    for model, prompt in cases:
+        name = model.__name__ if model else "json_object"
+        messages = [{"role": "user", "content": prompt}]
+        fmt = type_to_response_format_param(model) if model else {"type": "json_object"}
+        results = []
+        for seed in (None, 1):  # greedy, then seeded (off: also streamed and through the client's parse())
+            body = {"messages": messages, "response_format": fmt, "max_tokens": limit} | extra
+            body |= {"temperature": 0} if seed is None else {"seed": seed}
+            r = post(url, body)
+            c, t = r["choices"][0], r["torch"]
+            text = c["message"]["content"]
+            try:
+                value = model.model_validate_json(text) if model else json.loads(text)
+                ok = model is not None or isinstance(value, dict)
+            except ValueError as e:
+                ok, value = False, e
+            if seed is not None and not thinking:
+                try:  # the client checks the answer against the model (and raises at finish_reason length)
+                    parsed = model and client.chat.completions.parse(
+                        model="any", messages=messages, response_format=model, max_tokens=limit, seed=seed,
+                        extra_body=extra).choices[0].message
+                    ok &= not model or parsed.content == text and parsed.parsed is not None
+                except Exception as e:  # noqa: BLE001 - reported as a bad answer
+                    ok, value = False, e
+            if seed is not None and (not thinking or model is Person):  # streamed (thinking on: one schema)
+                s_content, _, s_finish = streamed(post(url, body | {"stream": True}))
+                ok &= (s_content, s_finish) == (text, c["finish_reason"])
+            ok &= c["finish_reason"] == "stop"
+            bad += not ok
+            speeds.append((r["usage"]["completion_tokens"], t["decode_seconds"]))
+            results.append(f"{'greedy' if seed is None else 'seeded'} {'ok' if ok else 'BAD'} {c['finish_reason']} "
+                           f"{r['usage']['completion_tokens']} tokens {t['decode_tokens_per_second']} tok/s")
+            if not ok or seed is None:
+                print(f"{name:11} {results[-1]}: {text[:150]!r}" + ("" if ok else f" ({value})"), flush=True)
+    fmt = type_to_response_format_param(Sentiment)  # with tools: a call or the JSON, whichever the model starts
+    names = {t["function"]["name"] for t in TOOLS}
+    for prompt in ("What's the weather in Paris for the next 2 days?",
+                   "Classify the sentiment: 'I love this keyboard, best purchase this year.'"):
+        r = post(url, {"messages": [{"role": "user", "content": prompt}], "tools": TOOLS, "response_format": fmt,
+                       "max_tokens": limit, "temperature": 0} | extra)
+        c = r["choices"][0]
+        try:
+            ok = (c["finish_reason"] == "tool_calls" and all(t["function"]["name"] in names for t in
+                                                             c["message"]["tool_calls"])
+                  or c["finish_reason"] == "stop" and Sentiment.model_validate_json(c["message"]["content"]))
+        except ValueError:
+            ok = False
+        bad += not ok
+        print(f"tools+json  {'ok' if ok else 'BAD'} {c['finish_reason']}: {c['message']}", flush=True)
+    tokens, seconds = sum(n for n, _ in speeds), sum(s for _, s in speeds)
+    print(f"json gate, thinking {'on' if thinking else 'off'}: {len(speeds) + 2} answers, {bad} bad; "
+          f"{tokens} tokens in {seconds:.1f} s of decoding")
+    sys.exit(1 if bad else 0)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "compare":
@@ -430,5 +588,6 @@ if __name__ == "__main__":
         {"sampled": lambda: sampled(a[0], a[2:]), "openai": lambda: openai_client(a[0]),
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
+         "json": lambda: json_gate(a[0], a[2:] == ["on"]),
          "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
          "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]), a[3] if len(a) > 3 else None)}[a[1]]()
