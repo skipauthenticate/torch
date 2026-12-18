@@ -70,7 +70,17 @@ __global__ void __launch_bounds__(kThreads) prob_kernel(const float* x, int n, c
         *prob = 1.0f / sum;
 }
 
+__global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, const uint32_t* allowed) {
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    if (i < n && !(allowed[i / 32] >> (i % 32) & 1u))
+        x[i] = -INFINITY;
+}
+
 }  // namespace
+
+void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream) {
+    disallow_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, n, allowed);
+}
 
 void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, cudaStream_t stream) {
     prob_kernel<<<1, kThreads, 0, stream>>>(x, n, best, prob);

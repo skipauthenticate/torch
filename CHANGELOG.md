@@ -17,6 +17,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   use: CPU dequantization, the decode and prompt kernels, and parity tests. The other formats' kernels are unchanged:
   every shipped file's output is the same, bit for bit.
 
+### Added
+
+- C API ABI 8: `torch_engine_params.allowed`, a callback that gives the tokens a request may draw next. The library
+  still takes the struct sizes of ABI 1 to 7, and requests without the callback run as before.
+
 ### Changed
 
 - Speculative windows on Qwen4-35B-A3B take less time, with the same tokens. The draft layer finds its winning row

@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -27,13 +27,17 @@ class Image(Structure):
     _fields_ = [("rgb", POINTER(ctypes.c_uint8)), ("width", c_int32), ("height", c_int32), ("start", c_int32)]
 
 
+ON_ALLOWED = CFUNCTYPE(c_int, c_void_p, POINTER(c_uint32), c_int32)
+
+
 class Params(Structure):
     _fields_ = [("struct_size", c_uint32), ("max_tokens", c_int32), ("speculative", c_int32), ("sample", c_int32),
                 ("temperature", c_float), ("top_k", c_int32), ("top_p", c_float), ("min_p", c_float),
                 ("repetition_penalty", c_float), ("presence_penalty", c_float), ("frequency_penalty", c_float),
                 ("has_seed", c_int32), ("seed", c_uint64), ("stop_ids", POINTER(c_int32)), ("n_stop_ids", c_int32),
                 ("checkpoints", POINTER(c_int32)), ("n_checkpoints", c_int32),
-                ("checkpoint_kinds", POINTER(ctypes.c_uint8)), ("images", POINTER(Image)), ("n_images", c_int32)]
+                ("checkpoint_kinds", POINTER(ctypes.c_uint8)), ("images", POINTER(Image)), ("n_images", c_int32),
+                ("allowed", ON_ALLOWED)]
 
 
 class Stats(Structure):
@@ -98,9 +102,10 @@ class Engine:
             raise EngineError(error.value.decode(errors="replace") or f"torch_engine_open returned status {status}.")
         self._handle = handle
 
-    def generate(self, ids, stable, params, on_tokens, on_progress):
+    def generate(self, ids, stable, params, on_tokens, on_progress, on_allowed=None):
         """Runs one request in a free slot. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to
-        stop it. Returns (status, Stats, the first exception a callback raised or None)."""
+        stop it; so does on_allowed(bits, words), which fills the tokens allowed next (a constrained request: one token
+        at a time). Returns (status, Stats, the first exception a callback raised or None)."""
         raised = []
 
         def tokens(_, p, n):
@@ -113,6 +118,13 @@ class Engine:
         def progress(_, fed, total):
             try:
                 return 1 if raised or on_progress(fed, total) else 0
+            except BaseException as e:  # noqa: BLE001
+                raised.append(e)
+                return 1
+
+        def allowed(_, bits, words):
+            try:
+                return 1 if raised or on_allowed(bits, words) else 0
             except BaseException as e:  # noqa: BLE001
                 raised.append(e)
                 return 1
@@ -133,6 +145,7 @@ class Engine:
         pixels = [(ctypes.c_uint8 * len(rgb)).from_buffer_copy(rgb) for rgb, _, _, _ in shown]
         images = (Image * max(1, len(shown)))(*(Image(px, w, h, start) for px, (_, w, h, start) in zip(pixels, shown)))
         p.images, p.n_images = images, len(shown)
+        p.allowed = ON_ALLOWED(allowed) if on_allowed else ON_ALLOWED()  # kept by p until the call returns
         s = Stats(ctypes.sizeof(Stats))
         array = (c_int32 * len(ids))(*ids)
         status = self._lib.torch_engine_generate(self._handle, array, len(ids), stable, ctypes.byref(p),

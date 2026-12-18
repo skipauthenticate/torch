@@ -28,4 +28,9 @@ void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cud
 // argmax found it. One block; a fixed-order sum, so the result never depends on timing.
 void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, cudaStream_t stream);
 
+// A constrained request's logits (include/torch_engine.h, ABI 8): x[i] = -infinity for each i < n whose bit is clear in
+// allowed (bit i % 32 of allowed[i / 32]), so that argmax() and sample_columns() pick an allowed token. The allowed
+// logits keep their bits.
+void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream);
+
 }  // namespace torch::kernels

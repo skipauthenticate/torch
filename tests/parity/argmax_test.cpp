@@ -1,9 +1,11 @@
 // Parity of the GPU argmax with a scalar scan: random logits, ties (the lowest index must win), the largest value at
-// the first and the last index, and a NaN that must never win. And argmax_prob against a double softmax.
+// the first and the last index, and a NaN that must never win. And argmax_prob against a double softmax, and disallow:
+// a mask's clear bits become -infinity, its set bits keep their logits' bits.
 #include "kernels/sampling/argmax.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "../unit/check.h"
@@ -42,6 +44,27 @@ void check_prob(const std::vector<float>& x) {
     CHECK(std::fabs(prob.download()[0] / (1.0 / sum) - 1.0) < 1e-5);
 }
 
+// disallow with a mask allowing every `every`-th token (all of them at 1): the masked logits and their argmax.
+void check_disallow(const std::vector<float>& x, int every) {
+    const size_t n = x.size();
+    std::vector<uint32_t> mask((n + 31) / 32, 0);
+    std::vector<float> want_x(x);
+    for (size_t i = 0; i < n; ++i) {
+        if (i % static_cast<size_t>(every) == 0)
+            mask[i / 32] |= 1u << (i % 32);
+        else
+            want_x[i] = -INFINITY;
+    }
+    DeviceBuffer<float> dx(x);
+    DeviceBuffer<uint32_t> dmask(mask);
+    DeviceBuffer<ArgmaxResult> scratch(kernels::kArgmaxBlocks), out(1);
+    kernels::disallow(dx.get(), static_cast<int>(n), dmask.get(), nullptr);
+    kernels::argmax(dx.get(), static_cast<int>(n), scratch.get(), out.get(), nullptr);
+    const std::vector<float> got_x = dx.download();
+    CHECK(std::memcmp(got_x.data(), want_x.data(), n * sizeof(float)) == 0);
+    CHECK(out.download()[0].index == want(want_x));
+}
+
 }  // namespace
 
 int main() {
@@ -64,7 +87,11 @@ int main() {
         std::vector<float> peaked = test::random_floats(n, -20, 0, 4);
         peaked[1234] = 30.0f;  // probability ~1
         check_prob(peaked);
-        std::printf("argmax: random, ties, ends and NaN, and argmax_prob %s\n", test::failures == 0 ? "ok" : "FAIL");
+        check_disallow(test::random_floats(n, -20, 20, 5), 1);      // all allowed: the logits keep every bit
+        check_disallow(test::random_floats(n, -20, 20, 6), 97);     // a few allowed: the best of them
+        check_disallow(test::random_floats(n - 4, -20, 20, 7), 3);  // a vocabulary that is not a multiple of 32
+        std::printf("argmax: random, ties, ends and NaN, argmax_prob and disallow %s\n",
+                    test::failures == 0 ? "ok" : "FAIL");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "argmax_test: %s\n", e.what());
         return 1;

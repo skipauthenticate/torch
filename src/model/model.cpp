@@ -397,8 +397,11 @@ struct Model::Impl {
         // Sampling (sample()): mapped memory the host writes and the kernels read, its device address, and the last
         // window's logits on the device with the position of the token its column 0 draws.
         int32_t *sampling_host = nullptr, *sampling_device = nullptr;
-        const float* last_logits = nullptr;
+        float* last_logits = nullptr;
         size_t first_draw = 0;
+        // A constrained request (Model::allowed): mapped memory with the tokens allowed next, then the argmax's scratch
+        // and result over the masked logits, and its device address; made at the slot's first such request.
+        uint32_t *allowed = nullptr, *allowed_device = nullptr;
         // The last window's results, pinned (HostBuffers::result_bytes): each column's argmax and (Options::logits)
         // logits; and its columns' residuals on the GPU (Model::residual): the windows' own with one slot, else st's.
         uint8_t* results = nullptr;
@@ -1260,6 +1263,8 @@ struct Model::Impl {
                 cudaFreeHost(s->results);
             if (s->sampling_host)
                 cudaFreeHost(s->sampling_host);
+            if (s->allowed)
+                cudaFreeHost(s->allowed);
             if (s->snapshot)
                 cudaFree(s->snapshot);
             if (s->mrope)
@@ -2169,6 +2174,27 @@ struct Model::Impl {
         if (n == 1)
             return {sampled[0]};
         return std::vector<int32_t>(accepted + 1, accepted + 1 + *accepted);
+    }
+
+    // Model::constrain: column `column` of the last window keeps only the allowed tokens' logits, and its argmax is
+    // taken again over them. The mask, the argmax's scratch and its result are the slot's mapped memory.
+    void constrain(Slot& s, int column) {
+        if (s.last_logits == nullptr || s.allowed == nullptr || column < 0 || column >= s.window)
+            throw Error("Constrain a column of the last window, after allowed() and before accept().");
+        if (output_index && s.last_logits == cols[0].logits)
+            throw Error("A constrained request needs every logit; this model holds the greedy output index.");
+        const size_t words = (static_cast<size_t>(cfg.n_vocab) + 31) / 32;
+        auto* scratch = reinterpret_cast<kernels::ArgmaxResult*>(s.allowed_device + words);
+        float* x = s.last_logits + static_cast<int64_t>(column) * cfg.n_vocab;
+        kernels::disallow(x, cfg.n_vocab, s.allowed_device, stream);
+        kernels::argmax(x, cfg.n_vocab, scratch, scratch + kernels::kArgmaxBlocks, stream);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaGetLastError());
+        const kernels::ArgmaxResult best =
+            reinterpret_cast<kernels::ArgmaxResult*>(s.allowed + words)[kernels::kArgmaxBlocks];
+        if (best.value == -INFINITY)
+            throw Error("The request allowed no token for its next one.");
+        s.argmax[column] = best;
     }
 
     // What f enqueues on the stream, recorded as a graph (nothing is kept when f throws; the stream stays usable).
@@ -3386,6 +3412,26 @@ std::vector<int32_t> Model::sample(const kernels::SamplingParams& params, int fi
 
 std::span<int32_t> Model::history_counts() noexcept {
     return {impl_->at(slot_).sampling_host, static_cast<size_t>(impl_->cfg.n_vocab)};
+}
+
+std::span<uint32_t> Model::allowed() {
+    auto& s = impl_->at(slot_);
+    const size_t words = (static_cast<size_t>(impl_->cfg.n_vocab) + 31) / 32;
+    if (!s.allowed) {
+        void* h = nullptr;
+        TORCH_CUDA_CHECK(
+            cudaHostAlloc(&h, words * sizeof(uint32_t) + (kernels::kArgmaxBlocks + 1) * sizeof(kernels::ArgmaxResult),
+                          cudaHostAllocMapped));
+        s.allowed = static_cast<uint32_t*>(h);
+        TORCH_CUDA_CHECK(cudaHostGetDevicePointer(&h, s.allowed, 0));
+        s.allowed_device = static_cast<uint32_t*>(h);
+    }
+    return {s.allowed, words};
+}
+
+void Model::constrain(int column) {
+    const std::lock_guard on(impl_->gpu);
+    impl_->constrain(impl_->at(slot_), column);
 }
 
 const std::string& Model::error() const noexcept {

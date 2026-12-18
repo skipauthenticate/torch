@@ -273,9 +273,20 @@ Result Generator::generate(const Request& r, const Observer& o) {
             o.on_window(i, kept, width, chunked, ms);
         int32_t next = -1;
         for (size_t t = chunked ? kept - 1 : 0; t < kept; ++t)  // a chunk has its last position's results
-            if (i + t + 1 == sequence.size())                   // greedy: the GPU's argmax, ties to the lowest id
+            if (i + t + 1 == sequence.size()) {                 // greedy: the GPU's argmax, ties to the lowest id
+                // a constrained request draws from the tokens the caller allows; that counts in the decode time
+                if (o.on_allowed && sequence.size() < total) {
+                    const auto mask_start = Clock::now();
+                    if (o.on_allowed(m_.allowed()))
+                        m_.constrain(chunked ? 0 : static_cast<int>(t));
+                    else
+                        total = sequence.size(), out.stopped = true;
+                    if (i >= prompt.size())
+                        out.decode_ms += ms_since(mask_start);
+                }
                 next = r.sample ? m_.sample(params, chunked ? 0 : static_cast<int>(t), 1)[0]
                                 : m_.argmax(chunked ? 0 : static_cast<int>(t));
+            }
         // The prompt's last prefill chunk: the chunk buffer's lend (Model::lend_chunk) reads its experts from the SSD
         // while the draft's KV-only passes over the chunk run, and is joined before anything else uses the model.
         std::future<int> early;
