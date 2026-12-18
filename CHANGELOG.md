@@ -3,6 +3,21 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Speculative windows on Qwen4-35B-A3B take less time, with the same tokens. The draft layer finds its winning row
+  from four-bit bounds (its head 0.53 to 0.33 ms a step). The sampler draws a small top-k from the values near the top
+  alone (0.49 to 0.31 ms for a 4-column window at top_k 20). The host reads a window's PLE rows while the GPU runs
+  layer 0. A window with drafts leaves its recurrent state to the replay of its kept columns, which runs beside the
+  drafting.
+- On the Jetson AGX Orin, compared with 0.8.16 in alternating runs: the README race was +4.0% on code review, +3.7%
+  on prose and +1.3% on repetition. Sampled thinking text through the server (temperature 0.6, top_p 0.95, top_k
+  20) was +4.2% and +4.3% on two seeds, and +5.5% after a 131,141-token prompt. One token at a time was about +1.2%
+  and four slots together +1.8%. Prompt times did not change. Every request generated the same tokens as with
+  0.8.16. See the [measurements](docs/performance.md#cheaper-speculative-windows).
+
 ## [0.8.17] - 2026-12-18
 
 ### Added
