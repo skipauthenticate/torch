@@ -1,11 +1,13 @@
 """JSON answers in torch_server (response_format): requests, the engine's mask (the stub draws only what it allows) and
 answer shapes, against the stub engine and the real exported tokenizer (run as test_server.py says)."""
+import ctypes
 import json
 import unittest
 
 import test_server as T
 from test_server import IM_END, Running, answer, events, last_ids, last_params
-from torch_server.chat import END_THINK, THINK
+from torch_server.chat import END_THINK, THINK, TOOL_CALL
+from torch_server.grammar import Constraint
 
 PERSON = {"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer", "minimum": 0},
                                            "tags": {"type": "array", "items": {"type": "string"}}},
@@ -151,6 +153,15 @@ class Answers(unittest.TestCase):
         tool = {"type": "function", "function": {"name": "get_weather", "parameters": {
             "type": "object", "properties": {"city": {"type": "string"}}}}}
         call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+        brace = T.CHAT.encode("{")[0]
+        for unmasked, only_call in ((TOOL_CALL, True), (brace, False), (T.CHAT.encode("Sure")[0], False)):
+            g = Constraint(T.CHAT.tokenizer_file, COLOR, True, calls=True)
+            words = g.bytes // 4
+            bits = (ctypes.c_uint32 * words)()
+            g.allowed(bits, words, unmasked)  # <tool_call> only when the model would start one: then nothing else
+            allowed = {t for t in (TOOL_CALL, brace) if bits[t // 32] >> t % 32 & 1}
+            self.assertEqual(allowed, {TOOL_CALL} if only_call else {brace}, unmasked)
+            self.assertEqual(sum(bin(w).count("1") for w in bits) == 1, only_call)
         body = schema(COLOR) | {"tools": [tool]}
         answer(call)  # a call, unconstrained after its first token
         c, _ = self.chat(body)

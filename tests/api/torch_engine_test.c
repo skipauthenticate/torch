@@ -5,8 +5,8 @@
  *     sessions: turn 2 rewinds to turn 1's stable length (cached_tokens), and its ids equal the same turn 2 on a fresh
  *     handle, greedy and seeded; cancel from another thread mid-prefill and mid-decode, then the same request equals an
  *     uncancelled run; constrained requests (ABI 8): an all-allowed mask gives the unconstrained one-token tokens,
- *     greedy and seeded, and a mask of the even ids only even ones. PROMPT is a chat prompt ending in the 7-token
- *     generation prompt (bench/workloads/).
+ *     greedy and seeded, each the callback's unmasked token, and a mask of the even ids only even ones. PROMPT is a
+ *     chat prompt ending in the 7-token generation prompt (bench/workloads/).
  *   torch_engine_test MODEL DRAFT VOCAB PROMPT.tokens --bench SPEC PLACEMENT
  *     one request of 256 greedy tokens at the benchmark's settings (context 262,144, prefill 4,096, swaps 128): decode
  * tok/s and resident experts, for A/B runs against torch run. */
@@ -98,8 +98,11 @@ static const int32_t kStop[2] = {248044, 248046};
 /* The constrained requests' masks (ABI 8): every token, the even ids (the stop ids are even), or none: stop. */
 enum { MASK_ALL, MASK_EVEN, MASK_STOP };
 static int mask_mode, mask_calls;
-static int on_allowed(void* user, uint32_t* allowed, int32_t words) {
+static int32_t unmasked_seen[GEN]; /* each call's unmasked token */
+static int on_allowed(void* user, uint32_t* allowed, int32_t words, int32_t unmasked) {
     (void)user;
+    if (mask_calls < GEN)
+        unmasked_seen[mask_calls] = unmasked;
     ++mask_calls;
     memset(allowed, mask_mode == MASK_ALL ? 0xff : 0x55, sizeof(uint32_t) * (size_t)words);
     return mask_mode == MASK_STOP;
@@ -143,6 +146,11 @@ static torch_engine_status run(torch_engine* e, const int32_t* ids, int32_t n, i
 
 static int same(const Run* a, const Run* b) {
     return a->count == b->count && memcmp(a->tokens, b->tokens, sizeof(int32_t) * (size_t)a->count) == 0;
+}
+
+/* Every token of a run with an all-allowed mask was the callback's unmasked token. */
+static int drew_unmasked(const Run* b) {
+    return b->count <= GEN && memcmp(unmasked_seen, b->tokens, sizeof(int32_t) * (size_t)b->count) == 0;
 }
 
 static torch_engine* open_engine(const char** argv, int32_t context, int32_t prefill, const char* placement,
@@ -260,12 +268,13 @@ int main(int argc, const char** argv) {
     check(run(e, p1, n1, stable1, &one, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &g1),
           "greedy one token at a time = speculative");
     check(run(e, p1, n1, stable1, &masked, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &b) && mask_calls == b.count &&
-              s.tokens_per_window == 1.0,
-          "an all-allowed mask: the same tokens, one a window, a mask each");
+              s.tokens_per_window == 1.0 && drew_unmasked(&b),
+          "an all-allowed mask: the same tokens, one a window, a mask each, each the unmasked token");
     check(run(e, p1, n1, stable1, &one_seeded, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &s1),
           "seeded one token at a time = speculative");
-    check(run(e, p1, n1, stable1, &masked_seeded, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &b),
-          "an all-allowed mask, seeded: the same tokens");
+    mask_calls = 0;
+    check(run(e, p1, n1, stable1, &masked_seeded, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &b) && drew_unmasked(&b),
+          "an all-allowed mask, seeded: the same tokens, each the unmasked draw");
     mask_mode = MASK_EVEN;
     int even = 1;
     for (int k = 0; k < 2; ++k) {

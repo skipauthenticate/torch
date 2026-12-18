@@ -369,8 +369,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                    !(on_progress && on_progress(user, static_cast<int32_t>(fed), static_cast<int32_t>(prompt)) != 0);
         };
         if (allowed)
-            o.on_allowed = [&](std::span<uint32_t> bits) {
-                return allowed(user, bits.data(), static_cast<int32_t>(bits.size())) == 0;
+            o.on_allowed = [&](std::span<uint32_t> bits, int32_t unmasked) {
+                return allowed(user, bits.data(), static_cast<int32_t>(bits.size()), unmasked) == 0;
             };
         if (model.paged())
             o.on_rows = [&](int rows) {

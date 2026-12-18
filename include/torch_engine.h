@@ -95,8 +95,9 @@ typedef struct torch_engine_image {
 /* ABI 8: before a constrained request draws each generated token, fills allowed[0 .. words) with the tokens it may be,
  * one bit each (token t: bit t % 32 of allowed[t / 32]; words = (the model's vocabulary + 31) / 32), and returns 0;
  * nonzero stops the request there (finish STOP). The other tokens' logits become -infinity, so the argmax and the
- * sampler pick an allowed token. Set at least one bit. */
-typedef int (*torch_engine_on_allowed)(void* user, uint32_t* allowed, int32_t words);
+ * sampler pick an allowed token. Set at least one bit. unmasked is the token the request would draw there without the
+ * mask: the argmax, or for a sampled request the draw over every logit with the random number the masked draw uses. */
+typedef int (*torch_engine_on_allowed)(void* user, uint32_t* allowed, int32_t words, int32_t unmasked);
 
 typedef struct torch_engine_params {
     uint32_t struct_size; /* sizeof(torch_engine_params) */

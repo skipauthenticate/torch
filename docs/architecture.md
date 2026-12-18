@@ -493,8 +493,11 @@ the request has generated, from zero on every request, as the API penalises the 
 A request can restrict each generated token to a set its caller gives (C API ABI 8, `allowed`): the server's JSON
 answers, whose grammar (llguidance, in the server) gives the tokens that can continue the JSON. The engine sets every
 other logit to minus infinity and takes the argmax again before the argmax or the sampler reads it, so a mask that
-allows everything draws the unconstrained tokens. Such a request runs one token a window: a draft or a copied passage
-would need the grammar's state after each drafted token. Requests without a mask run the same launches as before.
+allows everything draws the unconstrained tokens. The callback also gets the token the request would draw without
+the mask (the argmax, or the sampler's draw over every logit: the random number is a function of the request's seed
+and the position, so drawing again after the mask uses the same one); the server lets a tool call start only when
+that token opens one. Such a request runs one token a window: a draft or a copied passage would need the grammar's
+state after each drafted token. Requests without a mask run the same launches as before.
 
 ### 14. Measured, not guessed
 

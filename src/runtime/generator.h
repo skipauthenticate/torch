@@ -131,8 +131,9 @@ struct Observer {
     // the model holds them already.
     std::function<bool(int rows)> on_rows;
     // A constrained request (include/torch_engine.h, ABI 8): before each generated token is drawn, fills the bits of
-    // the tokens it may be (Model::allowed); false stops the request there. Needs Request::spec 0: one token a window.
-    std::function<bool(std::span<uint32_t>)> on_allowed;
+    // the tokens it may be (Model::allowed), given the token it would draw without them; false stops the request
+    // there. Needs Request::spec 0: one token a window.
+    std::function<bool(std::span<uint32_t>, int32_t unmasked)> on_allowed;
 };
 
 class Generator {

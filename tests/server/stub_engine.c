@@ -8,8 +8,9 @@
  * tokens when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window
  * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each
  * image's tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A
- * constrained request (ABI 8: params.allowed) goes one token a window, each the answer's next one when the mask allows
- * it, else the lowest allowed id (counted as refused). The torch_stub_* functions let a test see the last request. */
+ * constrained request (ABI 8: params.allowed, whose unmasked token is the answer's next one) goes one token a window,
+ * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). The
+ * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,7 +316,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     uint32_t mask[(VOCAB + 31) / 32]; /* the tokens allowed next */
     while (status == TORCH_ENGINE_OK && generated < p->max_tokens && count > 0) {
         int32_t out[64], n = 0, stop = 0;
-        if (allowed && allowed(user, mask, (VOCAB + 31) / 32)) {
+        if (allowed && allowed(user, mask, (VOCAB + 31) / 32, answer[at % count])) { /* unmasked: the answer's */
             stopped = 1;
             finish = TORCH_ENGINE_FINISH_STOP;
             break;

@@ -3430,7 +3430,7 @@ std::span<uint32_t> Model::allowed() {
 }
 
 void Model::constrain(int column) {
-    const std::lock_guard on(impl_->gpu);
+    const auto on = stream_lock();  // it rewrites the window's logits: after accept()'s replay, if one runs
     impl_->constrain(impl_->at(slot_), column);
 }
 

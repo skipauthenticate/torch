@@ -31,8 +31,9 @@ class Constraint:
     """One answer's grammar. allowed() writes the tokens that may come next into the engine's mask, consume() follows
     the tokens drawn; the answer may end (an end id) once the JSON is complete. A strict schema (json_schema's strict)
     must use only keywords the grammar enforces; any other ignores those it does not know. With calls (the request's
-    tools) the answer may be tool calls instead: <tool_call> may be its first token, and after it nothing is
-    constrained, so the calls come as without response_format."""
+    tools) the answer may be tool calls instead, when <tool_call> is the first token the request would draw without the
+    mask (the model's own choice, not a way out of the JSON); after it nothing is constrained, so the calls come as
+    without response_format."""
 
     def __init__(self, tokenizer_file, schema, strict, calls=False):
         tokenizer = _tokenizer(tokenizer_file)
@@ -44,14 +45,19 @@ class Constraint:
         self.bytes = (tokenizer.vocab_size + 31) // 32 * 4
         self.calls, self.free = calls, False  # a call may come first; one came
 
-    def allowed(self, bits, words):
-        """Fills the engine's mask (words 32-bit words; the model's padding ids are never allowed); False: go on. Raises
-        when the grammar fails, which ends the request with an error rather than with JSON cut short."""
+    def allowed(self, bits, words, unmasked):
+        """Fills the engine's mask (words 32-bit words; the model's padding ids are never allowed), given the token the
+        request would draw without it; False: go on. Raises when the grammar fails, which ends the request with an error
+        rather than with JSON cut short."""
         if words * 4 < self.bytes:
             raise RuntimeError(f"the model's vocabulary ({words * 32} ids) is smaller than its tokenizer's")
         at = ctypes.cast(bits, ctypes.c_void_p).value
         if self.free:
             ctypes.memset(at, 0xFF, words * 4)
+            return False
+        if self.calls and unmasked == TOOL_CALL:  # the model starts a call of its own accord: the answer is calls
+            ctypes.memset(at, 0, words * 4)
+            bits[TOOL_CALL // 32] = 1 << TOOL_CALL % 32
             return False
         self.matcher.unsafe_compute_mask_ptr(at, self.bytes)
         if self.matcher.is_error():  # the reason's kind only: its details quote the schema and the answer (logs)
@@ -59,8 +65,6 @@ class Constraint:
         ctypes.memset(at + self.bytes, 0, words * 4 - self.bytes)
         for t in TAGS:
             bits[t // 32] &= ~(1 << t % 32)
-        if self.calls:
-            bits[TOOL_CALL // 32] |= 1 << TOOL_CALL % 32
         return False
 
     def consume(self, token):

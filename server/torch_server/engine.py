@@ -27,7 +27,7 @@ class Image(Structure):
     _fields_ = [("rgb", POINTER(ctypes.c_uint8)), ("width", c_int32), ("height", c_int32), ("start", c_int32)]
 
 
-ON_ALLOWED = CFUNCTYPE(c_int, c_void_p, POINTER(c_uint32), c_int32)
+ON_ALLOWED = CFUNCTYPE(c_int, c_void_p, POINTER(c_uint32), c_int32, c_int32)
 
 
 class Params(Structure):
@@ -104,8 +104,9 @@ class Engine:
 
     def generate(self, ids, stable, params, on_tokens, on_progress, on_allowed=None):
         """Runs one request in a free slot. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to
-        stop it; so does on_allowed(bits, words), which fills the tokens allowed next (a constrained request: one token
-        at a time). Returns (status, Stats, the first exception a callback raised or None)."""
+        stop it; so does on_allowed(bits, words, unmasked), which fills the tokens allowed next, given the token the
+        request would draw without them (a constrained request: one token at a time). Returns (status, Stats, the first
+        exception a callback raised or None)."""
         raised = []
 
         def tokens(_, p, n):
@@ -122,9 +123,9 @@ class Engine:
                 raised.append(e)
                 return 1
 
-        def allowed(_, bits, words):
+        def allowed(_, bits, words, unmasked):
             try:
-                return 1 if raised or on_allowed(bits, words) else 0
+                return 1 if raised or on_allowed(bits, words, unmasked) else 0
             except BaseException as e:  # noqa: BLE001
                 raised.append(e)
                 return 1

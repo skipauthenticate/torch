@@ -228,11 +228,12 @@ work as usual over the tokens that remain. The official client's `parse()` takes
 - The JSON is generated one token at a time, without drafts or copy checks, and the mask costs some CPU time a token:
   see [Measured](#measured). The first JSON answer after the server starts takes about 2 s more on the Orin, while
   llguidance reads the tokenizer.
-- With tools (`tool_choice` `auto`) the answer is either tool calls or the JSON: `<tool_call>` may be its first token,
-  and once the model has written it nothing more is constrained, so the calls come as without `response_format`. Text
-  before a call is not allowed. With `tool_choice` `none` the answer is the JSON. A model that would have answered in
-  text then has only the JSON or a call to choose from, and may call a tool the question does not need (see
-  [Measured](#measured)): send only the tools the turn may use.
+- With tools (`tool_choice` `auto`) the answer is either tool calls or the JSON. It is calls when the model starts one
+  of its own accord: when `<tool_call>` is the first token it would draw without the mask (the argmax; for a sampled
+  request the same seeded draw over every token). Once it has written that, nothing more is constrained, so the calls
+  come as without `response_format`. Any other first token, text included, makes the answer the JSON: a model that
+  would have answered in text answers in JSON, and does not turn to a tool it did not choose. With `tool_choice`
+  `none` the answer is the JSON.
 - With thinking on the model reasons first, as without `response_format` (with drafts): the server stops it at
   `</think>` and the JSON follows, which reads the reasoning in again once, at prompt speed, as for a forced call
   (penalties then count from the JSON's start). A `max_tokens` too small for the reasoning ends the answer with
