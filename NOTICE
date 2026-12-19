@@ -9,5 +9,6 @@ file.
 
 Model files (not part of this repository; downloaded by the user)
   - Qwen3.8-Flash-Next-GSQ-RCO-GGUF by ISTA DASLab: Apache License 2.0 according to its model card.
+  - Qwen4-35B-A3B-GSQ-RCO-GGUF by ISTA DASLab: Apache License 2.0 according to its model card.
   - Qwen3.8-Flash-Next by Qwen: license "other" according to its model card; it governs the draft-layer file this
     project derives from it. See docs/model-files.md.

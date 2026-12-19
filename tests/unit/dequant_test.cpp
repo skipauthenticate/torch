@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
         types.insert(type);
     }
     // A format dropped from the fixture must fail loudly, not pass silently.
-    CHECK(types.size() == 13);
+    CHECK(types.size() == 16);
     CHECK(!dequant_row(static_cast<Type>(2), nullptr, 0, nullptr));  // Q4_0 is in no shard
 
     check_fp16_edges();

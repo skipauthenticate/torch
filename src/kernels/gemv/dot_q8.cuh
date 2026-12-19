@@ -28,12 +28,21 @@ __device__ __align__(16) uint32_t g_iq3s_grid[512];
 // IQ3_XXS grid entries already signed, for the multi-column decode: entry i with sign nibble n at 16 i + n, the bytes
 // whose bit is set in n negated as set_signed negates them (one shared-memory load instead of the sign arithmetic).
 __device__ __align__(16) uint32_t g_iq3xxs_signed[256 * 16];
+// After the grids above, so that the other formats' kernels address theirs as before.
+__device__ __align__(16) uint64_t g_iq2xxs_grid[256];
+__device__ __align__(16) uint64_t g_iq2xs_grid[512];
+// IQ1_M's grid with each of an entry's eight values v (-1, 0, 1) as the nibble v + 1, value t in nibble t: a byte_perm
+// selector into a word of the levels 8v +- 1 (dot_unit<IQ1_M>).
+__device__ __align__(16) uint32_t g_iq1m_grid[2048];
 
 // Bytes of the grid a format's decode reads from shared memory.
 template <Type T>
 inline constexpr int kGridBytes = T == Type::IQ2_S     ? sizeof g_iq2s_grid
                                   : T == Type::IQ3_XXS ? sizeof g_iq3xxs_grid
                                   : T == Type::IQ3_S   ? sizeof g_iq3s_grid
+                                  : T == Type::IQ2_XXS ? sizeof g_iq2xxs_grid
+                                  : T == Type::IQ2_XS  ? sizeof g_iq2xs_grid
+                                  : T == Type::IQ1_M   ? sizeof g_iq1m_grid
                                                        : 0;
 
 template <Type T>
@@ -42,6 +51,12 @@ __device__ __forceinline__ const void* grid_source() {
         return g_iq2s_grid;
     else if constexpr (T == Type::IQ3_XXS)
         return g_iq3xxs_grid;
+    else if constexpr (T == Type::IQ2_XXS)
+        return g_iq2xxs_grid;
+    else if constexpr (T == Type::IQ2_XS)
+        return g_iq2xs_grid;
+    else if constexpr (T == Type::IQ1_M)
+        return g_iq1m_grid;
     else
         return g_iq3s_grid;
 }
@@ -371,6 +386,92 @@ __device__ __forceinline__ float dot_unit<Type::IQ3_S>(const uint8_t* row, int u
     return f16_to_f32(load_u16(b)) * a.d * static_cast<float>((1 + 2 * scale) * (sum - neg));
 }
 
+// 256 elements in 66 bytes: d @0, then 8 bytes per sub-block @2 + 8s: four grid indices, and a u32 with four 7-bit
+// sign indices (bits 0-27) and a 4-bit scale (bits 28-31) worth (2s + 1) / 8. The eighth sign bit makes the number of
+// negative signs even.
+template <>
+__device__ __forceinline__ float dot_unit<Type::IQ2_XXS>(const uint8_t* row, int u, const Act& a,
+                                                         const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 66;
+    uint32_t q[2];
+    load_words(b + 2 + 8 * (u % 8), q);
+    int sum = 0, neg = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t signs7 = q[1] >> 7 * j & 127;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(grid)[q[0] >> 8 * j & 0xff];
+        signed_dot(entry.x, signs, a.q[2 * j], sum, neg);
+        signed_dot(entry.y, signs >> 4, a.q[2 * j + 1], sum, neg);
+    }
+    const int scale = static_cast<int>(q[1] >> 28);
+    return f16_to_f32(load_u16(b)) * a.d * (0.125f * static_cast<float>((2 * scale + 1) * (sum - neg)));
+}
+
+// 256 elements in 74 bytes: d @0, qs[32] (u16) @2, scales[8] @66. Group g's u16 is a 9-bit grid index and a 7-bit
+// sign index (the eighth sign bit makes the number of negative signs even); each sub-block has two 4-bit scales, one
+// per 16 elements, worth (2s + 1) / 8.
+template <>
+__device__ __forceinline__ float dot_unit<Type::IQ2_XS>(const uint8_t* row, int u, const Act& a, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 74;
+    const int s = u % 8;
+    uint32_t q[2];
+    load_words(b + 2 + 8 * s, q);
+    const uint32_t scales = b[66 + s];
+    int sum[2] = {0, 0}, neg[2] = {0, 0};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t v = q[j / 2] >> 16 * (j % 2), signs7 = v >> 9 & 127;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(grid)[v & 511];
+        signed_dot(entry.x, signs, a.q[2 * j], sum[j / 2], neg[j / 2]);
+        signed_dot(entry.y, signs >> 4, a.q[2 * j + 1], sum[j / 2], neg[j / 2]);
+    }
+    const int total = (2 * static_cast<int>(scales & 0xf) + 1) * (sum[0] - neg[0]) +
+                      (2 * static_cast<int>(scales >> 4) + 1) * (sum[1] - neg[1]);
+    return f16_to_f32(load_u16(b)) * a.d * (0.125f * static_cast<float>(total));
+}
+
+// IQ1_M (56 bytes: qs[32] @0, qh[16] @32, four u16 scale words @48; 4-byte aligned, as its rows are). Group j of
+// sub-block s is entry qs[4s + j] | (h & 7) << 8 of the grid, h being nibble j of the u16 at qh + 2s, with the offset
+// -1/8 when bit 3 of h is set and +1/8 otherwise. Eight times a value is then the integer 8v -+ 1, so the group's word
+// is the byte_perm of the eight levels' word by the grid entry's nibbles (g_iq1m_grid) and the dot products need no
+// offset term. The block's F16 scale is the top nibbles of the four scale words; sub-block s has two 3-bit scales (bits
+// 6 * (s % 2) and 6 * (s % 2) + 3 of word s / 2), one per 16 elements, worth (2s + 1) / 8.
+__device__ __forceinline__ float iq1m_scale(const uint8_t* b) {
+    const uint32_t low = load_u32(b + 48), high = load_u32(b + 52);
+    return f16_to_f32(
+        static_cast<uint16_t>((low >> 12 & 0xf) | (low >> 24 & 0xf0) | (high >> 4 & 0xf00) | (high >> 16 & 0xf000)));
+}
+
+// Words 2j and 2j + 1 of sub-block s (values 8j to 8j + 7) as int8 levels 8v -+ 1.
+__device__ __forceinline__ void iq1m_words(const uint8_t* b, int s, const uint32_t* grid, int (&w)[8]) {
+    const uint32_t qs = load_u32(b + 4 * s), qh = load_u16(b + 32 + 2 * s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t h = qh >> 4 * j, entry = grid[(qs >> 8 * j & 0xff) | (h & 7) << 8];
+        const uint32_t levels = h & 8 ? 0x0007fff7u : 0x000901f9u;  // 8v - 1 or 8v + 1 for v = -1, 0, 1
+        w[2 * j] = static_cast<int>(__byte_perm(levels, 0, entry));
+        w[2 * j + 1] = static_cast<int>(__byte_perm(levels, 0, entry >> 16));
+    }
+}
+
+template <>
+__device__ __forceinline__ float dot_unit<Type::IQ1_M>(const uint8_t* row, int u, const Act& a, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 56;
+    const int s = u % 8;
+    int w[8];
+    iq1m_words(b, s, grid, w);
+    int sum[2] = {0, 0};
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        sum[k / 4] = __dp4a(w[k], a.q[k], sum[k / 4]);
+    const uint32_t scales = load_u16(b + 48 + 2 * (s / 2)) >> 6 * (s % 2);
+    const int total =
+        (2 * static_cast<int>(scales & 7) + 1) * sum[0] + (2 * static_cast<int>(scales >> 3 & 7) + 1) * sum[1];
+    return iq1m_scale(b) * a.d * (0.125f * static_cast<float>(total));
+}
+
 // ---- Several columns ----------------------------------------------------------------------------------------------
 //
 // The multi-column kernels decode a unit's weights once (decode_unit) and multiply them with each column's
@@ -646,10 +747,72 @@ __device__ __forceinline__ float apply_iq3s(const Unit& w, const Act& a) {
     return w.d * a.d * static_cast<float>(w.s0 * sum);
 }
 
+// IQ2_XXS (as dot_unit): one scale worth (2s + 1) / 8 for the 32 elements.
+__device__ __forceinline__ Unit decode_iq2xxs(const uint8_t* row, int u, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 66;
+    uint32_t q[2];
+    load_words(b + 2 + 8 * (u % 8), q);
+    Unit w;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t signs7 = q[1] >> 7 * j & 127;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(grid)[q[0] >> 8 * j & 0xff];
+        set_signed(w, 2 * j, entry.x, signs);
+        set_signed(w, 2 * j + 1, entry.y, signs >> 4);
+    }
+    w.s0 = 2 * static_cast<int>(q[1] >> 28) + 1;
+    w.d = f16_to_f32(load_u16(b));
+    return w;
+}
+__device__ __forceinline__ float apply_iq2xxs(const Unit& w, const Act& a) {
+    const int sum = dot4(w, a, 0, 0) + dot4(w, a, 4, 0);
+    return w.d * a.d * (0.125f * static_cast<float>(w.s0 * sum));
+}
+
+// IQ2_XS (as dot_unit): two scales, one per 16 elements, applied as apply_iq2s does.
+__device__ __forceinline__ Unit decode_iq2xs(const uint8_t* row, int u, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 74;
+    const int s = u % 8;
+    uint32_t q[2];
+    load_words(b + 2 + 8 * s, q);
+    Unit w;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t v = q[j / 2] >> 16 * (j % 2), signs7 = v >> 9 & 127;
+        const uint32_t signs = signs7 | (__popc(signs7) & 1u) << 7;
+        const uint2 entry = reinterpret_cast<const uint2*>(grid)[v & 511];
+        set_signed(w, 2 * j, entry.x, signs);
+        set_signed(w, 2 * j + 1, entry.y, signs >> 4);
+    }
+    const uint32_t scales = b[66 + s];
+    w.s0 = 2 * static_cast<int>(scales & 0xf) + 1, w.s1 = 2 * static_cast<int>(scales >> 4) + 1;
+    w.d = f16_to_f32(load_u16(b));
+    return w;
+}
+
+// IQ1_M (as dot_unit): two scales, one per 16 elements, applied as apply_iq2s does.
+__device__ __forceinline__ Unit decode_iq1m(const uint8_t* row, int u, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 56;
+    const int s = u % 8;
+    Unit w;
+    iq1m_words(b, s, grid, w.w);
+    const uint32_t scales = load_u16(b + 48 + 2 * (s / 2)) >> 6 * (s % 2);
+    w.s0 = 2 * static_cast<int>(scales & 7) + 1, w.s1 = 2 * static_cast<int>(scales >> 3 & 7) + 1;
+    w.d = iq1m_scale(b);
+    return w;
+}
+
 template <Type T>
 __device__ __forceinline__ Unit decode_unit(const uint8_t* row, int u, const uint32_t* grid) {
     if constexpr (T == Type::IQ2_S)
         return decode_iq2s(row, u, grid);
+    else if constexpr (T == Type::IQ2_XXS)
+        return decode_iq2xxs(row, u, grid);
+    else if constexpr (T == Type::IQ2_XS)
+        return decode_iq2xs(row, u, grid);
+    else if constexpr (T == Type::IQ1_M)
+        return decode_iq1m(row, u, grid);
     else if constexpr (T == Type::IQ3_XXS)
         return decode_iq3xxs(row, u, grid);
     else if constexpr (T == Type::IQ3_S)
@@ -659,8 +822,10 @@ __device__ __forceinline__ Unit decode_unit(const uint8_t* row, int u, const uin
 }
 template <Type T>
 __device__ __forceinline__ float apply_unit(const Unit& w, const Act& a) {
-    if constexpr (T == Type::IQ2_S)
+    if constexpr (T == Type::IQ2_S || T == Type::IQ2_XS || T == Type::IQ1_M)
         return apply_iq2s(w, a);
+    else if constexpr (T == Type::IQ2_XXS)
+        return apply_iq2xxs(w, a);
     else if constexpr (T == Type::IQ3_XXS)
         return apply_iq3xxs(w, a);
     else if constexpr (T == Type::IQ3_S)

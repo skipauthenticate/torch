@@ -3,6 +3,33 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.18] - 2026-12-18
+
+### Added
+
+- Qwen4-35B-A3B GSQ-RCO IQ3_XXS from ISTA DASLab as an install choice: `scripts/install.sh --quant Qwen4-IQ3_XXS`
+  (40.2 GB with its vision encoder and UD-Q6_K_XL's draft file). Its routed experts take 1.75 to 3.44 bits per
+  weight, a format per layer, so a generated token reads 2.27 GB against UD-Q6_K_XL's 3.36. With the README's command
+  and this release it decodes 79.6 tok/s on code review and 72.7 on prose, against UD-Q6_K_XL's 76.7 and 72.2, but
+  reads prompts at 813 tok/s against 1,080 and decodes repetition at 227.5 against 399.5: its answers follow copied
+  passages less often. On the parity prompts its mean KL from UD-Q8_K_XL is 0.0547, against UD-Q6_K_XL's 0.0126.
+- The IQ2_XXS, IQ2_XS and IQ1_M formats, which the routed experts of ISTA DASLab's GSQ-RCO IQ3_XXS Qwen4-35B-A3B
+  use: CPU dequantization, the decode and prompt kernels, and parity tests. The other formats' kernels are unchanged:
+  every shipped file's output is the same, bit for bit.
+
+### Changed
+
+- Speculative windows on Qwen4-35B-A3B take less time, with the same tokens. The draft layer finds its winning row
+  from four-bit bounds (its head 0.53 to 0.33 ms a step). The sampler draws a small top-k from the values near the top
+  alone (0.49 to 0.31 ms for a 4-column window at top_k 20). The host reads a window's PLE rows while the GPU runs
+  layer 0. A window with drafts leaves its recurrent state to the replay of its kept columns, which runs beside the
+  drafting.
+- On the Jetson AGX Orin, compared with 0.8.16 in alternating runs: the README race was +4.0% on code review, +3.7%
+  on prose and +1.3% on repetition. Sampled thinking text through the server (temperature 0.6, top_p 0.95, top_k
+  20) was +4.2% and +4.3% on two seeds, and +5.5% after a 131,141-token prompt. One token at a time was about +1.2%
+  and four slots together +1.8%. Prompt times did not change. Every request generated the same tokens as with
+  0.8.16. See the [measurements](docs/performance.md#cheaper-speculative-windows).
+
 ## [0.8.17] - 2026-12-18
 
 ### Added

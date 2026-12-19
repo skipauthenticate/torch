@@ -472,6 +472,16 @@ struct Model::Impl {
     std::unique_ptr<runtime::ExpertStore> store;
     std::unique_ptr<runtime::PleRows> ple;
     cudaStream_t stream = nullptr;
+    // A window's DeltaNet replay (commit(), about 1 ms) runs on `side`, below `stream`'s priority, beside the draft's
+    // passes, which never read what it writes; the next window, chunk or state change waits for it (wait_commit).
+    cudaStream_t side = nullptr;
+    cudaEvent_t window_done = nullptr, committed = nullptr;
+    bool replaying = false;
+    void wait_commit() {
+        if (replaying)
+            TORCH_CUDA_CHECK(cudaStreamWaitEvent(stream, committed, 0));
+        replaying = false;
+    }
     // --lend-kv: per attention layer its K rows, V rows and pooled keys, bytes per position; the experts with a matrix
     // below position lend_mark of a region are no longer resident there (Options::lend_from).
     struct LendRegion {
@@ -687,6 +697,7 @@ struct Model::Impl {
     struct Graph {
         cudaGraphExec_t exec;
         uint64_t used;
+        cudaGraphExec_t tail = nullptr;  // from the first PLE block on (run() reads the PLE rows between the two)
     };
     std::map<uint64_t, Graph> graphs;
     uint64_t graph_uses = 0;
@@ -808,7 +819,12 @@ struct Model::Impl {
         budget = plan_budget(mem_available(), kFreeFloor, std::move(reservations));
         const Placement placement = place(o);
 
-        TORCH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        int least = 0, greatest = 0;
+        TORCH_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        TORCH_CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatest));
+        TORCH_CUDA_CHECK(cudaStreamCreateWithPriority(&side, cudaStreamNonBlocking, least));
+        TORCH_CUDA_CHECK(cudaEventCreateWithFlags(&window_done, cudaEventDisableTiming));
+        TORCH_CUDA_CHECK(cudaEventCreateWithFlags(&committed, cudaEventDisableTiming));
         kernels::upload_iq_tables();
         void* d = nullptr;
         TORCH_CUDA_CHECK(cudaMalloc(&d, dry.used()));
@@ -1188,6 +1204,8 @@ struct Model::Impl {
     ~Impl() {
         if (stream)
             cudaStreamSynchronize(stream);
+        if (side)
+            cudaStreamSynchronize(side);
         if (stage_times && stage_chunks) {
             const double sum =
                 stage_ms[kDense] + stage_ms[kBf16] + stage_ms[kExperts] + stage_ms[kAttention] + stage_ms[kDeltaNet];
@@ -1211,8 +1229,11 @@ struct Model::Impl {
                 "HOST per window: commit %.3f embed %.3f before_window %.3f launch %.3f swaps %.3f ms (%d windows)\n",
                 hs[0] / hs_windows, hs[1] / hs_windows, hs[2] / hs_windows, hs[3] / hs_windows, hs[4] / hs_windows,
                 hs_windows);
-        for (const auto& [key, g] : graphs)
+        for (const auto& [key, g] : graphs) {
             cudaGraphExecDestroy(g.exec);
+            if (g.tail)
+                cudaGraphExecDestroy(g.tail);
+        }
         for (const auto& [key, g] : commit_graphs)
             cudaGraphExecDestroy(g);
         if (output_index)
@@ -1225,6 +1246,11 @@ struct Model::Impl {
             cudaFree(kv_pool);
         if (page_stream)
             cudaStreamDestroy(page_stream);
+        if (side) {
+            cudaStreamDestroy(side);
+            cudaEventDestroy(window_done);
+            cudaEventDestroy(committed);
+        }
         if (host)
             cudaFreeHost(host);
         if (pass_stamp)
@@ -1323,6 +1349,7 @@ struct Model::Impl {
     }
 
     void reset(Slot& s) {
+        wait_commit();
         s.history.clear();
         s.snapshot_at = -1;
         s.parity = 0;  // the state before the first window is in ssm_state, which the memset below clears
@@ -1619,9 +1646,10 @@ struct Model::Impl {
                 const int64_t x = int64_t{g.first} * CC, h = int64_t{g.first} * HV;
                 kernels::conv_silu_l2_window(s.st.conv_state[l], qkv + x, L.conv, conv + x, CC, 2 * QK, cfg.eps,
                                              g.width, stream);
-                kernels::gdn_window(s.state_in(l), s.state_out(l), conv + x, conv + x + QK, conv + x + 2 * QK, CC,
-                                    alpha + h, beta + h, L.dt_bias, L.a, nullptr, c.o + int64_t{g.first} * HV * DS,
-                                    cfg.ssm_k_heads, HV, 1.0f / std::sqrt(static_cast<float>(DS)), g.width, stream);
+                kernels::gdn_window(s.state_in(l), unwritten(g.width) ? nullptr : s.state_out(l), conv + x,
+                                    conv + x + QK, conv + x + 2 * QK, CC, alpha + h, beta + h, L.dt_bias, L.a, nullptr,
+                                    c.o + int64_t{g.first} * HV * DS, cfg.ssm_k_heads, HV,
+                                    1.0f / std::sqrt(static_cast<float>(DS)), g.width, stream);
             }
         });
         if (prefilling)  // the chunk is kept whole, and the next layer reuses its input buffers
@@ -2015,24 +2043,32 @@ struct Model::Impl {
 
     // Everything the GPU does for a window of `columns` tokens, on `stream`: run directly, or recorded once per width
     // into that width's graph.
-    void enqueue(int columns) {
+    // part 0 stops before the first PLE block and part 1 starts there (run() reads the PLE rows between the two);
+    // -1 is the whole window.
+    void enqueue(int columns, int part = -1) {
         const int E = cfg.n_embd;
         const Buffers& c0 = cols[0];
         const size_t n = static_cast<size_t>(columns);
-        mark(dOther);  // the timeline's start
-        TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.pos, hb.pos, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
-        TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.embd, hb.embd, sizeof(float) * n * static_cast<size_t>(E),
-                                         cudaMemcpyHostToDevice, stream));
-        TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.ple_embd, hb.ple, sizeof(float) * n * static_cast<size_t>(E),
-                                         cudaMemcpyHostToDevice, stream));
-        mark(dCopies);
+        const auto copy_ple = [&] {
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.ple_embd, hb.ple, sizeof(float) * n * static_cast<size_t>(E),
+                                             cudaMemcpyHostToDevice, stream));
+        };
+        if (part != 1) {
+            mark(dOther);  // the timeline's start
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.pos, hb.pos, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.embd, hb.embd, sizeof(float) * n * static_cast<size_t>(E),
+                                             cudaMemcpyHostToDevice, stream));
+            if (part == -1)
+                copy_ple();
+            mark(dCopies);
 
-        layer_ = -1;
-        kernels::hc_broadcast(c0.embd, c0.res, E, cfg.hc, stream, columns);
-        each_column(columns, [&] {
-            dump("embd", layer_, b.embd, E);
-            dump("ple_rows", layer_, b.ple_embd, E);
-        });
+            layer_ = -1;
+            kernels::hc_broadcast(c0.embd, c0.res, E, cfg.hc, stream, columns);
+            each_column(columns, [&] {
+                dump("embd", layer_, b.embd, E);
+                dump("ple_rows", layer_, b.ple_embd, E);
+            });
+        }
         // A block's output is added to the residual in the next mixer's norm launch (hc_combine_norm), except before a
         // PLE block, which reads the residual first, and when dumping stages, which shows the residual per layer.
         bool pending = false;  // b.out and b.inject still to be added to b.res
@@ -2041,11 +2077,17 @@ struct Model::Impl {
                 kernels::hc_combine(c0.res, c0.out, c0.inject, E, cfg.hc, stream, columns);
             pending = false;
         };
-        for (int il = 0; il < cfg.n_layer; ++il) {
+        for (int il = part == 1 ? first_ple() : 0; il < cfg.n_layer; ++il) {
             const Layer& L = weights->layers[static_cast<size_t>(il)];
             layer_ = il;
             if (L.ple) {
                 settle();
+                if (part == 0)
+                    return;
+                if (part == 1 && il == first_ple()) {
+                    copy_ple();
+                    mark(dCopies);
+                }
                 ple_block(L, columns);
                 mark(dPle);
             }
@@ -2158,8 +2200,21 @@ struct Model::Impl {
     // of the window). Outside the Qwen4 path the graph avoids dozens of host launches per update.
     std::map<uint64_t, cudaGraphExec_t> commit_graphs;
 
+    // The first layer with a PLE block (n_layer when none).
+    int first_ple() const {
+        int il = 0;
+        while (il < cfg.n_layer && !weights->layers[static_cast<size_t>(il)].ple)
+            ++il;
+        return il;
+    }
+
+    // Whether a window of `width` columns leaves its DeltaNet state for commit() to replay from the kept columns
+    // (beside the drafting, on `side`), instead of writing it (60 MB on Qwen4) before the drafting can start.
+    bool unwritten(int width) const { return !prefilling && width > 1; }
+
     void enqueue_commit(const Slot& s, int n) {
         const int DS = cfg.ssm_head_dim, QK = cfg.ssm_k_heads * DS, HV = cfg.ssm_v_heads, CC = cfg.conv_channels();
+        const bool replay = n < s.window || unwritten(s.window);
         const Buffers& c = cols[0];
         const int64_t f = s.first;  // the window inputs of the slot's columns
         if (cfg.n_layer == 40 && cfg.full_attention_interval == 4 && DS == 128 && cfg.ssm_k_heads == 16 && HV == 32 &&
@@ -2176,14 +2231,14 @@ struct Model::Impl {
                     s.state_in(l), conv + QK, conv + 2 * QK,  c.win_alpha[l] + f * HV, c.win_beta[l] + f * HV,
                     L.dt_bias,     L.a,       s.state_out(l), c.win_qkv[l] + f * CC,   s.st.conv_state[l]};
             }
-            kernels::qwen4_commit(updates, n, n < s.window, stream);
+            kernels::qwen4_commit(updates, n, replay, stream);
         } else {
             for (int il = 0; il < cfg.n_layer; ++il) {
                 const size_t l = static_cast<size_t>(il);
                 if (!cfg.recurrent(il))
                     continue;
                 const float* conv = c.win_conv[l] + f * CC;
-                if (n < s.window) {
+                if (replay) {
                     const Layer& L = weights->layers[l];
                     kernels::gdn_window(s.state_in(l), s.state_out(l), conv, conv + QK, conv + 2 * QK, CC,
                                         c.win_alpha[l] + f * HV, c.win_beta[l] + f * HV, L.dt_bias, L.a, nullptr, c.o,
@@ -2200,13 +2255,22 @@ struct Model::Impl {
         if (eager) {
             enqueue_commit(s, n);
         } else {
+            const bool replay = n < s.window || unwritten(s.window);
             const uint64_t key = static_cast<uint64_t>(s.index) | static_cast<uint64_t>(s.first) << 3 |
                                  static_cast<uint64_t>(s.parity) << 6 | static_cast<uint64_t>(n) << 7 |
-                                 static_cast<uint64_t>(n < s.window) << 11;
+                                 static_cast<uint64_t>(replay) << 11;
             auto graph = commit_graphs.find(key);
             if (graph == commit_graphs.end())
                 graph = commit_graphs.emplace(key, capture([&] { enqueue_commit(s, n); })).first;
-            TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second, stream));
+            if (replay) {
+                TORCH_CUDA_CHECK(cudaEventRecord(window_done, stream));
+                TORCH_CUDA_CHECK(cudaStreamWaitEvent(side, window_done, 0));
+                TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second, side));
+                TORCH_CUDA_CHECK(cudaEventRecord(committed, side));
+                replaying = true;
+            } else {
+                TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second, stream));
+            }
         }
         s.parity ^= 1;
         s.history.resize(s.window_start + static_cast<size_t>(n));
@@ -2396,6 +2460,7 @@ struct Model::Impl {
             const std::lock_guard on(gpu);
             if (s.window_open)
                 commit(s, s.window);
+            wait_commit();
         } catch (const std::exception& e) {
             s.error = e.what();  // the state is undefined: the next request resets or rewinds it
         }
@@ -2415,6 +2480,7 @@ struct Model::Impl {
     // sequence, in the given order). Every slot's last window must be committed: the shared window buffers then hold
     // these windows' results.
     void run(std::span<const Window> windows) {
+        wait_commit();
         const auto start = Clock::now();
         const auto t_embed = Clock::now();
         const int E = cfg.n_embd;
@@ -2444,16 +2510,25 @@ struct Model::Impl {
         window_stamp.store(pass_stamp ? pass_count : static_cast<uint32_t>(lead.window_start) + 1,
                            std::memory_order_release);
         hs[1] += ms(Clock::now() - t_embed);
-        // All of the window's PLE rows in one batch of reads (rows are E floats a column, hb.ple's layout).
-        const auto ple_start = Clock::now();
-        std::vector<runtime::PleRows::Part> parts;
-        for (const Segment& g : segs)
-            parts.push_back({g.slot->history, g.slot->window_start, g.width});
-        ple->read_windows(parts, hb.ple);
-        const double ple_ms = ms(Clock::now() - ple_start);
-        times.ple += ple_ms;
-        times.ple_max = std::max(times.ple_max, ple_ms);
-        times.ple_slow += ple_ms > 5.0 ? 1 : 0;
+        // All of the window's PLE rows in one batch of reads (rows are E floats a column, hb.ple's layout): before the
+        // launch, or (split) while the GPU runs the window's layers before the first PLE block.
+        const auto read_ple = [&] {
+            const auto ple_start = Clock::now();
+            std::vector<runtime::PleRows::Part> parts;
+            for (const Segment& g : segs)
+                parts.push_back({g.slot->history, g.slot->window_start, g.width});
+            ple->read_windows(parts, hb.ple);
+            const double ple_ms = ms(Clock::now() - ple_start);
+            times.ple += ple_ms;
+            times.ple_max = std::max(times.ple_max, ple_ms);
+            times.ple_slow += ple_ms > 5.0 ? 1 : 0;
+        };
+        const bool dumped = std::any_of(segs.begin(), segs.end(), [&](const Segment& g) {
+            return g.slot->window_start + static_cast<size_t>(g.width) > dump_from;
+        });
+        const bool split = !(eager && dumped) && first_ple() > 0 && first_ple() < cfg.n_layer;
+        if (!split)
+            read_ple();
 
         const auto t_bw = Clock::now();
         store->before_window();  // the last window's swaps have landed and its staging buffers are free
@@ -2467,9 +2542,6 @@ struct Model::Impl {
         hs[2] += ms(Clock::now() - t_bw);
         const auto t_launch = Clock::now();
         const uint64_t key = layout_key();
-        const bool dumped = std::any_of(segs.begin(), segs.end(), [&](const Segment& g) {
-            return g.slot->window_start + static_cast<size_t>(g.width) > dump_from;
-        });
         if (eager && dumped) {  // earlier windows replay graphs
             enqueue(columns);
         } else {
@@ -2480,6 +2552,8 @@ struct Model::Impl {
                         return x.second.used < y.second.used;
                     });
                     cudaGraphExecDestroy(old->second.exec);
+                    if (old->second.tail)
+                        cudaGraphExecDestroy(old->second.tail);
                     if (const auto t = timelines.find(old->first); t != timelines.end()) {
                         for (cudaEvent_t e : t->second.events)
                             cudaEventDestroy(e);
@@ -2490,7 +2564,16 @@ struct Model::Impl {
                 if (dstage_times)
                     recording = &timelines[key];
                 try {
-                    graph = graphs.emplace(key, Graph{capture([&] { enqueue(columns); }), 0}).first;
+                    const cudaGraphExec_t head = capture([&] { enqueue(columns, split ? 0 : -1); });
+                    cudaGraphExec_t tail = nullptr;
+                    try {
+                        if (split)
+                            tail = capture([&] { enqueue(columns, 1); });
+                    } catch (...) {
+                        cudaGraphExecDestroy(head);
+                        throw;
+                    }
+                    graph = graphs.emplace(key, Graph{head, 0, tail}).first;
                 } catch (...) {
                     recording = nullptr;
                     throw;
@@ -2499,6 +2582,15 @@ struct Model::Impl {
             }
             graph->second.used = ++graph_uses;
             TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second.exec, stream));
+            if (split) {
+                try {
+                    read_ple();
+                } catch (...) {
+                    cudaStreamSynchronize(stream);  // the first part still reads the pinned inputs
+                    throw;
+                }
+                TORCH_CUDA_CHECK(cudaGraphLaunch(graph->second.tail, stream));
+            }
         }
         hs[3] += ms(Clock::now() - t_launch);
         const auto gpu_start = Clock::now();
@@ -2587,6 +2679,7 @@ struct Model::Impl {
         std::vector<kernels::ArgmaxResult> scores(predictions.size());
         if (s.window_open)
             commit(s, s.window);
+        wait_commit();  // the chunk reads the state the commit writes
         if (!checking)
             s.snapshot_at = -1;  // until this chunk is in: a failed chunk leaves the sequence to reset()
         std::fill(layer_grouped.begin(), layer_grouped.end(), 0);
@@ -2831,6 +2924,7 @@ struct Model::Impl {
     }
 
     void restore_state(Slot& s, uint8_t* storage, size_t at) {
+        wait_commit();
         s.window_open = false;
         copy_snapshot(s, false, storage);
         s.parity = 0;
@@ -3037,6 +3131,7 @@ struct Model::Impl {
             const std::lock_guard on(gpu);
             if (s.window_open)  // kept whole, while no other window can run
                 commit(s, s.window);
+            wait_commit();  // the chunk reads the state the commit writes
         }
         std::unique_lock lock(batch);
         release(s);
@@ -3458,6 +3553,12 @@ int Model::others() const {
 }
 
 std::unique_lock<std::mutex> Model::stream_lock() const {
+    std::unique_lock on(impl_->gpu);
+    impl_->wait_commit();
+    return on;
+}
+
+std::unique_lock<std::mutex> Model::draft_lock() const {
     return std::unique_lock(impl_->gpu);
 }
 

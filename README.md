@@ -33,7 +33,8 @@ Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-to
 
 | Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **73.2** | **69.9** | **395.9** | **1,070** | **1,093** |
+| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **76.7** | **72.2** | **399.5** | **1,080** | **1,106** |
+| Qwen4-35B-A3B<br><sub>GSQ-RCO IQ3_XXS</sub> | 79.6 | 72.7 | 227.5 | 813 | 842 |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
@@ -43,11 +44,13 @@ answers look like. Repetition benefits from long copies within the prompt. In a 
 a 2,300-token file at 303 tok/s
 ([long copied passages](docs/performance.md#long-copied-passages-for-every-request), Torch 0.8.7), and four requests at
 once decode 100.6 tok/s together with `--slots 4` ([several requests at once](docs/performance.md#several-requests-at-once)).
-We measured Qwen4-35B-A3B with [Torch 0.8.16](docs/performance.md#measurements-for-torch-runs-server-defaults)
+We measured Qwen4-35B-A3B with [Torch 0.8.18](docs/performance.md#cheaper-speculative-windows)
 on the command line, two runs per request: the nine prompts in `bench/speed/` (4,107 tokens after formatting) in one
 process after a warm-up, with `--prefill 4096`, the MTP draft file, the shipped 40,960-row draft vocabulary and
-`--spec 5 --spec-policy adaptive-stop`; `bench/speed_table.py` runs it. We measured Qwen3.8-Flash-Next IQ3_S
-with Torch 0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0.
+`--spec 5 --spec-policy adaptive-stop`; `bench/speed_table.py` runs it. The GSQ-RCO IQ3_XXS file was measured the
+same way in the same session ([the GSQ-RCO file](docs/performance.md#the-gsq-rco-iq3_xxs-file)). We measured
+Qwen3.8-Flash-Next IQ3_S with Torch 0.8.13 through the server with its defaults, its `--fast-prefill` column and
+UD-IQ3_XXS with Torch 0.5.0.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -65,9 +68,9 @@ anything is downloaded. A run from scratch takes about 20 minutes plus the downl
 time: it resumes where it stopped. Read the script first; don't pipe it from the network into a shell.
 
 For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (55.1 GB with its vision encoder and its draft
-layer, nothing to build). For
-Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run `scripts/install.sh --quant UD-IQ3_XXS`
-([model files](docs/model-files.md)).
+layer, nothing to build), or `--quant Qwen4-IQ3_XXS` for its smaller GSQ-RCO file (40.2 GB): faster on code review
+and prose, slower on prompts and repetition. For Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run
+`scripts/install.sh --quant UD-IQ3_XXS` ([model files](docs/model-files.md)).
 
 [Install guide](docs/install.md) · [Model files and checksums](docs/model-files.md) · [Uninstall](docs/install.md#uninstalling)
 

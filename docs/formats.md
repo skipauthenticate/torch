@@ -1,6 +1,6 @@
 # Tensor formats
 
-The model's two shards store their tensors in 13 formats. This page writes out each one: how many values a block
+The supported model files store their tensors in 16 formats. This page writes out each one: how many values a block
 holds, where every field sits, how the bits are packed and how a value is computed. `src/formats/dequant.h` (C++) and
 `tests/fixtures/reference.py` (numpy) both implement this page, and `tests/unit/dequant_test.cpp` checks that they
 agree.
@@ -13,8 +13,8 @@ Conventions:
 - Element `i` is the position within the block, 0 first. `>>` and `&` are bit shifts and masks; `x[k]` is byte `k`
   of field `x`.
 - All arithmetic is in F32 in the order the formula gives, after converting `d` and `dmin` from F16.
-- The four codebooks (`kIq4nlValues`, `kIq2sGrid`, `kIq3xxsGrid`, `kIq3sGrid`) are in `src/formats/codebooks.h`;
-  [Codebooks](#codebooks) says what they hold and where they come from.
+- The seven codebooks (`kIq4nlValues`, `kIq1sGrid`, `kIq2xxsGrid`, `kIq2xsGrid`, `kIq2sGrid`, `kIq3xxsGrid`,
+  `kIq3sGrid`) are in `src/formats/codebooks.h`; [Codebooks](#codebooks) says what they hold and where they come from.
 
 | Format | Type id | Values per block | Bytes per block | Bits per value |
 | --- | ---: | ---: | ---: | ---: |
@@ -28,6 +28,9 @@ Conventions:
 | Q4_K | 12 | 256 | 144 | 4.5 |
 | Q5_K | 13 | 256 | 176 | 5.5 |
 | Q6_K | 14 | 256 | 210 | 6.5625 |
+| IQ1_M | 29 | 256 | 56 | 1.75 |
+| IQ2_XXS | 16 | 256 | 66 | 2.0625 |
+| IQ2_XS | 17 | 256 | 74 | 2.3125 |
 | IQ2_S | 22 | 256 | 82 | 2.5625 |
 | IQ3_XXS | 18 | 256 | 98 | 3.0625 |
 | IQ3_S | 21 | 256 | 110 | 3.4375 |
@@ -128,6 +131,57 @@ Two halves of 128 elements, each four quarters of 32. For element `i`, with `n =
 
 `x = d * scale * (q - 32)`.
 
+## IQ1_M
+
+| Field | Offset | Type |
+| --- | --- | --- |
+| `qs` | @0 | u8[32], low 8 bits of each group's grid index |
+| `qh` | @32 | u8[16], a 4-bit field per group: 3 high index bits and an offset sign |
+| `scales` | @48 | u16[4], four 3-bit scales and one nibble of `d` each |
+
+There is no `d` field: the block's F16 scale is the four top nibbles of `scales`, `d = scales[0] >> 12 | (scales[1]
+>> 12) << 4 | (scales[2] >> 12) << 8 | (scales[3] >> 12) << 12`. Thirty-two groups of 8 elements. Group `g`:
+
+- field `h = qh[g / 2] >> 4 * (g % 2) & 15`,
+- grid index `k = qs[g] | (h & 7) << 8` (11 bits, 0-2047),
+- values: entry `k` of `kIq1sGrid`, eight i8 bytes (-1, 0 or 1), byte `t` for element `t`,
+- offset `delta = -1/8` when bit 3 of `h` is set, else `+1/8`,
+- scale `s = scales[g / 8] >> 3 * (g % 8 / 2) & 7`, so each 16 elements share one scale.
+
+`x = d * (2s + 1) * (value + delta)`.
+
+## IQ2_XXS
+
+| Field | Offset | Type |
+| --- | --- | --- |
+| `d` | @0 | f16 |
+| `qs` | @2 | u8[64], 8 bytes per sub-block: four grid indices, then a u32 `aux` |
+
+Thirty-two groups of 8 elements; group `g` belongs to sub-block `j = g / 4`, whose `aux` is bytes 4-7 of its 8.
+
+- magnitudes: entry `qs[8j + g % 4]` of `kIq2xxsGrid`, eight bytes, byte `t` for element `t`,
+- signs: bits 0-6 are `aux >> 7 * (g % 4) & 127`; bit 7 is set when bits 0-6 have an odd number of ones, as in
+  IQ3_XXS,
+- scale `s = aux >> 28`.
+
+`x = d * (0.5 + s) / 4 * magnitude`, negated where the sign bit is set.
+
+## IQ2_XS
+
+| Field | Offset | Type |
+| --- | --- | --- |
+| `d` | @0 | f16 |
+| `qs` | @2 | u16[32], one per group: a 9-bit grid index and 7 sign bits |
+| `scales` | @66 | u8[8], two 4-bit scales per byte |
+
+Thirty-two groups of 8 elements. Group `g`:
+
+- magnitudes: entry `qs[g] & 511` of `kIq2xsGrid`, eight bytes, byte `t` for element `t`,
+- signs: bits 0-6 are `qs[g] >> 9`; bit 7 is set when bits 0-6 have an odd number of ones, as in IQ3_XXS,
+- scale `s = scales[g / 4] >> 4 * (g % 4 / 2) & 15`, so each 16 elements share one scale.
+
+`x = d * (0.5 + s) / 4 * magnitude`, negated where the sign bit is set.
+
 ## IQ2_S
 
 | Field | Offset | Type |
@@ -190,6 +244,9 @@ Thirty-two groups of 8 elements; group `g` belongs to sub-block `j = g / 4`.
 | Name | Entries | Entry | Used by |
 | --- | ---: | --- | --- |
 | `kIq4nlValues` | 16 | i8, one level | IQ4_NL, IQ4_XS |
+| `kIq1sGrid` | 2,048 | u64, eight i8 values (-1, 0 or 1), element 0 in the low byte | IQ1_M |
+| `kIq2xxsGrid` | 256 | u64, eight magnitude bytes, element 0 in the low byte | IQ2_XXS |
+| `kIq2xsGrid` | 512 | u64, eight magnitude bytes, element 0 in the low byte | IQ2_XS |
 | `kIq2sGrid` | 1,024 | u64, eight magnitude bytes, element 0 in the low byte | IQ2_S |
 | `kIq3xxsGrid` | 256 | u32, four magnitude bytes, element 0 in the low byte | IQ3_XXS |
 | `kIq3sGrid` | 512 | u32, four magnitude bytes, element 0 in the low byte | IQ3_S |

@@ -35,15 +35,25 @@ std::vector<uint8_t> random_matrix(Type t, int rows, int cols, uint32_t seed) {
     for (uint8_t& b : m)
         b = static_cast<uint8_t>(rng());
     const size_t block = info.block_bytes;
+    // IQ1_M's F16 scale is the top nibbles of four u16 words @48: set below
     const std::vector<size_t> scales = t == Type::Q6_K                      ? std::vector<size_t>{208}
                                        : t == Type::Q4_K || t == Type::Q5_K ? std::vector<size_t>{0, 2}
+                                       : t == Type::IQ1_M                   ? std::vector<size_t>{}
                                                                             : std::vector<size_t>{0};
     std::uniform_real_distribution<float> scale(0.001f, 0.02f);
-    for (size_t b = 0; b < m.size() / block; ++b)
+    for (size_t b = 0; b < m.size() / block; ++b) {
         for (const size_t at : scales) {
             const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
             std::memcpy(m.data() + b * block + at, &h, 2);
         }
+        if (t == Type::IQ1_M) {
+            const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
+            for (int k = 0; k < 4; ++k) {
+                uint8_t& top = m[b * block + 49 + 2 * static_cast<size_t>(k)];
+                top = static_cast<uint8_t>((top & 0xf) | (h >> 4 * k & 0xf) << 4);
+            }
+        }
+    }
     return m;
 }
 
@@ -560,13 +570,16 @@ int main() {
             check_experts(t, 640, 2560, false, 37, 300u);  // gate and up: the columns' inputs
         for (const Type t : {Type::IQ4_NL, Type::Q2_0})
             check_experts(t, 2560, 640, true, 23, 400u);  // down: each route's h
-        // Qwen4-35B-A3B's experts (rows 512, width 2,048) in the formats of its unsloth files; at 1, 5 and 19 columns
-        // the buckets hold about 1, 5 and 19 routes (the popular expert twice that): passes of one to four n-tiles
-        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S, Type::IQ3_XXS})
+        // Qwen4-35B-A3B's experts (rows 512, width 2,048) in the formats of its unsloth and ISTA files; at 1, 5 and 19
+        // columns the buckets hold about 1, 5 and 19 routes (the popular expert twice that): passes of one to four
+        // n-tiles
+        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S, Type::IQ3_XXS,
+                             Type::IQ2_S, Type::IQ2_XS, Type::IQ2_XXS, Type::IQ1_M})
             for (const int columns : {37, 1, 5, 19})
                 for (const bool every : {false, true})
                     check_experts(t, 512, 2048, false, columns, 310u, every);
-        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S})
+        for (const Type t : {Type::Q8_0, Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS, Type::IQ3_S, Type::IQ3_XXS,
+                             Type::IQ2_S, Type::IQ2_XS, Type::IQ2_XXS, Type::IQ1_M})
             for (const int columns : {23, 1, 5, 19})
                 for (const bool every : {false, true})
                     check_experts(t, 2048, 512, true, columns, 410u, every);

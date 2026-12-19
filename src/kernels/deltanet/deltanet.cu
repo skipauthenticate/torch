@@ -332,6 +332,8 @@ __global__ void __launch_bounds__(kHeadDim)
             out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
         }
     }
+    if (state_out == nullptr)  // the caller replays the kept columns instead (Model::commit)
+        return;
     float* s_out = state_out + int64_t{h} * kHeadDim * kHeadDim;
 #pragma unroll
     for (int i = 0; i < kHeadDim; ++i)

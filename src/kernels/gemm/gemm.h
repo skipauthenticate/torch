@@ -129,8 +129,8 @@ void expert_h_columns(const float* g, const float* u, const ExpertBuckets& b, in
 bool expert_swiglu_columns(Type type, const uint8_t* const* gate, const uint8_t* const* up, const ExpertBuckets& b,
                            int rows, int cols, const Q8Columns& x, const Q8Columns& out, cudaStream_t stream);
 
-// True for the formats gemm_q8_experts multiplies: IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K and
-// Q8_0.
+// True for the formats gemm_q8_experts multiplies: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL,
+// Q2_0, Q4_K, Q5_K, Q6_K and Q8_0.
 bool gemm_q8_experts_supports(Type type);
 
 // For each listed expert e (W_e = table[e], rows x cols of `type`) and each of its slots s: y[o * rows + r] = W_e[r] .

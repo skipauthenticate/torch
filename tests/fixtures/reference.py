@@ -1,4 +1,4 @@
-"""Reference quantization and dequantization of the 13 tensor formats, in numpy, written from docs/formats.md.
+"""Reference quantization and dequantization of the 16 tensor formats, in numpy, written from docs/formats.md.
 
 dequantize(raw, type) decodes whole tensors at once with array operations; the field decoders (iq2s_fields and so
 on) return a format's scales, indices and signs before the codebook lookup. quantize(x, type) writes the five formats
@@ -14,15 +14,17 @@ from pathlib import Path
 
 import numpy as np
 
-# Tensor type ids of the 13 formats and (elements, bytes) per block.
-F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0 = (
-    0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42)  # fmt: skip
+# Tensor type ids of the 16 formats and (elements, bytes) per block.
+F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, BF16, Q2_0 = (
+    0, 1, 8, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 30, 42)  # fmt: skip
 BLOCK = {
     F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q8_0: (32, 34), Q2_0: (64, 18), IQ4_NL: (32, 18), IQ4_XS: (256, 136),
     Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ2_S: (256, 82), IQ3_XXS: (256, 98), IQ3_S: (256, 110),
+    IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ1_M: (256, 56),
 }  # fmt: skip
 NAMES = {F32: "F32", F16: "F16", Q8_0: "Q8_0", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K", IQ3_XXS: "IQ3_XXS",
-         IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0"}  # fmt: skip
+         IQ4_NL: "IQ4_NL", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S", IQ4_XS: "IQ4_XS", BF16: "BF16", Q2_0: "Q2_0",
+         IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ1_M: "IQ1_M"}  # fmt: skip
 
 CODEBOOKS_H = Path(__file__).resolve().parents[2] / "src" / "formats" / "codebooks.h"
 
@@ -102,14 +104,52 @@ def iq2s_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return scale, index, bits(b[:, 34:66])
 
 
+def even_signs(signs7: np.ndarray) -> np.ndarray:
+    """Seven stored sign bits [...] as eight [..., 8]: the eighth makes the number of negative signs even."""
+    signs7 = signs7.astype(np.uint8)
+    return bits(signs7 | (np.bitwise_count(signs7) & 1) << 7)
+
+
+def iq2xxs_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """IQ2_XXS: per group of eight [blocks, 32], its scale, its 8-bit grid index and its signs [.., 8]."""
+    b = blocks(raw, IQ2_XXS)
+    sub = b[:, 2:66].reshape(-1, 8, 8)  # per 32 elements: four grid indices, then a u32 of signs and scale
+    aux = np.ascontiguousarray(sub[:, :, 4:8]).view("<u4").reshape(-1, 8).astype(np.int64)
+    scale = f16(b, 0) * (np.float32(0.5) + (aux >> 28).astype(np.float32)) * np.float32(0.25)
+    signs7 = (aux[:, :, None] >> 7 * np.arange(4) & 127).reshape(-1, 32)
+    return np.repeat(scale, 4, axis=1), sub[:, :, 0:4].reshape(-1, 32), even_signs(signs7)
+
+
+def iq2xs_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """IQ2_XS: per group of eight [blocks, 32], its scale, its 9-bit grid index and its signs [.., 8]."""
+    b = blocks(raw, IQ2_XS)
+    g = np.arange(32)
+    s = b[:, 66 + g // 4].astype(np.int32) >> 4 * (g % 4 // 2) & 15
+    scale = f16(b, 0) * (np.float32(0.5) + s.astype(np.float32)) * np.float32(0.25)
+    q = np.ascontiguousarray(b[:, 2:66]).view("<u2").astype(np.int32)
+    return scale, q & 511, even_signs(q >> 9)
+
+
+def iq1m_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """IQ1_M: per group of eight [blocks, 32], its scale, its 11-bit grid index and its offset (+-1/8)."""
+    b = blocks(raw, IQ1_M)
+    sc = np.ascontiguousarray(b[:, 48:56]).view("<u2").astype(np.int32)  # [blocks, 4]
+    d_bits = sc[:, 0] >> 12 | (sc[:, 1] >> 8 & 0xF0) | (sc[:, 2] >> 4 & 0xF00) | (sc[:, 3] & 0xF000)
+    d = d_bits.astype("<u2").view("<f2").astype(np.float32)[:, None]
+    g = np.arange(32)
+    s = sc[:, g // 8] >> 6 * (g // 4 % 2) + 3 * (g % 4 // 2) & 7
+    h = b[:, 32 + g // 2].astype(np.int32) >> 4 * (g % 2)
+    index = b[:, 0:32].astype(np.int32) | (h & 7) << 8
+    return d * (2 * s + 1).astype(np.float32), index, np.where(h & 8, np.float32(-0.125), np.float32(0.125))
+
+
 def iq3xxs_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """IQ3_XXS: per group of eight [blocks, 32], its scale, its two 8-bit grid indices [.., 2] and its signs [.., 8]."""
     b = blocks(raw, IQ3_XXS)
     aux = np.ascontiguousarray(b[:, 66:98]).view("<u4").astype(np.int64)  # [blocks, 8], one per 32 elements
     scale = f16(b, 0) * (np.float32(0.5) + (aux >> 28).astype(np.float32)) * np.float32(0.5)
-    signs7 = (aux[:, :, None] >> 7 * np.arange(4) & 127).reshape(-1, 32).astype(np.uint8)
-    parity = np.bitwise_count(signs7) & 1  # the eighth sign makes the number of negative signs even
-    return np.repeat(scale, 4, axis=1), b[:, 2:66].reshape(-1, 32, 2), bits(signs7 | parity << 7)
+    signs7 = (aux[:, :, None] >> 7 * np.arange(4) & 127).reshape(-1, 32)
+    return np.repeat(scale, 4, axis=1), b[:, 2:66].reshape(-1, 32, 2), even_signs(signs7)
 
 
 def iq3s_fields(raw) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -169,6 +209,16 @@ def dequantize(raw, qtype: int) -> np.ndarray:
         high = b[:, 128 + 32 * n + l].astype(np.int32) >> 2 * k & 3
         scale = b[:, 192 + 8 * n + 2 * k + l // 16].view(np.int8).astype(np.float32)
         out = f16(b, 208) * scale * ((low | high << 4) - 32).astype(np.float32)
+    elif qtype == IQ2_XXS:
+        scale, index, signs = iq2xxs_fields(raw)
+        out = grid_values(scale, codebook("kIq2xxsGrid")[index], signs)
+    elif qtype == IQ2_XS:
+        scale, index, signs = iq2xs_fields(raw)
+        out = grid_values(scale, codebook("kIq2xsGrid")[index], signs)
+    elif qtype == IQ1_M:
+        scale, index, delta = iq1m_fields(raw)
+        values = codebook("kIq1sGrid")[index].view(np.int8).astype(np.float32) + delta[..., None]
+        out = (scale[..., None] * values).reshape(scale.shape[0], -1)
     elif qtype == IQ2_S:
         scale, index, signs = iq2s_fields(raw)
         out = grid_values(scale, codebook("kIq2sGrid")[index], signs)
@@ -179,7 +229,7 @@ def dequantize(raw, qtype: int) -> np.ndarray:
         scale, index, signs = iq3s_fields(raw)
         out = grid_values(scale, codebook("kIq3sGrid")[index].reshape(-1, 32, 8), signs)
     else:
-        raise ValueError(f"type {qtype} is not one of the 13 formats")
+        raise ValueError(f"type {qtype} is not one of the 16 formats")
     return out.reshape(-1)
 
 

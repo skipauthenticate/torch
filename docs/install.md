@@ -10,6 +10,7 @@ scripts/install.sh --check                    # the system checks only
 scripts/install.sh                            # prints the model licenses and asks you to accept them
 scripts/install.sh --quant UD-IQ3_XXS         # Qwen3.8-Flash-Next's other supported file (model-files.md)
 scripts/install.sh --quant Qwen4-UD-Q6_K_XL   # Qwen4-35B-A3B instead (model-files.md)
+scripts/install.sh --quant Qwen4-IQ3_XXS      # Qwen4-35B-A3B's smaller GSQ-RCO file (model-files.md)
 ~/.local/bin/torch-server --context 16384     # then http://127.0.0.1:8080/v1 (docs/server.md)
 ```
 
@@ -23,7 +24,7 @@ Without `--quant`, the installer uses the model file it installed last (it write
 1. **Checks** JetPack 7 (`nvidia-jetpack` 7.x), a Jetson AGX Orin (tegra234, sm_87), CUDA 13.x (`CUDACXX`, `nvcc`
    on the path or `/usr/local/cuda`), 64 GB of memory, cmake 3.24 or later, ninja, a C++20 compiler, Python 3.12 with
    `venv`, curl and sha256sum. When something is missing it prints the one `sudo apt-get install` line to run.
-2. **Licenses**: prints the model repositories' licenses and links (for Qwen4-35B-A3B one repository, Apache-2.0) and
+2. **Licenses**: prints the model repositories' licenses and links (for a Qwen4-35B-A3B file one repository, Apache-2.0) and
    needs `--accept-model-licenses` or a typed `yes` before anything is downloaded. This project's code is MIT; the model
    files are not part of it (NOTICE).
 3. **build**: CMake Release into `PREFIX/share/torch/build` (`nice`, 4 jobs; `--jobs N`), then installs
@@ -32,12 +33,13 @@ Without `--quant`, the installer uses the model file it installed last (it write
    --require-hashes`), the `torch_server` package in `PREFIX/share/torch/server`, the shipped calibration in
    `PREFIX/share/torch/calibration` (the placement and draft vocabulary the server uses by default,
    [calibration/](../calibration/), one folder per model file) and the launcher `PREFIX/bin/torch-server`, which
-   passes the installed library, model and draft file, and for Qwen4-UD-Q6_K_XL its vision encoder (`--vision`). The
+   passes the installed library, model and draft file, and for a Qwen4-35B-A3B file its vision encoder (`--vision`). The
    models step writes the launcher again, so it always names the model file installed last.
 5. **models**: the shards of the model `--quant` names (IQ3_S, the default: 2 shards; UD-IQ3_XXS: 4; Qwen4-UD-Q6_K_XL:
    2, its vision encoder `mmproj-BF16.gguf`, 0.9 GB, from the repository's root, and its draft layer
-   `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from `MTP/` at its own revision) in `--models
-   DIR` (default `PREFIX/share/torch/models`). A shard already there is verified in place; a missing one is
+   `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from `MTP/` at its own revision; Qwen4-IQ3_XXS: 2, shard 2 from the
+   repository's `ngram/` folder, its vision encoder `mmproj-Qwen4-35B-A3B-BF16.gguf` from the root, and the same draft
+   layer file from UD-Q6_K_XL's repository) in `--models DIR` (default `PREFIX/share/torch/models`). A shard already there is verified in place; a missing one is
    downloaded from the repository and revision [model-files.md](model-files.md) gives for it with `curl --fail
    --location --continue-at -` into `NAME.part`, which a later run resumes. Before the first download, one check
    makes sure the disk has room for every missing shard (less what their `.part` files hold). A `.part` that is
@@ -47,16 +49,16 @@ Without `--quant`, the installer uses the model file it installed last (it write
    checked file's hash, size and time, and the server never hashes the 83.6 GB again. `HF_TOKEN`, when set, goes to
    Hugging Face as a bearer token through a file descriptor; it is never printed or put on a command line.
    `HF_ENDPOINT`, when set, replaces `https://huggingface.co` for the shards (a mirror).
-6. **draft**: for Qwen4-UD-Q6_K_XL nothing: its draft layer is the file the models step downloaded, Qwen's updated
-   multi-token-prediction block, which the launcher passes as `--draft`. For the Qwen3.8 files it builds the draft-layer file on this machine with
+6. **draft**: for the Qwen4-35B-A3B files nothing: their draft layer is the file the models step downloaded, Qwen's
+   updated multi-token-prediction block, which the launcher passes as `--draft`. For the Qwen3.8 files it builds the draft-layer file on this machine with
    `tools/make_draft.py` (numpy pinned with hashes in `scripts/draft-requirements.txt`, its own environment in
    `PREFIX/share/torch/draft-venv`): it reads the 31 `mtp.*` tensors of `Qwen/Qwen3.8-Flash-Next` by range requests
    (5.2 GB), checks that BF16 intermediate's sha256 before quantizing, writes `PREFIX/share/torch/draft/draft-iq4.gguf`,
    checks its sha256 and deletes the intermediate. The file is never uploaded. A different final sha256 (another
    machine's floating point) is a warning, not a failure: the draft layer changes speed, never output.
 7. **smoke**: 16 greedy tokens of a fixed prompt must equal the ids recorded in the script for that model. It prints
-   the model file it ran, and `PREFIX/share/torch/smoke.log` starts with it. For Qwen4-UD-Q6_K_XL a second prompt
-   asks about a test image (`tests/model/images/chart.ppm.gz`) through the vision encoder, against its own ids.
+   the model file it ran, and `PREFIX/share/torch/smoke.log` starts with it. For the Qwen4-35B-A3B files a second
+   prompt asks about a test image (`tests/model/images/chart.ppm.gz`) through the vision encoder, against its own ids.
 
 `--steps build,server,models,draft,smoke` runs some of these; `--wrap CMD` runs the build and the smoke test through
 CMD (a shared machine's GPU lock).
@@ -65,8 +67,12 @@ CMD (a shared machine's GPU lock).
 
 About 92 GB at the peak for a Qwen3.8-Flash-Next file: 83.6 GB of shards, 6.7 GB while the draft layer is built
 (5.2 GB of it freed after), and about 2 GB of build files. Qwen4-UD-Q6_K_XL needs 52.2 GB of shards and 0.9 GB
-for its vision encoder, and no draft build. The script checks free space for all the missing shards before the first download, and
-before the draft build.
+for its vision encoder, and no draft build. Qwen4-IQ3_XXS needs 37.3 GB of shards, 0.9 GB for its vision encoder and
+2.0 GB for the draft layer: 40.2 GB. Its shard 2 is UD-Q6_K_XL's, byte for byte: with UD-Q6_K_XL installed, a hard
+link in the same folder (`ln Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`) is verified instead of downloading 21.8 GB again, and the draft
+file is already there. The script checks free space for all the missing shards before the first download, and before
+the draft build.
 
 ## Prerequisites
 
@@ -99,6 +105,11 @@ home and an empty prefix:
 - Both shards downloaded for real into an empty folder: 83.6 GB in 27 minutes with the hashing (1,620 s), both
   matching `scripts/models.sha256`.
 - `torch-server` from the prefix answered a chat request with speculative decoding on.
+
+`--quant Qwen4-IQ3_XXS` on the same board, 2026-12-18, into an empty prefix: `--check`, the build, the server's
+environment, both shards and the draft file verified in place (links to the board's copies), the vision encoder
+downloaded and verified, then the draft and smoke steps (the recorded ids, with and without the image). The
+repository's headers gave the pinned sizes and sha256s of its three files, shard 2's `ngram/` path included.
 
 On a shared board the smoke test can find too little memory when another job has just released the GPU (the engine
 says so in `smoke.log`); `--steps smoke` runs it again. Not verified on a newly flashed board.

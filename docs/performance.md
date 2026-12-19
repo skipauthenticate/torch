@@ -269,6 +269,7 @@ output head once, 8 routed experts per layer; the indexer, the token embedding a
 | UD-Q8_K_XL (BF16 attention, DeltaNet, shared experts and mixer up rows; Q8_0 experts) | 37.7 GiB | 4.01 GB | 1.07 GB | 5.08 GB |
 | UD-Q6_K_XL (Q8_0 dense; Q6_K experts) | 28.3 GiB | 2.53 GB | 0.83 GB | 3.36 GB |
 | UD-Q4_K_XL, not run | 23.0 GiB | 2.41 GB | 0.67 GB | 3.08 GB |
+| GSQ-RCO IQ3_XXS (IQ1_M to IQ3_S experts; K-quant attention and DeltaNet, a Q6_K head) | 14.5 GiB | 1.89 GB | 0.38 GB | 2.27 GB |
 
 All 10,240 experts of either file stay resident, so nothing is read from the SSD but the n-gram rows. Measured on the
 Orin on 2026-12-04 with Torch 0.6.0 and `bench/run_workloads.py` (the 1,455-1,529-token benchmark prompts, 256 greedy
@@ -327,6 +328,35 @@ mixer's 4 inject rows running in one launch per chunk instead of one per 8 colum
 0.9 s is the n-gram rows: the read pool's buffer search made their reads take 1.2 s instead of 0.3 s, and the second
 layer waited for them. The rest is the short-row kernel taking the experts' Q6_K down projections, and the mixers'
 down and inject rows sharing one quantized input.
+
+### The GSQ-RCO IQ3_XXS file
+
+ISTA DASLab's file ([model-files.md](model-files.md#the-gsq-rco-iq3_xxs-file)) against UD-Q6_K_XL with the README's
+command (the nine prompts of `bench/speed/`, two runs, each file with its own shipped 40,960-row vocabulary), one
+build, one session on the Orin on 2026-12-18. Medians in tok/s, tokens per window in parentheses; the `--fast-prefill`
+column from the same prompts with one generated token:
+
+| File, draft layer | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| UD-Q6_K_XL, `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 73.4 (2.97) | 69.7 (2.38) | 395.7 (42.5) | 1,078 | 1,105 |
+| GSQ-RCO IQ3_XXS, `mtp-Qwen4-35B-A3B-Q8_0.gguf` | 78.4 (2.74) | 70.7 (2.22) | 225.6 (15.9) | 812 | 842 |
+| GSQ-RCO IQ3_XXS, its own `blk.40` (Q4_K) | 77.2 (2.70) | 71.2 (2.24) | 224.1 (15.9) | 786 | 815 |
+
+Both draft layers gave the same tokens; the installer passes the Q8_0 file. On review-1 (`TORCH_DECODE_STAGES=1`):
+
+- **Decoding** gains less than the bytes would give (2.27 GB a token against 3.36): one token at a time, a window
+  takes 21.8 ms of GPU time against 24.3. The dense matrices take 6.7 ms against 9.2; the routed and shared experts
+  5.5 ms against 6.4 for 0.38 GB against 0.83, since decoding the IQ grids costs more than reading the bytes.
+- **The output head** is Q6_K, which the bounded search for the highest score does not take (it reads 286 MB of the
+  Q8_0 head's 540): every window reads all 417 MB. 2.55 ms a window against 1.68 one token at a time, 3.0 ms of a
+  31.6 ms speculative window against 1.8 of 37.0.
+- **Prompts** take 5.1 s against 3.8 s: the prompt kernels of the IQ formats and the K-quants are slower than those of
+  Q8_0 and Q6_K.
+- **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
+  107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
+- **Fused expert launches** (`moe_gate_up` and `moe_down` taking the IQ formats) were tried and dropped. Their experts
+  took as long at one column (5.5 ms a window), 0.1 ms less at three, and 0.3 to 2.2 ms more at two, four, five and
+  six; a speculative run decoded 65.7 tok/s against 67.2 with the window kernels.
 
 ### Images
 
@@ -1210,6 +1240,98 @@ prompt took 1.7 s instead of 33.4 s.
 Qwen3.8-Flash-Next IQ3_S drafts from its 81,920-row list. On the repository's 1.5K-token prompts, against 0.8.15 with
 `--prefill 4096` and the full head, code review went from 35.1 to 38.9 and prose from 38.6 to 41.6, with the same
 tokens. Repetition, best of two alternating runs of each version, was 0.0% to 0.9% faster per prompt.
+
+### Cheaper speculative windows
+
+Four changes shorten a speculative window on Qwen4-35B-A3B. None of them changes a token.
+
+**The draft head.** The draft layer scores the 40,960 rows of the shipped vocabulary in Q8_0, 89 MB a draft step.
+At load Torch now re-lays these rows, in the same bytes, into the four high bits of every weight, the four low bits
+and the block scales. A draft step then finds its winner as the quiet greedy head does (see "Find the highest score
+with fewer weight reads"): bounds from the high bits for every row, then full scores for the rows that can still win.
+The winner is the same row with the same score. The probability that the window policy reads comes from the full
+scores of the rows that could win and, for the others, from their high bits with the low bits at their mean. The
+policy can then verify a different number of drafts, but every token is still the main model's. The head of a draft
+step went from 524-534 to 334 us.
+
+**The sampler.** With top_k at most 64 (an agent's top_k 20), the softmax pass also counts how far below the highest
+value each scaled logit is, in eighths. The top-k values lie in the first bins that hold top_k values, and a value two
+bins below the top-k-th is at least an eighth below every top-k value, so its probability is strictly smaller. When
+those bins hold at most 1,024 values, the kernel ranks them alone and draws as before, from the same probabilities in
+the same order. It skips the selection over the whole vocabulary and the write of the full probability array. 24,192
+cases (108,864 draws) give the same hash as 0.8.16's sampler. Time a window, top_k 20, top_p 0.95, temperature 0.6:
+
+| Columns | 1 | 2 | 4 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.8.16, us | 425 | 434 | 490 | 654 | 783 |
+| Now, us | 248 | 243 | 305 | 355 | 374 |
+
+**The PLE rows.** A window's graph now runs in two parts. The first part runs layer 0. Meanwhile the host reads the
+window's PLE rows from the SSD (16 direct reads a column). The second part copies them and runs layers 1 to 39.
+Before, the host read the rows before it launched the window. This saves about 0.8 ms a window.
+
+**The recurrent state.** A window of several columns no longer writes the 30 recurrent states (60 MB). Once the main
+model has accepted n tokens, Torch replays the n kept columns from the window's saved inputs, with the same kernel and
+arithmetic as the replay of a cut window before, so the state is the same bit for bit. The replay runs on a second
+stream of lower priority, beside the draft layer's passes, which read none of the state. The next window, prompt
+chunk, rewind and saved prefix wait for it. Before, a window wrote its states, and a cut window replayed its kept
+columns before the drafting started. This saves about 0.3 ms a window. A whole window that nobody accepts, such as the
+few prompt tokens the server feeds after the stable part of a prompt, is replayed before the next window instead.
+
+I compared this change with 0.8.16 on the Jetson AGX Orin at MAXN on 2026-12-18, with each build run twice in
+alternating order during one production stop. The README race used `bench/speed_table.py`'s command (a warm-up, then
+nine prompts of 256 greedy tokens each with the draft file and the 40,960-row head). The table gives each run's
+median in generated tokens per second:
+
+| Build | Code review | Prose | Repetition |
+| --- | ---: | ---: | ---: |
+| 0.8.16 | 73.09, 73.69 | 70.03, 69.95 | 395.66, 395.90 |
+| This change | 76.77, 76.55 | 72.30, 71.58 | 401.03, 402.07 |
+
+Taken as the mean over the three prompts of each kind, the change was +4.0% on code review, +3.7% on prose and
++1.3% on repetition. A code review window (review-1) went from 40.0-42.1 ms to 38.4 ms. All four runs generated the
+same tokens. In the same stop:
+
+1. One token at a time: 43.7-44.5 tok/s became 44.3-45.1, with the same tokens.
+2. Prompt times stayed within 0.02 s of 0.8.16's, both by default and with `--fast-prefill`.
+3. Four slots decoding together (`tests/model/batch_test speed`, the race prompts, 256 tokens each): 102.0 tok/s for
+   0.8.16 and 102.1 for this change. In three alternating rounds in a later stop, 0.8.16 gave 101.5, 101.4 and 100.8,
+   and this change gave 102.6, 103.3 and 103.2 (+1.8%). Its passes took 9,133-9,193 ms of the 1,024 tokens' windows
+   against 9,484-9,555.
+
+An earlier stop with profiling showed where a code review window's time went. Drafting took 5.5 ms with 0.8.16 and
+4.8 ms with this change. Verification took 34.7 ms and 33.4 ms.
+
+Sampled thinking text (the conv fixture with thinking on, temperature 0.6, top_p 0.95, top_k 20, 1,000 tokens, seeds
+1 and 2, through a loopback server with production's flags), two alternating runs of each in one stop, decode tok/s.
+The last three rows are one build with the changes switched by environment variables that the final code does not
+have:
+
+| Build | Seed 1 | Seed 2 |
+| --- | ---: | ---: |
+| 0.8.16 | 62.49, 62.51 | 69.18, 69.10 |
+| All four changes | 65.36, 64.90 (+4.2%) | 72.28, 71.89 (+4.3%) |
+| Without the recurrent state change | 64.57, 64.84 (+3.5%) | 71.73, 71.88 (+3.9%) |
+| Replaying cut windows only, beside the drafting | 64.88, 64.83 (+3.8%) | 71.86, 72.03 (+4.1%) |
+
+Every run generated the same tokens per seed.
+
+At long context, through the same server, I ran one sampled request of 512 tokens for each build, with seed 1:
+
+| Prompt | 0.8.16 | This change | Prompt time, both |
+| --- | ---: | ---: | ---: |
+| 32,837 tokens | 57.96 tok/s | 59.40 tok/s (+2.5%) | 33.7 s |
+| 131,141 tokens | 52.20 tok/s | 55.08 tok/s (+5.5%) | 146.1 s |
+
+Each pair generated the same tokens.
+
+Qwen3.8-Flash-Next IQ3_S through the server, one round of its race prompts each, generated the same tokens. Decoding
+went from 39.67 to 40.25 tok/s on code review, from 36.45 to 37.23 on prose and from 130.50 to 138.46 on repetition.
+The second server had 983 more resident experts, so part of this can be residency.
+
+The logits of review-1 (UD-Q6_K_XL) and of the Qwen3.8 IQ3_S check have the same hashes as 0.8.16's. The parity
+tests, `copy_window_test` on both models, `torch_engine_test`, the board gates (four requests with a picture, 14 of 14
+equal to one at a time) and `batch_test` requests, windows and block pass.
 
 ### Several requests at once
 
