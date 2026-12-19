@@ -22,8 +22,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - JSON answers: `/v1/chat/completions` takes `response_format` `json_object` and `json_schema`, and the answer's
   content is then JSON of that schema unless `max_tokens` cuts it. Before each token the server works out the tokens
   that can continue the JSON with llguidance (a new server dependency, pinned with hashes), and the engine draws only
-  from those, one token at a time. With tools the answer is tool calls when the model's own first token starts one,
-  else the JSON. With thinking on, the JSON follows the model's reasoning. See
+  from those, one token at a time. With tools the answer is tool calls when the model starts one (text it writes
+  first is not returned), else the JSON. With thinking on, the JSON follows the model's reasoning. See
   [docs/server.md](docs/server.md#json-answers).
 - C API ABI 8: `torch_engine_params.allowed`, a callback that gives the tokens a request may draw next, told the token
   the request would draw without them. The library still takes the struct sizes of ABI 1 to 7, and requests without

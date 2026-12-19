@@ -248,18 +248,22 @@ class Worker(threading.Thread):
     def generate(self, job, on_tokens, on_progress):
         """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
         or with thinking on after its </think>, in a second call that reads the reasoning in again with the start. A
-        JSON answer (job.constraint) is the last call's, one token at a time from the tokens its grammar allows."""
+        JSON answer (job.constraint) is the last call's, one token at a time from the tokens its grammar allows; the
+        tokens it holds back (with tools, before a call) are not shown."""
         last, answer, allowed = job.params, on_tokens, None
         if job.constraint:
             last, allowed = job.params | {"speculative": False, "long_copy": False}, job.constraint.allowed
 
             def answer(tokens):
+                shown = []
                 for t in tokens:
                     if not job.constraint.consume(t):
                         raise RuntimeError(f"the engine drew token {t}, which the answer's grammar does not allow")
-                return on_tokens(tokens)
+                    if not job.constraint.held:
+                        shown.append(t)
+                return on_tokens(shown) if shown else job.gone
         if job.force is None:
-            return self.engine.generate(job.ids, job.stable, last, answer, on_progress, allowed)
+            return self.reply(job, job.ids, last, answer, on_progress, allowed)
         left = job.params["max_tokens"] - len(job.force)
         if not job.thinking:
             if left < 1:
@@ -282,17 +286,31 @@ class Worker(threading.Thread):
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call
             return status, stats, raised
         on_tokens(job.force)
-        status, after, raised = self.engine.generate(job.ids + thought + job.force, job.stable,
-                                                     last | {"max_tokens": left}, answer, on_progress, allowed)
-        # one request's stats: the first call's prompt; reading the reasoning in again counts as decode time
-        windows = sum(s.generated_tokens / s.tokens_per_window for s in (stats, after) if s.tokens_per_window > 0)
-        generated = stats.generated_tokens + after.generated_tokens
-        after.tokens_per_window = generated / windows if windows else 0
-        after.generated_tokens = generated + len(job.force)
-        after.decode_seconds += stats.decode_seconds + after.prompt_seconds
-        for k in ("prompt_tokens", "cached_tokens", "prompt_seconds", "restored_tier", "restore_seconds"):
-            setattr(after, k, getattr(stats, k))
-        return status, after, raised
+        status, after, raised = self.reply(job, job.ids + thought + job.force, last | {"max_tokens": left}, answer,
+                                           on_progress, allowed)
+        return status, _joined(stats, after, len(job.force)), raised
+
+    def reply(self, job, ids, params, on_tokens, on_progress, allowed):
+        """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
+        generated again from its beginning, as the JSON."""
+        status, stats, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        if status != E.OK or raised or job.gone or not (job.constraint and job.constraint.again()):
+            return status, stats, raised
+        status, after, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        return status, _joined(stats, after), raised
+
+
+def _joined(first, after, written=0):
+    """One request's stats from two engine calls: the first call's prompt; reading tokens in again counts as decode
+    time. written: tokens the server wrote between the calls."""
+    windows = sum(s.generated_tokens / s.tokens_per_window for s in (first, after) if s.tokens_per_window > 0)
+    generated = first.generated_tokens + after.generated_tokens
+    after.tokens_per_window = generated / windows if windows else 0
+    after.generated_tokens = generated + written
+    after.decode_seconds += first.decode_seconds + after.prompt_seconds
+    for k in ("prompt_tokens", "cached_tokens", "prompt_seconds", "restored_tier", "restore_seconds"):
+        setattr(after, k, getattr(first, k))
+    return after
 
 
 class Server(ThreadingHTTPServer):

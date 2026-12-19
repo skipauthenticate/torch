@@ -22,9 +22,11 @@
                                                    seeded, thinking off (on: low effort, six of them); five seeded ones
                                                    streamed and, off, through the official client's parse() too (on:
                                                    one streamed), all equal; every answer parses and validates; with
-                                                   tools, greedy and seeded, calls exactly when the model's own first
-                                                   token is <tool_call> (thinking on: the weather prompt), and the
-                                                   sentiment prompt's JSON (needs `openai`)
+                                                   tools, greedy and seeded, nine prompts: the five that need a tool
+                                                   get its call, the four that do not the JSON; thinking off, exactly
+                                                   the calls of the same request without response_format, or none
+                                                   (needs `openai`)
+  board_gates.py URL json-tools [on]               only the tools part of json
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
 """
 import http.client
@@ -341,6 +343,17 @@ TOOLS = [
             "pattern": {"type": "string"}, "paths": {"type": "array", "items": {"type": "string"}},
             "case_sensitive": {"type": "boolean"}}, "required": ["pattern"]}}},
 ]
+TOOLS_JSON = [  # with response_format (json_gate): (prompt, the tool it needs, or None)
+    ("What's the weather in Paris for the next 2 days?", "get_weather"),
+    ("What will the weather be in Paris over the next 3 days, in celsius?", "get_weather"),
+    ("Compare the current weather in Paris and in Tokyo.", "get_weather"),
+    ("Use the calculator: what is 17.5% of 2,340, to 2 decimal places?", "calculator"),
+    ("Find the files under docs/ and src/ that mention 'invoice', ignoring case.", "search_files"),
+    ("Classify the sentiment: 'I love this keyboard, best purchase this year.'", None),
+    ("Say hello in French, nothing else.", None),
+    ("What is the capital of Japan?", None),
+    ("Write a haiku about autumn leaves.", None),
+]
 TOOL_PROMPTS = [  # (name, prompt, calls expected)
     ("single", "What will the weather be in Paris over the next 3 days, in celsius?", 1),
     ("parallel", "Compare the current weather in Paris and in Tokyo.", 2),
@@ -427,7 +440,7 @@ def tool_gate(url):
     sys.exit(1 if bad else 0)
 
 
-def json_gate(url, thinking):
+def json_gate(url, thinking, schemas=True):
     import datetime
     import uuid
     from typing import Literal, Optional, Union
@@ -460,6 +473,9 @@ def json_gate(url, thinking):
     class Sentiment(BaseModel):
         label: Literal["positive", "negative", "neutral"]
         confidence: float = Field(ge=0, le=1)
+
+    class Reply(BaseModel):  # the answer with tools, when it is not a call
+        answer: str
 
     class Book(BaseModel):
         title: str
@@ -526,7 +542,7 @@ def json_gate(url, thinking):
     limit = 6144 if thinking else 1024
     bad, speeds = 0, []
     checked = (Person, Order, Quote, Translation, Tree)  # also streamed, and (thinking off) through parse()
-    for model, prompt in cases:
+    for model, prompt in cases if schemas else ():
         if thinking and model not in checked + (None,):  # the reasoning is the slow part: six schemas
             continue
         name = model.__name__ if model else "json_object"
@@ -562,36 +578,36 @@ def json_gate(url, thinking):
                            f"{r['usage']['completion_tokens']} tokens {t['decode_tokens_per_second']} tok/s")
             if not ok or seed is None:
                 print(f"{name:11} {results[-1]}: {text[:150]!r}" + ("" if ok else f" ({value})"), flush=True)
-    # With tools, greedy and seeded: calls exactly when the model's own first token is <tool_call>. Thinking off, the
-    # same request without response_format, one token long, shows that token; thinking on, the reasoning decides, and
-    # the weather prompt is its call. The sentiment prompt is always the JSON.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
-    from torch_server.chat import TOOL_CALL
-
-    fmt = type_to_response_format_param(Sentiment)
-    for prompt, call in (("What's the weather in Paris for the next 2 days?", "get_weather"),
-                         ("Classify the sentiment: 'I love this keyboard, best purchase this year.'", None)):
+    # With tools, greedy and seeded: a prompt that needs a tool gets its call, one that does not the JSON. Thinking off
+    # (on: when an answer is not of its prompt's kind) the same request without response_format shows the model's own
+    # answer, with any text before its calls; thinking off, the JSON request has exactly its calls, or none.
+    fmt, answers = type_to_response_format_param(Reply), 0
+    for prompt, call in TOOLS_JSON:
         for knobs in ({"temperature": 0}, {"seed": 1}):
             body = {"messages": [{"role": "user", "content": prompt}], "tools": TOOLS, "max_tokens": limit}
             body |= knobs | extra
-            own = None if thinking else post(url, body | {"max_tokens": 1, "torch": {"token_ids": True}})
-            calls = own["torch"]["token_ids"][:1] == [TOOL_CALL] if own else call is not None
             c = post(url, body | {"response_format": fmt})["choices"][0]
+            calls = [(t["function"]["name"], t["function"]["arguments"]) for t in c["message"].get("tool_calls") or []]
             try:
-                if calls:  # only the weather prompt may call, and its call is get_weather
-                    names = [t["function"]["name"] for t in c["message"].get("tool_calls") or []]
-                    ok = c["finish_reason"] == "tool_calls" and names[:1] == [call]
-                else:
-                    ok = c["finish_reason"] == "stop" and Sentiment.model_validate_json(c["message"]["content"])
+                ok = bool(calls) and calls[0][0] == call if call else not calls and c["finish_reason"] == "stop" and \
+                    bool(Reply.model_validate_json(c["message"]["content"]))
             except ValueError:
                 ok = False
+            own = ""
+            if not thinking or not ok:
+                r = post(url, body | {"torch": {"token_ids": True}})
+                p = r["choices"][0]
+                its = [(t["function"]["name"], t["function"]["arguments"])
+                       for t in p["message"].get("tool_calls") or []]
+                ok &= thinking or its == calls
+                own = (f" | without response_format: {p['finish_reason']} {its} first ids "
+                       f"{r['torch']['token_ids'][:3]} {(p['message']['content'] or '')[:80]!r}")
             bad += not ok
-            first = own and f" (own first token {own['torch']['token_ids'][:1]}: " \
-                            f"{own['choices'][0]['message']['content']!r})" or ""
-            print(f"tools+json  {'ok' if ok else 'BAD'} {knobs}{first} {c['finish_reason']}: {c['message']}",
-                  flush=True)
+            answers += 1
+            print(f"tools+json  {'ok' if ok else 'BAD'} {'call' if call else 'no call':7} {knobs} {c['finish_reason']} "
+                  f"{calls or repr((c['message']['content'] or '')[:60])}{own}: {prompt[:50]!r}", flush=True)
     tokens, seconds = sum(n for n, _ in speeds), sum(s for _, s in speeds)
-    print(f"json gate, thinking {'on' if thinking else 'off'}: {len(speeds) + 4} answers, {bad} bad; "
+    print(f"json gate, thinking {'on' if thinking else 'off'}: {len(speeds) + answers} answers, {bad} bad; "
           f"{tokens} tokens in {seconds:.1f} s of decoding")
     sys.exit(1 if bad else 0)
 
@@ -607,5 +623,6 @@ if __name__ == "__main__":
          "session": lambda: session(a[0]), "disconnect": lambda: disconnect(a[0], a[2], a[3]),
          "speed": lambda: speed(a[0], a[2]), "tools": lambda: tool_gate(a[0]),
          "json": lambda: json_gate(a[0], a[2:] == ["on"]),
+         "json-tools": lambda: json_gate(a[0], a[2:] == ["on"], schemas=False),
          "together": lambda: together(a[0], int(a[2]), a[3:] == ["images"]),
          "agents": lambda: agents(a[0], int(a[2])), "agents-dry": lambda: agents_dry(a[0], int(a[2]), a[3] if len(a) > 3 else None)}[a[1]]()

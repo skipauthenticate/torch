@@ -495,9 +495,9 @@ answers, whose grammar (llguidance, in the server) gives the tokens that can con
 other logit to minus infinity and takes the argmax again before the argmax or the sampler reads it, so a mask that
 allows everything draws the unconstrained tokens. The callback also gets the token the request would draw without
 the mask (the argmax, or the sampler's draw over every logit: the random number is a function of the request's seed
-and the position, so drawing again after the mask uses the same one); the server lets a tool call start only when
-that token opens one. Such a request runs one token a window: a draft or a copied passage would need the grammar's
-state after each drafted token. Requests without a mask run the same launches as before.
+and the position, so drawing again after the mask uses the same one); with tools the server follows those tokens
+to tell a call from the JSON. Such a request runs one token a window: a draft or a copied passage would need the
+grammar's state after each drafted token. Requests without a mask run the same launches as before.
 
 ### 14. Measured, not guessed
 

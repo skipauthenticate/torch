@@ -153,15 +153,21 @@ class Answers(unittest.TestCase):
         tool = {"type": "function", "function": {"name": "get_weather", "parameters": {
             "type": "object", "properties": {"city": {"type": "string"}}}}}
         call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
-        brace = T.CHAT.encode("{")[0]
-        for unmasked, only_call in ((TOOL_CALL, True), (brace, False), (T.CHAT.encode("Sure")[0], False)):
+        brace, sure = T.CHAT.encode("{")[0], T.CHAT.encode("Sure")[0]
+        for unmasked in (TOOL_CALL, brace, sure):  # the model's own token decides: a call, the JSON, or held back
             g = Constraint(T.CHAT.tokenizer_file, COLOR, True, calls=True)
             words = g.bytes // 4
             bits = (ctypes.c_uint32 * words)()
-            g.allowed(bits, words, unmasked)  # <tool_call> only when the model would start one: then nothing else
-            allowed = {t for t in (TOOL_CALL, brace) if bits[t // 32] >> t % 32 & 1}
-            self.assertEqual(allowed, {TOOL_CALL} if only_call else {brace}, unmasked)
-            self.assertEqual(sum(bin(w).count("1") for w in bits) == 1, only_call)
+            self.assertFalse(g.allowed(bits, words, unmasked))
+            ones = sum(bin(w).count("1") for w in bits)
+            self.assertEqual(bits[unmasked // 32] >> unmasked % 32 & 1, 1)
+            self.assertEqual((ones == 1, g.calls), (unmasked != brace, unmasked != brace), unmasked)
+        g = Constraint(T.CHAT.tokenizer_file, COLOR, True, calls=True)
+        for _ in range(64):  # a preface of 64 tokens, then no call: stop, and the answer becomes the JSON
+            self.assertFalse(g.allowed(bits, words, sure))
+            g.consume(sure)
+        self.assertTrue(g.allowed(bits, words, sure))
+        self.assertEqual((g.again(), g.calls, g.again()), (True, False, False))
         body = schema(COLOR) | {"tools": [tool]}
         answer(call)  # a call, unconstrained after its first token
         c, _ = self.chat(body)
@@ -171,9 +177,38 @@ class Answers(unittest.TestCase):
         c, _ = self.chat(body)
         self.assertEqual((c["finish_reason"], c["message"]["content"], c["message"].get("tool_calls")),
                          ("stop", '{"color": "red"}', None))
-        answer("Let me check.\n\n" + call)  # text before a call is neither: the JSON comes
+        for preface in ("Let me check the weather.\n\n", "\n\n"):  # a call after a preface: calls, without it
+            for stream in (False, True):
+                ids = answer(preface + call)
+                status, r = self.s.chat(OFF | body | {"stream": stream, "torch": {"token_ids": True}})
+                if stream:
+                    evs, _ = events(r)
+                    deltas = [e["choices"][0] for e in evs if isinstance(e, dict) and e.get("choices")]
+                    self.assertEqual(("".join(d["delta"].get("content") or "" for d in deltas),
+                                      deltas[-1]["finish_reason"]), ("", "tool_calls"))
+                else:
+                    c = r["choices"][0]
+                    self.assertEqual((c["finish_reason"], c["message"]["content"], r["torch"]["token_ids"],
+                                      T.STUB.torch_stub_last_refused()),
+                                     ("tool_calls", None, ids[ids.index(TOOL_CALL):], 0))
+        answer("Red, I think.")  # text and the end, no call: the JSON, from the answer's beginning
+        c, r = self.chat(body | {"torch": {"token_ids": True}})
+        self.assertIn(json.loads(c["message"]["content"])["color"], ("red", "green"))
+        self.assertEqual(T.CHAT.decode(r["torch"]["token_ids"]), c["message"]["content"])
+        answer("word " * 70 + call)  # a call after more than 64 tokens: the JSON
         c, _ = self.chat(body)
         self.assertIn(json.loads(c["message"]["content"])["color"], ("red", "green"))
+        gap = [T.CHAT.content_gap] if T.CHAT.content_gap else []
+        for rest, finish in (("Sure.\n\n" + call, "tool_calls"), ("Red.", "stop")):  # the same after the reasoning
+            answer("Hmm.", END_THINK, *gap, rest)
+            status, r = self.s.chat(body | {"max_tokens": 200})
+            c = r["choices"][0]
+            self.assertEqual((status, c["finish_reason"], c["message"]["reasoning_content"]), (200, finish, "Hmm."))
+            if finish == "stop":
+                self.assertIn(json.loads(c["message"]["content"])["color"], ("red", "green"))
+            else:
+                self.assertEqual((c["message"]["content"], c["message"]["tool_calls"][0]["function"]["name"]),
+                                 (None, "get_weather"))
         answer('{"x": 1}', call)  # a call after the JSON began is not allowed either
         c, _ = self.chat({"response_format": {"type": "json_object"}, "tools": [tool]})
         self.assertEqual((c["finish_reason"], json.loads(c["message"]["content"])["x"]), ("stop", 1))
