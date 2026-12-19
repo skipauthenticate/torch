@@ -10,9 +10,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - Qwen4-35B-A3B GSQ-RCO IQ3_XXS from ISTA DASLab as an install choice: `scripts/install.sh --quant Qwen4-IQ3_XXS`
   (40.2 GB with its vision encoder and UD-Q6_K_XL's draft file). Its routed experts take 1.75 to 3.44 bits per
   weight, a format per layer, so a generated token reads 2.27 GB against UD-Q6_K_XL's 3.36. With the README's command
-  it decodes 78.4 tok/s on code review and 70.7 on prose, against UD-Q6_K_XL's 73.4 and 69.7, but reads prompts at
-  812 tok/s against 1,078 and decodes repetition at 225.6 against 395.7: its answers follow copied passages less
-  often. On the parity prompts its mean KL from UD-Q8_K_XL is 0.0547, against UD-Q6_K_XL's 0.0126.
+  and this release it decodes 79.6 tok/s on code review and 72.7 on prose, against UD-Q6_K_XL's 76.7 and 72.2, but
+  reads prompts at 813 tok/s against 1,080 and decodes repetition at 227.5 against 399.5: its answers follow copied
+  passages less often. On the parity prompts its mean KL from UD-Q8_K_XL is 0.0547, against UD-Q6_K_XL's 0.0126.
 - The IQ2_XXS, IQ2_XS and IQ1_M formats, which the routed experts of ISTA DASLab's GSQ-RCO IQ3_XXS Qwen4-35B-A3B
   use: CPU dequantization, the decode and prompt kernels, and parity tests. The other formats' kernels are unchanged:
   every shipped file's output is the same, bit for bit.
