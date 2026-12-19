@@ -22,7 +22,8 @@
                                                    seeded, thinking off (on: low effort, six of them); five seeded ones
                                                    streamed and, off, through the official client's parse() too (on:
                                                    one streamed), all equal; every answer parses and validates; with
-                                                   tools, greedy and seeded, the weather prompt's call and the
+                                                   tools, greedy and seeded, calls exactly when the model's own first
+                                                   token is <tool_call> (thinking on: the weather prompt), and the
                                                    sentiment prompt's JSON (needs `openai`)
   board_gates.py compare OUT.json LOGS...          the server's ids against `torch run --quiet` logs
 """
@@ -561,22 +562,34 @@ def json_gate(url, thinking):
                            f"{r['usage']['completion_tokens']} tokens {t['decode_tokens_per_second']} tok/s")
             if not ok or seed is None:
                 print(f"{name:11} {results[-1]}: {text[:150]!r}" + ("" if ok else f" ({value})"), flush=True)
-    # with tools: a call when the model starts one on its own, else the JSON (greedy, then seeded)
+    # With tools, greedy and seeded: calls exactly when the model's own first token is <tool_call>. Thinking off, the
+    # same request without response_format, one token long, shows that token; thinking on, the reasoning decides, and
+    # the weather prompt is its call. The sentiment prompt is always the JSON.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "server"))
+    from torch_server.chat import TOOL_CALL
+
     fmt = type_to_response_format_param(Sentiment)
     for prompt, call in (("What's the weather in Paris for the next 2 days?", "get_weather"),
                          ("Classify the sentiment: 'I love this keyboard, best purchase this year.'", None)):
         for knobs in ({"temperature": 0}, {"seed": 1}):
-            r = post(url, {"messages": [{"role": "user", "content": prompt}], "tools": TOOLS, "response_format": fmt,
-                           "max_tokens": limit} | knobs | extra)
-            c = r["choices"][0]
+            body = {"messages": [{"role": "user", "content": prompt}], "tools": TOOLS, "max_tokens": limit}
+            body |= knobs | extra
+            own = None if thinking else post(url, body | {"max_tokens": 1, "torch": {"token_ids": True}})
+            calls = own["torch"]["token_ids"][:1] == [TOOL_CALL] if own else call is not None
+            c = post(url, body | {"response_format": fmt})["choices"][0]
             try:
-                ok = (c["finish_reason"] == "tool_calls" and c["message"]["tool_calls"][0]["function"]["name"] == call
-                      if call else
-                      c["finish_reason"] == "stop" and Sentiment.model_validate_json(c["message"]["content"]))
+                if calls:  # only the weather prompt may call, and its call is get_weather
+                    names = [t["function"]["name"] for t in c["message"].get("tool_calls") or []]
+                    ok = c["finish_reason"] == "tool_calls" and names[:1] == [call]
+                else:
+                    ok = c["finish_reason"] == "stop" and Sentiment.model_validate_json(c["message"]["content"])
             except ValueError:
                 ok = False
             bad += not ok
-            print(f"tools+json  {'ok' if ok else 'BAD'} {knobs} {c['finish_reason']}: {c['message']}", flush=True)
+            first = own and f" (own first token {own['torch']['token_ids'][:1]}: " \
+                            f"{own['choices'][0]['message']['content']!r})" or ""
+            print(f"tools+json  {'ok' if ok else 'BAD'} {knobs}{first} {c['finish_reason']}: {c['message']}",
+                  flush=True)
     tokens, seconds = sum(n for n, _ in speeds), sum(s for _, s in speeds)
     print(f"json gate, thinking {'on' if thinking else 'off'}: {len(speeds) + 4} answers, {bad} bad; "
           f"{tokens} tokens in {seconds:.1f} s of decoding")

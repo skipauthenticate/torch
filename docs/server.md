@@ -368,9 +368,15 @@ with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
   schema. Qwen4-35B-A3B UD-Q6_K_XL 26 of 26 with thinking off (also streamed and through the official client's
   `parse()`, which gave the same answers) and 26 of 26 with thinking on (low effort; one schema streamed), and
   Qwen3.8-Flash-Next IQ3_S the same, 26 of 26 and 26 of 26.
-- With tools and `response_format`, the weather prompt was answered with its call on both models. The sentiment prompt,
-  which needs no tool, came back as calls too, every time: file searches with thinking off, and with thinking on a
-  weather lookup (Qwen4) and a calculator call (Qwen3.8, whose reasoning had already found the answer).
+- With tools and `response_format`, greedy and seeded (measured again with the call rule above, same day): the
+  sentiment prompt, which needs no tool, came back as its JSON on both models, thinking off and on; before the rule it
+  came back as calls every time (file searches, a weather lookup, a calculator call). The weather prompt came back as
+  its `get_weather` call with thinking on on both models, and with thinking off on Qwen3.8. Qwen4 with thinking off
+  does not start that answer with `<tool_call>`, so its answer was the JSON.
+- A mask that allows every token gave the unconstrained tokens on both models (C API, 128 tokens, greedy and seeded),
+  each one the callback's unmasked token. A sampled JSON token is drawn twice, over every logit and then over the
+  allowed ones: on Qwen4 24.40 ms a token with that mask against 23.91 without, seeded, and 24.02 against 24.17
+  greedy (one run each).
 - The JSON decodes one token at a time, 1 to 3% slower than plain answers to the same prompts one token at a time: on
   Qwen4 41.5 tok/s (24.1 ms a token) against 41.9, on Qwen3.8 25.0 (40.0 ms) against 25.6 (three prompts, JSON of 553
   to 1,400 tokens); with drafts the plain answers ran at 67 to 86 and 45 to 47 tok/s. llguidance's share of the extra
