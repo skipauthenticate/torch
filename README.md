@@ -93,9 +93,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 Streaming, thinking (returned as `reasoning_content`), stop strings, seeds, multi-turn conversations that don't
-read the earlier turns again, and tool calls for agent clients, forced ones too (`tool_choice` `required` or a named
-function, for structured output), are all supported (the server runs no tool; your client does). The server listens
-only on your machine unless you give it an API key.
+read the earlier turns again, tool calls for agent clients, forced ones too (`tool_choice` `required` or a named
+function), and JSON answers that follow a schema (`response_format` `json_object` or `json_schema`) are all
+supported (the server runs no tool; your client does). The server listens only on your machine unless you give it
+an API key.
 With `--prefix-memory-gib 2` it also keeps saved prompts, so conversations that share a system prompt start faster
 and a conversation resumes its last turn after a client's title request. [Server guide](docs/server.md)
 

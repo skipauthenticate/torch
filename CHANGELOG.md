@@ -3,6 +3,20 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.19] - 2026-12-18
+
+### Added
+
+- JSON answers: `/v1/chat/completions` takes `response_format` `json_object` and `json_schema`, and the answer's
+  content is then JSON of that schema unless `max_tokens` cuts it. Before each token the server works out the tokens
+  that can continue the JSON with llguidance (a new server dependency, pinned with hashes), and the engine draws only
+  from those, one token at a time. With tools the answer is tool calls when the model starts one (text it writes
+  first is not returned), else the JSON. With thinking on, the JSON follows the model's reasoning. See
+  [docs/server.md](docs/server.md#json-answers).
+- C API ABI 8: `torch_engine_params.allowed`, a callback that gives the tokens a request may draw next, told the token
+  the request would draw without them. The library still takes the struct sizes of ABI 1 to 7, and requests without
+  the callback run as before.
+
 ## [0.8.18] - 2026-12-18
 
 ### Added
@@ -16,18 +30,6 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - The IQ2_XXS, IQ2_XS and IQ1_M formats, which the routed experts of ISTA DASLab's GSQ-RCO IQ3_XXS Qwen4-35B-A3B
   use: CPU dequantization, the decode and prompt kernels, and parity tests. The other formats' kernels are unchanged:
   every shipped file's output is the same, bit for bit.
-
-### Added
-
-- JSON answers: `/v1/chat/completions` takes `response_format` `json_object` and `json_schema`, and the answer's
-  content is then JSON of that schema unless `max_tokens` cuts it. Before each token the server works out the tokens
-  that can continue the JSON with llguidance (a new server dependency, pinned with hashes), and the engine draws only
-  from those, one token at a time. With tools the answer is tool calls when the model starts one (text it writes
-  first is not returned), else the JSON. With thinking on, the JSON follows the model's reasoning. See
-  [docs/server.md](docs/server.md#json-answers).
-- C API ABI 8: `torch_engine_params.allowed`, a callback that gives the tokens a request may draw next, told the token
-  the request would draw without them. The library still takes the struct sizes of ABI 1 to 7, and requests without
-  the callback run as before.
 
 ### Changed
 
