@@ -370,11 +370,17 @@ with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
   schema. Qwen4-35B-A3B UD-Q6_K_XL 26 of 26 with thinking off (also streamed and through the official client's
   `parse()`, which gave the same answers) and 26 of 26 with thinking on (low effort; one schema streamed), and
   Qwen3.8-Flash-Next IQ3_S the same, 26 of 26 and 26 of 26.
-- With tools and `response_format`, greedy and seeded (measured again with the call rule above, same day): the
-  sentiment prompt, which needs no tool, came back as its JSON on both models, thinking off and on; before the rule it
-  came back as calls every time (file searches, a weather lookup, a calculator call). The weather prompt came back as
-  its `get_weather` call with thinking on on both models, and with thinking off on Qwen3.8. Qwen4 with thinking off
-  does not start that answer with `<tool_call>`, so its answer was the JSON.
+- With tools and `response_format` (measured again with the rule above, same day; `board_gates.py URL json-tools
+  [on]`): nine prompts, five that need a tool (the weather in one city and in two, a calculation, a file search) and
+  four that don't, greedy and seeded, on both models with thinking off and on. All 72 answers were calls for the five
+  and the JSON for the four. With thinking off each request also ran without `response_format`, and its calls were
+  the same, names and arguments, in all 36. Qwen4 with thinking off writes a sentence before two of the five calls
+  ("I'll check the weather forecast for Paris for you."), which is held back and not returned.
+- With tools a JSON request runs one token a window from its first token, calls included, and an answer that is not
+  a call first decodes the text the model would have written (at most 64 tokens: up to 1.5 s on Qwen4, 2.6 s on
+  Qwen3.8). With thinking off (the first request after the server started left out), the answers that were the JSON
+  took 0.3 to 3.2 s on Qwen4 and 0.8 to 3.8 s on Qwen3.8, the calls 1.2 to 2.3 s and 1.6 to 3.6 s. The same requests
+  without `response_format`, with drafts: 0.1 to 1.5 s and 0.2 to 1.3 s, the calls 0.5 to 1.0 s and 0.8 to 1.2 s.
 - A mask that allows every token gave the unconstrained tokens on both models (C API, 128 tokens, greedy and seeded),
   each one the callback's unmasked token. A sampled JSON token is drawn twice, over every logit and then over the
   allowed ones: on Qwen4 24.40 ms a token with that mask against 23.91 without, seeded, and 24.02 against 24.17
