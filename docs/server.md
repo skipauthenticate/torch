@@ -375,7 +375,9 @@ with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
   four that don't, greedy and seeded, on both models with thinking off and on. All 72 answers were calls for the five
   and the JSON for the four. With thinking off each request also ran without `response_format`, and its calls were
   the same, names and arguments, in all 36. Qwen4 with thinking off writes a sentence before two of the five calls
-  ("I'll check the weather forecast for Paris for you."), which is held back and not returned.
+  ("I'll check the weather forecast for Paris for you."), which is held back and not returned. Each of the 32 answers
+  that were the JSON came after text held back (1 to 64 tokens) and was, token for token, the answer the same request
+  gives with `tool_choice` `none` (the same prompt, nothing held back).
 - With tools a JSON request runs one token a window from its first token, calls included, and an answer that is not
   a call first decodes the text the model would have written (at most 64 tokens: up to 1.5 s on Qwen4, 2.6 s on
   Qwen3.8). With thinking off (the first request after the server started left out), the answers that were the JSON

@@ -580,13 +580,16 @@ def json_gate(url, thinking, schemas=True):
                 print(f"{name:11} {results[-1]}: {text[:150]!r}" + ("" if ok else f" ({value})"), flush=True)
     # With tools, greedy and seeded: a prompt that needs a tool gets its call, one that does not the JSON. Thinking off
     # (on: when an answer is not of its prompt's kind) the same request without response_format shows the model's own
-    # answer, with any text before its calls; thinking off, the JSON request has exactly its calls, or none.
+    # answer, with any text before its calls; thinking off, the JSON request has exactly its calls, or none. The JSON,
+    # also when it was generated again after text held back, is token for token the one tool_choice none gives (the
+    # same prompt, no text held back); held: the tokens drawn and not returned (the stats count them).
     fmt, answers = type_to_response_format_param(Reply), 0
     for prompt, call in TOOLS_JSON:
         for knobs in ({"temperature": 0}, {"seed": 1}):
             body = {"messages": [{"role": "user", "content": prompt}], "tools": TOOLS, "max_tokens": limit}
             body |= knobs | extra
-            c = post(url, body | {"response_format": fmt})["choices"][0]
+            r = post(url, body | {"response_format": fmt, "torch": {"token_ids": True}})
+            c = r["choices"][0]
             calls = [(t["function"]["name"], t["function"]["arguments"]) for t in c["message"].get("tool_calls") or []]
             try:
                 ok = bool(calls) and calls[0][0] == call if call else not calls and c["finish_reason"] == "stop" and \
@@ -594,14 +597,20 @@ def json_gate(url, thinking, schemas=True):
             except ValueError:
                 ok = False
             own = ""
+            if ok and not calls:
+                n = post(url, body | {"response_format": fmt, "tool_choice": "none", "torch": {"token_ids": True}})
+                ok = n["torch"]["token_ids"] == r["torch"]["token_ids"]
+                drawn = [round(x["torch"]["decode_tokens_per_second"] * x["torch"]["decode_seconds"]) for x in (r, n)]
+                own = (f" | held {drawn[0] - drawn[1]}, " + ("the same as tool_choice none" if ok else
+                       f"NOT the same as tool_choice none: {(n['choices'][0]['message']['content'] or '')[:60]!r}"))
             if not thinking or not ok:
                 r = post(url, body | {"torch": {"token_ids": True}})
                 p = r["choices"][0]
                 its = [(t["function"]["name"], t["function"]["arguments"])
                        for t in p["message"].get("tool_calls") or []]
                 ok &= thinking or its == calls
-                own = (f" | without response_format: {p['finish_reason']} {its} first ids "
-                       f"{r['torch']['token_ids'][:3]} {(p['message']['content'] or '')[:80]!r}")
+                own += (f" | without response_format: {p['finish_reason']} {its} first ids "
+                        f"{r['torch']['token_ids'][:3]} {(p['message']['content'] or '')[:80]!r}")
             bad += not ok
             answers += 1
             print(f"tools+json  {'ok' if ok else 'BAD'} {'call' if call else 'no call':7} {knobs} {c['finish_reason']} "
