@@ -1,6 +1,7 @@
 # Development
 
-How to build the engine, run its tests, and find your way around the code.
+How to build the engine, run its tests, and find your way around the code. To bring up a new model, follow
+[adding-a-model.md](adding-a-model.md).
 
 ## Toolchain
 
@@ -370,10 +371,21 @@ cmp logits-max.bin logits-256.bin && cmp logits-max.bin logits-0.bin
 
 ### On the shared Orin
 
-The development board is shared with other work. Every build or run that uses the GPU or more than ~2 GB of memory
-holds the board's GPU lock (a `flock` on a shared lock file); builds run at `nice -n 10` with `-j 4`, or with `-j 1`
-outside the lock. Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source
-machine's modification times, and the build on the board can then skip files that changed.
+The development board is shared with other work, a server among it. Each kind of job takes its own `flock`:
+
+- A build takes the build lock (one at a time, `nice -n 10`, `-j 4`, only the targets it needs) and holds the quiet
+  lock shared. A single-file compile (one compiler process, no `-j`) takes a lock of its own instead, so a kernel
+  iteration never waits behind full builds; at most one runs beside the one full build.
+- A timed run holds the quiet lock alone, so no build runs beside it, and each engine process holds the board's GPU
+  lock. A long run that times nothing, such as training, keeps every build out the same way for its whole length.
+- A kernel microbenchmark on synthetic weights (`torch_bench_kernels`, `bench/tune_kernels.py`: they read only the
+  GGUF header) needs no model, so it runs beside the server without stopping it: once the server is listening (its
+  model loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running or due. It
+  holds the quiet lock, stays under about 6 GiB and 300 s, never takes the GPU lock the server holds, and is killed
+  the moment a request arrives; then it runs again.
+
+Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source machine's
+modification times, and the build on the board can then skip files that changed.
 
 `tools/check_orin.sh` runs everything a milestone must pass on the board, from the development machine:
 `TORCH_ORIN=user@host TORCH_MODEL=/path/on/board/MODEL-00001-of-00002.gguf TORCH_GPU_LOCK=/path/to/lock

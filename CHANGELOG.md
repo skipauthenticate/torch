@@ -49,6 +49,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   a saved baseline. `torch_bench_kernels` gains `--matrices` (every 2-D weight on its kernel, for any architecture),
   windows wider than 8 columns there, and `--prefill N` (`gemm_q8` on a chunk of N columns)
   ([development.md](docs/development.md#benchmarks)).
+- [adding-a-model.md](docs/adding-a-model.md): the steps from a new GGUF file to a README row, each with its
+  acceptance check.
 
 ### Changed
 

@@ -1,0 +1,221 @@
+# Adding a model
+
+The steps that take a new GGUF model from download to a README row, in order. Each step ends with its acceptance
+check: do not start the next step until the check passes. The worked example is Muse Glimmer 1.5 (30B, dense, Q8_0),
+the third model family the engine runs. Its numbers here are measured on a Jetson AGX Orin 64 GB, or read from the
+file.
+
+Two rules hold at every step:
+
+- The models already supported keep their outputs bit for bit. Before and after any change to shared code, the logits
+  of a fixed prompt hash the same (step 3) and `ctest` passes.
+- Numbers in the docs are measured, never estimated. A step's result goes in the docs with the change that made it.
+
+## 1. Intake: what the file asks of the engine
+
+```sh
+python3 tools/model_report.py MODEL-00001-of-0000N.gguf --memory 51 --context 262144 --bandwidth 180
+```
+
+It reads the header only, so it runs on a partial download. Read, in order:
+
+- **Architecture**: whether any `src/model/*.cpp` reads it yet.
+- **Formats**: every format the file uses, and whether the engine dequantizes it (`src/formats/types.h`). A format
+  marked **not supported** is its own task first ([formats.md](formats.md)).
+- **Read per generated token**: the bytes one decoded token reads (dense weights and head, plus the active and shared
+  experts of a mixture of experts). At the 180 GB/s the board streams (of its 204.8 GB/s peak) this sets the one-token
+  ceiling.
+- **KV and state**: bytes per position by block kind (full attention, sliding window, recurrent state).
+- **Memory**: whether weights and KV fit at the context you will ship, and the longest context that fits.
+- **Decode roofline**: the ceiling for windows of 1 to 16 tokens, which is what drafts can buy.
+- **Prompt FLOPs**: the multiply-adds a prompt token costs, for the prompt-speed target.
+
+Acceptance: every format is supported (or has a format task), the weights fit with the shipped context, and the
+ceilings are written down as the speed targets.
+
+Glimmer: architecture `muse-glimmer`, which the engine did not read. 731 tensors in Q8_0 and F32 only, both supported.
+52 blocks: 39 with a 2,048-position sliding window and 13 with full attention (every fourth). 29.60 GB of weights. A
+token reads 28.17 GB, 1.43 GB (5.1%) of it the output head: at most 6.4 tok/s one token at a time, and 102.2 tok/s
+with windows of 16 that are fully accepted. Full attention keeps 13,312 bytes a position; the sliding blocks 39,936
+bytes a position for their last 2,048. At a 262,144-token context, weights and KV take 30.89 GiB of the 51 GiB
+budget. A prompt token costs 50.3 GFLOP in the trunk's matrices.
+
+## 2. Architecture spec
+
+Write down the forward pass before writing code, from the second implementation's source and the file's keys: for
+each block kind, the norms (where, which epsilon), attention (heads, KV heads, head size, rotary embedding and its
+base, window, gates, score caps), the feed-forward (activation; gate, up and down), how the residual is kept, the
+embedding scale, the head (tied or not, logit scale and cap) and the special tokens. Mark each operation the engine
+does not have yet: each one becomes a kernel with a parity test (step 3).
+
+The file shows what a conversion folded in. `python3 tools/model_report.py MODEL-00001-of-0000N.gguf --values` reads
+every 1-D tensor of the whole file and prints each role's range, or its one value: a norm stored as 1 + weight has
+values around 1, a constant is a scale folded in, and all ones do nothing.
+
+Acceptance: every tensor role in the intake report and every architecture key has its place in the spec, or a line
+that says why it is unused.
+
+Glimmer, from its tensors and keys: one residual stream of 6,656; per block a norm before and after attention
+(`attn_norm`, `post_attention_norm`) and before and after the feed-forward (`ffn_norm`, `post_ffw_norm`); attention
+with 32 query heads over 2 KV heads of 128 (16 query heads per KV head), norms on queries and keys (`attn_q_norm`,
+`attn_k_norm`) and a gate on the attention output (`attn_gate`); a gated feed-forward of 19,968 (`ffn_gate`,
+`ffn_up`, `ffn_down`); the logits scaled by `logit_scale` and capped by `final_logit_softcapping` (20). `--values`
+gives `attn_q_norm` every value 3.87 (a query scale folded in), `attn_k_norm` every value 1, the four block norms
+around 1 (means 0.99 to 1.33: stored as 1 + weight) and `output_norm` from -4.812 to 5.406 (a plain weight). The
+engine's attention kernels took heads of 256 only, so the 128-wide heads, the 16 query heads per KV head and the
+sliding window are new kernels.
+
+## 3. Where the code goes
+
+| What | Where |
+| --- | --- |
+| The architecture's keys | `src/model/config.{h,cpp}`: `Config::read` accepts the architecture and fills the fields |
+| The tensors | `src/model/weights.{h,cpp}` |
+| The forward pass | `src/model/model.cpp`: windows (1 to 8 columns, one CUDA graph per window shape) and prompt chunks |
+| New kernels | `src/kernels/<operation>/`, each with a parity test in `tests/parity/` |
+| Tokenizer export, chat rendering | `tools/inspect.cpp`, `server/torch_server/chat.py` |
+
+A kernel's parity test checks it against a CPU reference, and checks each column of a window bitwise against the
+one-column result ([architecture.md](architecture.md#2-columns-1-to-8-each-bitwise-the-one-column-result)).
+`torch_bench_kernels` and `bench/tune_kernels.py` read any model's tensor table, so the matrices of a new model can
+be timed before its forward pass exists (step 6).
+
+Acceptance: `ctest` passes, and each existing model's logits hash as before on the same prompt:
+
+```sh
+build/torch run MODEL-00001-of-0000N.gguf --tokens @bench/speed/review-1.tokens -n 16 --prefill 4096 \
+    --context 262144 --logits logits.bin && sha256sum logits.bin
+```
+
+## 4. Tokenizer and chat template
+
+```sh
+build/torch inspect --header-only --export-tokenizer tokenizer MODEL-00001-of-0000N.gguf
+```
+
+writes `tokenizer.json` and `chat_template.jinja`, which the server's `Chat` (`server/torch_server/chat.py`) renders
+requests with. Check the template for what the server must map: thinking on and off, reasoning effort, tool calls,
+images.
+
+Acceptance: the export gives the base model's own token ids,
+
+```sh
+python3 tests/tools/tokenizer_export_test.py --against BASE/tokenizer.json tokenizer
+```
+
+(the vocabulary, every id's decoding, and the ids of the test's texts, its chats and the speed prompts), and a
+rendered chat request (thinking on and off, with tools) equals the second implementation's rendering token for token.
+
+Glimmer: its pre-tokenizer is `inkling2`, which the export did not take (it took the Qwen pre-tokenizers only). Its
+template ignores `enable_thinking`: it takes `reasoning_effort` (`low`, `medium`, `high`, `xhigh`, the default
+`xhigh`) and writes "Reasoning strength: N." (8, 32, 256 or 512) into the system part, so thinking off is a mapping
+the server must choose.
+
+## 5. The reference file and parity thresholds
+
+Make a reference from the second implementation's server running the same file, one slot, greedy:
+
+```sh
+python3 tests/model/make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json
+python3 tests/model/parity.py compare --torch build/torch --model MODEL-00001-of-0000N.gguf --ref REF.json
+```
+
+Set the thresholds from the reference's own spread ([development.md](development.md#model-parity)): run it again with
+different numerics (prompt batches of 8 instead of 512, flash attention off, a different offload), measure each pair
+with `parity.py spread`, and use twice the largest mean KL as `--max-mean-kl`.
+
+Acceptance: `parity.py compare` passes with those thresholds, and the reference, its options and the spread table go
+in [development.md](development.md#model-parity).
+
+## 6. Baseline and profile
+
+Write the speed prompts for the model and run them:
+
+```sh
+python3 bench/speed/make_tokens.py --tokenizer tokenizer --out speed-MODEL
+python3 bench/speed_table.py --torch build/torch --model MODEL-00001-of-0000N.gguf --prompts speed-MODEL
+```
+
+Then see where the time goes, with nothing else on the GPU:
+
+- `TORCH_DECODE_STAGES=1`: the GPU time of each stage of a window, by window width;
+- `TORCH_PREFILL_STAGES=1`: the same for prompt chunks;
+- `TORCH_HOST_STAGES=1` and `torch run --profile`: the host's share and the gaps between launches;
+- `bench/tune_kernels.py MODEL-00001-of-0000N.gguf --save base.json`: every matrix of the file on its kernel, at
+  window widths 1 to 64 and prompt chunks of 256 to 4,096, as GB/s or TOPS and as a share of its roofline
+  ([development.md](development.md#benchmarks)).
+
+Acceptance: the speed table, the stage tables and `base.json` are saved with the commit they measure, and the gaps to
+the roofline are ranked: the largest first.
+
+Glimmer: the speed prompts render with thinking off, which for Glimmer is reasoning effort low (it has no true
+thinking-off). With its tokenizer they come to 3,235 tokens for review, 4,145 to 4,148 for prose and 4,148 to 4,151
+for repetition.
+
+## 7. The tuning loop
+
+One change at a time:
+
+1. **Profile**: take the stage with the largest gap between its time and its roofline (step 6).
+2. **Roofline**: what the stage must read and compute, from the intake report and the harness. A stage close to its
+   roofline has little left to give; look elsewhere.
+3. **Candidate**: the smallest change that closes the gap, often a fused kernel replacing several launches.
+4. **Bitwise tests**: a kernel change keeps its outputs bit for bit (its parity test in `ctest`), and every model's
+   logits hash as before (step 3). A change that is allowed to change numbers passes model parity again (step 5).
+5. **A/B against the previous release**: `bench/tune_kernels.py --baseline base.json` for the kernels, then
+   `bench/speed_table.py` on both builds, same board state, each model file, run order reversed for any lower result
+   ([benchmarking.md](benchmarking.md#rules)). Keep the change only if no column of any model is slower.
+
+Acceptance: each kept change has its before and after numbers in [performance.md](performance.md).
+
+## 8. Drafts
+
+A draft proposes the next tokens and a window verifies them together, so the window's weights are read once for all
+of them (the intake report's decode roofline). Qwen3.8's draft is the file's own multi-token-prediction block, built
+into a draft file by `tools/make_draft.py`; Qwen4's is a separate draft-layer file. `torch run --draft FILE --spec D`
+runs it ([development.md](development.md#verify-windows-and-speculative-decoding)). Drafts change speed, never
+output.
+
+Acceptance: the generated ids are the same with and without `--draft` and `--spec` on the parity prompts and the speed
+prompts (`--window T` gives every position bit for bit as `--window 1`), and the speed table with drafts is measured.
+
+Glimmer: its draft file is a separate block drafter (architecture `dflash`, 5 blocks, 2.96 GB) that proposes 16
+tokens at a time from the target's hidden states at blocks 2, 14, 26, 38 and 50, with no embedding or head of its
+own. Windows of up to 16 columns are what it needs, past the engine's 8.
+
+## 9. Server features
+
+Check the model against what the server offers ([server.md](server.md)): tool calls, JSON answers, thinking and
+reasoning effort, sessions, images. Each feature the template supports needs its mapping and a test in
+`tests/server/`.
+
+Acceptance: `tests/server/` passes, and a feature the model cannot do is refused with a clear error and documented.
+
+## 10. Install choice
+
+Add the file to `scripts/install.sh --quant` ([install.md](install.md)): its repository and revision in
+[model-files.md](model-files.md), its hashes in `scripts/models.sha256`, and the smoke test's expected ids for it.
+
+Acceptance: the CI install-script job passes, and a fresh install on the board downloads, verifies and passes the
+smoke test.
+
+## 11. Release checks
+
+Run the board checks with the new model's file and reference:
+
+```sh
+TORCH_MODEL=MODEL-00001-of-0000N.gguf TORCH_REF=REF.json TORCH_MAX_KL=THRESHOLD tools/check_orin.sh
+```
+
+and the repository's checks: `clang-format`, `tools/check_wording.py`, the CHANGELOG's `[Unreleased]` entry and the
+docs.
+
+Acceptance: every check passes, and the existing models pass their own release checks unchanged.
+
+## 12. README row
+
+Run `bench/speed_table.py` on the release build (step 6) and add the row to the README's speed table, with the
+model's file in the row and the release in the footnote.
+
+Acceptance: the row's numbers are the speed table's output for that release, and
+[benchmarking.md](benchmarking.md#the-readmes-speed-table) says how they were measured.
