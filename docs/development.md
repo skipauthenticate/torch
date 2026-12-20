@@ -451,7 +451,9 @@ build/torch inspect --header-only shard1-head.gguf
 
 `--export-tokenizer DIR` writes the tokenizer and chat template from the same file ([model-files.md](model-files.md),
 "The tokenizer"); `tests/tools/tokenizer_export_test.py DIR` checks them (`pip install --no-deps --require-hashes -r
-server/requirements.txt`).
+server/requirements.txt`). For another model, `tests/tools/tokenizer_export_test.py --against BASE/tokenizer.json DIR`
+compares the export with the base model's own tokenizer: the vocabulary, every id's decoding, and the ids of the test's
+texts and chats (rendered with DIR's template) and of the speed prompts.
 
 The format table it prints matches [model-files.md](model-files.md) (checked on 2026-11-03):
 

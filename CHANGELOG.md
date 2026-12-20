@@ -41,6 +41,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   them for any model with its own chat template and tokenizer; `bench/speed_table.py --prompts DIR` runs them, and
   `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte. A template that
   writes today's date gets a fixed one ([benchmarking.md](docs/benchmarking.md#the-readmes-speed-table)).
+- `tests/tools/tokenizer_export_test.py --against BASE_TOKENIZER_JSON DIR`: a model's exported tokenizer against its
+  base model's tokenizer.json, for any model and without goldens: the vocabulary, every id's decoding, and the ids of
+  the test's texts and chats and of the speed prompts ([development.md](docs/development.md#inspecting-a-model-file)).
 
 ### Changed
 

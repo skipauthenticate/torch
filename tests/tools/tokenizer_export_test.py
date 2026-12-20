@@ -14,6 +14,9 @@ goldens made with the base model's tokenizer.json:
 usage: tokenizer_export_test.py DIR
        tokenizer_export_test.py --write-goldens BASE_TOKENIZER_JSON DIR   (regenerates the goldens' ids from the base
                                                                           tokenizer; the texts and chats are below)
+       tokenizer_export_test.py --against BASE_TOKENIZER_JSON DIR   (any model, no goldens: DIR's tokenizer against
+            its base model's tokenizer.json: the same vocabulary, every id decoding the same, and the same ids for the
+            texts below, the speed prompts (bench/speed/prompts.json) and the chats rendered with DIR's template)
 """
 import datetime
 import hashlib
@@ -209,9 +212,40 @@ def check(out_dir):
     return 1 if failures else 0
 
 
+def against(base, out_dir):
+    ref, tok = Tokenizer.from_file(str(base)), Tokenizer.from_file(str(out_dir / "tokenizer.json"))
+    render = renderer(out_dir / "chat_template.jinja")
+    n, failures = ref.get_vocab_size(), []
+    if tok.get_vocab_size() != n:
+        failures.append(f"vocabulary: {tok.get_vocab_size():,} ids, the base has {n:,}")
+    differ = [i for i in range(n) if tok.decode([i], skip_special_tokens=False) !=
+              ref.decode([i], skip_special_tokens=False)]
+    if differ:
+        failures.append(f"{len(differ):,} ids decode differently, the first {differ[:5]}")
+    print(f"{'FAIL' if failures else 'ok  '} vocabulary of {n:,} ids, each decoding as the base's")
+    cases = [(f"text {t[:32]!r}", t) for t in TEXTS]
+    cases += [(f"speed prompt {k}", v) for k, v in json.loads((ROOT / "bench/speed/prompts.json").read_text()).items()]
+    for name, messages, kwargs in CHATS:
+        try:
+            cases.append((f"chat '{name}'", render(messages, **kwargs)))
+        except TemplateError as e:  # the template's own refusal, not the tokenizer's
+            print(f"skip chat '{name}': the template raised {e}")
+    for what, text in cases:
+        ids, want = encode(tok, text), encode(ref, text)
+        at = next((i for i, (a, b) in enumerate(zip(ids, want)) if a != b), min(len(ids), len(want)))
+        print(f"{'ok  ' if ids == want else 'FAIL'} {what} ({len(want)} ids"
+              + (")" if ids == want else f"; from id {at}: {ids[at:at + 4]}, the base's {want[at:at + 4]})"))
+        if ids != want:
+            failures.append(what)
+    print(f"{len(failures)} failed" if failures else "all passed")
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--write-goldens":
         write_goldens(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "--against":
+        sys.exit(against(Path(sys.argv[2]), Path(sys.argv[3])))
     elif len(sys.argv) == 2:
         sys.exit(check(Path(sys.argv[1])))
     else:
