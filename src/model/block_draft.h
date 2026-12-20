@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "core/budget.h"
@@ -65,6 +66,8 @@ public:
     void commit(const float* taps, int pos0, int n);
     // The block from `anchor`, the token at `position`, all earlier positions committed. Waits for the GPU.
     void draft(int32_t anchor, int position, Lattice& out);
+    // The ring rows of positions max(0, end - kWindow) .. end - 1 (device memory), for a prefix checkpoint.
+    void checkpoint_rows(int end, std::vector<std::span<uint8_t>>& out) const;
 
     double draft_ms = 0, commit_ms = 0;  // host wall-clock, summed
     int64_t passes = 0, committed = 0;

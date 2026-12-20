@@ -107,7 +107,8 @@ TORCH_DUMP_STAGES=router,...` writes the named stages' values per position and l
 - `--draft FILE` loads the draft layer (`tools/make_draft.py OUT --experts iq4` builds it). `--draft-variants
   stream:40960 --draft-vocab VOCAB` picks one RMS per stream and a 40,960-row head subset; `bench/draft_acceptance.py
   vocab` writes VOCAB.
-- `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7).
+- `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7; 1 to 15 with
+  Muse Glimmer's block drafter).
   `--spec-policy fixed|adaptive|adaptive-stop|adaptive-tight` chooses how many a window verifies (default adaptive-stop).
   With `--quiet`, exact prefill and greedy selection, adaptive policies can also check a longer copy from the prompt.
   The draft limit applies to model predictions. Torch checks every copied position with the full model.

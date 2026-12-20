@@ -45,7 +45,8 @@ int width_for(WindowPolicy& policy, float p, int max_drafts) {
 }
 
 void check_validation() {
-    CHECK(throws([] { WindowPolicy(8, linear_costs(8, 30, 5)); }));  // more than 7 drafts
+    CHECK(throws([] { WindowPolicy(16, linear_costs(16, 30, 5)); }));  // more than 15 drafts
+    CHECK(!throws([] { WindowPolicy(15, linear_costs(15, 30, 5)); }));
     CHECK(throws([] { WindowPolicy(3, linear_costs(2, 30, 5)); }));  // too few seed costs
     CHECK(throws([] { WindowPolicy(3, {30, 35, 0, 45}); }));         // a cost that is not positive
     CHECK(!throws([] { WindowPolicy(0, {30}); }));

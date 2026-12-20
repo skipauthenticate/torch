@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 
 #include "core/cuda_check.h"
@@ -125,7 +126,7 @@ struct BlockDraft::Impl {
         FF = static_cast<int>(meta(file, "dflash.feed_forward_length"));
         mask_id = static_cast<int>(meta(file, "tokenizer.ggml.mask_token_id"));
         if (static_cast<int>(meta(file, "dflash.embedding_length")) != E || head.cols != E || embd.rows != n_vocab ||
-            mask_id >= n_vocab || head.type != Type::Q8_0 || taps_of(file).size() != kTaps)
+            mask_id >= n_vocab || !kernels::gemm_q8_supports(head.type) || taps_of(file).size() != kTaps)
             throw Error("The block drafter does not fit this model: it was made for Muse Glimmer 1.5.");
 
         void* h = nullptr;
@@ -353,6 +354,18 @@ BlockDraft::BlockDraft(const Matrix& token_embd, const Matrix& output, cudaStrea
     : impl_(std::make_unique<Impl>(token_embd, output, stream, file)) {}
 
 BlockDraft::~BlockDraft() = default;
+
+void BlockDraft::checkpoint_rows(int end, std::vector<std::span<uint8_t>>& out) const {
+    const size_t width = size_t{kKvHeads} * kHeadDim;  // a ring row's F16 values
+    for (int l = 0; l < kLayers; ++l)
+        for (uint16_t* ring : {impl_->ring_k(l), impl_->ring_v(l)})
+            for (int pos = std::max(0, end - kWindow); pos < end;) {
+                const int row = pos % kWindow, n = std::min(kWindow - row, end - pos);
+                out.emplace_back(reinterpret_cast<uint8_t*>(ring + size_t(row) * width),
+                                 size_t(n) * width * sizeof(uint16_t));
+                pos += n;
+            }
+}
 
 void BlockDraft::commit(const float* taps, int pos0, int n) {
     if (n <= 0)

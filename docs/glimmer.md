@@ -62,6 +62,26 @@ file and are not built.
   a window whose activations do not fit shared memory (rows of 19,968 values: the FFN's down projection in a format
   the window kernels do not take) as launches of as many columns as fit, each column still bitwise its own.
 
+## Speculative decoding: the block drafter
+
+The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes the 15
+tokens after a window's last one in one pass; every window verifies them, so the output is the same with or without
+it. `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one slot).
+
+- **Context.** For every position the model keeps, the residual entering blocks 2, 14, 26, 38 and 50 (`Options::taps`,
+  copied by the windows and by the last 2,048 positions of each prompt chunk) is fused into one row, whose keys and
+  values the drafter's 5 layers keep for their last 2,048 positions (`src/model/block_draft.cpp`).
+- **A draft.** A block of 16 rows, the window's next token and 15 mask tokens, through 5 layers: attention over that
+  context and every row of the block, a SwiGLU MLP, each wrapped in a two-tap convolution along the block. The model's
+  own output head scores rows 1 to 15, and a rank-256 selector joins each row's 16 best tokens into a lattice; the
+  drafts are its greedy walk. Kernels: `src/kernels/block_draft/`, checked against double references in
+  tests/parity/block_draft_test.cpp.
+- **Measured** (Orin, review-1 of the speed prompts, 256 tokens, greedy; the generated tokens equal those without
+  drafts): without drafts 5.71 tok/s; `--spec 15 --spec-policy fixed` 4.18 tokens a window, 7.07 tok/s (589 ms a
+  window: verifying 16 columns 538 ms, drafting 55 ms); `--spec 7 --spec-policy fixed` 3.81 tokens a window, 11.69
+  tok/s (323 ms: 272 and 55). A window of 16 columns costs twice one of 8 on today's window products, and a draft pass
+  runs its 16 columns through the prompt-chunk products: both are next.
+
 ## Tokenizer and chat
 
 `torch inspect --export-tokenizer` writes the `inkling2` tokenizer: the o200k split, no normalizer, and BPE that keeps
@@ -90,7 +110,6 @@ Not supported yet, and why:
 
 - `tool_choice: required` with several tools: the server can force the start of a named call only; choosing among
   several needs the recipient constrained to the tools' names.
-- Speculative decoding: the engine's draft layer is the Qwen models'. The file's DFlash-2 drafter is a separate model.
 - Images: the engine reads Glimmer's text model only.
 
 ## Checked

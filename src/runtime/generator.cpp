@@ -10,6 +10,7 @@
 
 #include "core/error.h"
 #include "core/sha256.h"
+#include "model/block_draft.h"
 #include "model/vision.h"
 #include "model/window_policy.h"
 
@@ -213,6 +214,14 @@ Result Generator::generate(const Request& r, const Observer& o) {
             cancel_now = true;
     };
     const auto prompt_start = prefix_ ? request_start : Clock::now();
+    const bool block = draft_ && draft_->block();
+    if (block) {  // the positions a block drafter reads: the last kWindow before each checkpoint and the prompt's end
+        size_t first = prompt.size();
+        for (const auto& mark : boundaries)
+            if (mark.first > resume.at)
+                first = std::min(first, mark.first);
+        m_.set_taps_from(static_cast<int>(first) - model::BlockDraft::kWindow);
+    }
     auto boundary =
         std::find_if(boundaries.begin(), boundaries.end(), [&](const auto& mark) { return mark.first > resume.at; });
     for (size_t i = resume.at; i < sequence.size();) {
@@ -296,7 +305,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
         // A fully resident model has no experts to bring in. Its single draft can instead
         // reuse the chunk's scratch space and the text embeddings before lending the buffer.
         const bool draft_chunk =
-            chunked && resident && n_variants > 0 && m_.slot_count() == 1 && rows.empty() && kept > 256;
+            chunked && n_variants > 0 && m_.slot_count() == 1 && rows.empty() && (block || (resident && kept > 256));
         if (chunked && i + kept == prefilled && sequence.size() < total && !draft_chunk)
             early = std::async(std::launch::async, [this] { return m_.lend_chunk(true); });
         // The draft layer over the window's kept positions i .. i + kept - 1: the KV-only pass at prompt positions
@@ -305,7 +314,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
         // kMaxColumns at a time after any rows handled directly from the chunk.
         const bool checkpoint = chunked && boundary != boundaries.end() && boundary->first == i + kept;
         // The final speculative pass can overwrite the oldest ring rows. Save them before that pass.
-        const bool last_checkpoint = checkpoint && i + kept == prompt.size() && draft_;
+        const bool last_checkpoint = checkpoint && i + kept == prompt.size() && draft_ && !block;
         const size_t before_save = kept - static_cast<size_t>(last_checkpoint);
         for (size_t v = 0; v < n_variants; ++v) {
             DraftStats& st = out.variants[v];
@@ -321,7 +330,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 const bool kv_only = at + count < prompt.size();
                 if (!kv_only && sequence.size() >= total)
                     break;
-                if (chunked)
+                if (chunked && !block)
                     m_.stage_residuals(static_cast<int>(g), static_cast<int>(count));
                 const auto draft_start = Clock::now();
                 const int position = static_cast<int>(at);
@@ -342,7 +351,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
             }
         }
         if (checkpoint) {
-            if (draft_)
+            if (draft_ && !block)
                 m_.stage_residuals(static_cast<int>(kept) - 1, 1);
             while (boundary != boundaries.end() && boundary->first == i + kept) {
                 prefix_->save(std::span(prompt).first(i + kept), boundary->second);
@@ -569,15 +578,16 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     from = static_cast<size_t>(next.data() - sequence.data());
             }
             const int extend = wide ? static_cast<int>(std::min<size_t>(n, total - before)) : n;
-            for (int g = 0; g < extend; g += model::kMaxColumns) {
-                const int count = std::min(extend - g, model::kMaxColumns);
+            const int group = block ? extend : model::kMaxColumns;  // a block drafter's commit reads its fc once
+            for (int g = 0; g < extend; g += group) {
+                const int count = std::min(extend - g, group);
                 const bool last = g + count == extend;
                 const int depth =
                     !continuing || !last || !copy.empty()
                         ? 0
                         : std::min(alone ? r.spec : shared_drafts(), static_cast<int>(total - sequence.size() - 1));
                 chance = 1.0;
-                if (wide)
+                if (wide && !block)
                     m_.stage_residuals(g, count);
                 draft_->run(0, p + g, std::span(a).subspan(static_cast<size_t>(g), static_cast<size_t>(count)), depth,
                             continuing && last ? d : scratch,

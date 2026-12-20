@@ -305,7 +305,7 @@ struct PrefixCache::Impl {
                 continue;
             }
             seat.model.restore_checkpoint(e.ids);
-            if (seat.draft) {
+            if (seat.draft && !seat.draft->block()) {  // a block drafter's rows are all restored
                 std::vector<model::Drafted> ignored;
                 for (int v = 0; v < variants; ++v)
                     seat.draft->run(v, static_cast<int>(e.ids.size()) - 1, prompt.subspan(e.ids.size(), 1), 0, ignored);

@@ -21,11 +21,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
   levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and
   `response_format` gives a JSON answer (one grammar over its messages). Tool results keep their `tool_call_id` and
   `name`, and calls in the history their `id`, which its template needs to name each result's function.
+- Speculative decoding for Muse Glimmer 1.5 with its DFlash-2 drafter file (`torch run --draft FILE --spec D`, D up to
+  15, and the server's `--draft`; one slot): the model copies the residual entering five of its blocks
+  (`Options::taps`), and the drafter proposes 15 tokens a pass from them. Greedy output is unchanged; on the review
+  speed prompt, 4.18 tokens a window at 15 drafts and 3.81 at 7 (11.69 tok/s, against 5.71 without). See
+  [docs/glimmer.md](docs/glimmer.md).
 
 ### Changed
 
 - `gemv_q8` runs a window whose activations do not fit shared memory as several launches, each column bitwise its own
   as before. No shape of the Qwen models is affected.
+- The adaptive window policy takes up to 15 drafts (was 7); the Qwen models' requests still ask for 5 or 7.
 - `tests/model/make_reference.py` accepts a step where a token `ignore_eos` bans (each end-of-generation token, which
   the server's response lists) is the most likely: the server then takes the next token. `parity.py compare --prefill
   N` reads each prompt in prefill chunks of N tokens and only the continuation in windows (long prompts on a dense

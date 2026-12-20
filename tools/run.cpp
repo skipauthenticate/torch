@@ -23,6 +23,7 @@
 #include "core/budget.h"
 #include "core/error.h"
 #include "core/placement.h"
+#include "model/block_draft.h"
 #include "model/draft.h"
 #include "model/model.h"
 #include "model/vision.h"
@@ -94,11 +95,11 @@ constexpr const char* kUsage =
     "                  it holds the experts the prompt routed most that are not resident; the output is unchanged)\n"
     "  --draft FILE    load the draft layer (tools/make_draft.py) and run it after every window: the KV-only\n"
     "                  pass at prompt positions, --draft-depth drafts at generated ones (M4 R3; the model's output\n"
-    "                  is unchanged)\n"
+    "                  is unchanged); or a block drafter (Muse Glimmer 1.5's DFlash-2 file), with --spec only\n"
     "  --draft-depth D drafts per generated token (default 3)\n"
-    "  --spec D        generate speculatively: windows of the last token and up to D drafts (1-7) from the first\n"
-    "                  draft variant, keeping the longest prefix the model agrees with (greedy; the same tokens as\n"
-    "                  without)\n"
+    "  --spec D        generate speculatively: windows of the last token and up to D drafts (1-7; 1-15 with a\n"
+    "                  block drafter) from the first draft variant, keeping the longest prefix the model agrees\n"
+    "                  with (greedy; the same tokens as without)\n"
     "  --spec-policy P how many drafts a window verifies: fixed (all D), adaptive (the width that maximises\n"
     "                  expected tokens per millisecond, learned online; drafts all D first) or adaptive-stop (also\n"
     "                  stops drafting early; default adaptive-stop) or adaptive-tight (also stops once a draft would\n"
@@ -422,8 +423,6 @@ int run(int argc, char** argv) {
                 check_kv = true;
             } else if (arg == "--spec") {
                 spec = parse_count(value(), "--spec", 1);
-                if (spec >= model::kMaxColumns)
-                    throw Error("--spec takes 1 to " + std::to_string(model::kMaxColumns - 1) + " drafts.");
             } else if (arg == "--swap") {
                 options.swaps_per_window = parse_count(value(), "--swap", 0);
             } else if (arg == "--carry-policy") {
@@ -512,6 +511,12 @@ int run(int argc, char** argv) {
         const bool drafting = !draft_path.empty();
         if (spec > 0 && (!drafting || variants.size() != 1))
             throw Error("--spec needs --draft and one --draft-variants variant.");
+        if (drafting)
+            options.taps = model::Draft::taps(draft_path);
+        const int most_drafts = options.taps.empty() ? model::kMaxColumns - 1 : model::BlockDraft::kDrafts;
+        if (spec > most_drafts || (!options.taps.empty() && (spec == 0 || check_kv)))
+            throw Error("--spec takes 1 to " + std::to_string(most_drafts) +
+                        " drafts; a block drafter runs with --spec only.");
         if (spec > 0)
             draft_depth = spec;
         // As the server: quiet runs read prompts in the widest chunks unless their windows were chosen, and
