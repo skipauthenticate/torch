@@ -36,6 +36,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   formats the engine does not dequantize, the bytes a generated token reads, KV bytes by block kind, the memory fit at
   a context, the decode roofline for windows of 1 to 16 tokens and the prompt FLOPs a token
   ([development.md](docs/development.md#inspecting-a-model-file)).
+- The README's nine speed prompts as text (`bench/speed/prompts.json`) and `bench/speed/make_tokens.py`, which writes
+  them for any model with its own chat template and tokenizer; `bench/speed_table.py --prompts DIR` runs them, and
+  `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte
+  ([benchmarking.md](docs/benchmarking.md#the-readmes-speed-table)).
 
 ### Changed
 
