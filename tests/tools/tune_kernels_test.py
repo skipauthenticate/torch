@@ -42,13 +42,13 @@ def main():
         saved = json.loads((tmp / "base.json").read_text())
         assert saved["model"] == model.name and list(saved["runs"]) == ["columns 1", "columns 2", "prefill 64"]
         assert first.stdout.splitlines()[0] == (
-            "columns 1: 0.002 ms a window (500,000 tok/s at full acceptance), 50% of the roofline"), first.stdout
+            "columns 1: 0.002 ms a window (500,000.0 tok/s at full acceptance), 50% of the roofline"), first.stdout
         assert "  fails: ffn_down Q8_0 6656x19968: too much shared memory" in first.stdout.splitlines(), first.stdout
 
         env = dict(os.environ, TUNE_TEST_SCALE="1.25")
         again = subprocess.run(run + ["--baseline", str(tmp / "base.json"), "--save", str(tmp / "new.json")],
                                check=True, capture_output=True, text=True, env=env).stdout.splitlines()
-        assert again[0] == ("columns 1: 0.003 ms a window (400,000 tok/s at full acceptance), 50% of the roofline; "
+        assert again[0] == ("columns 1: 0.003 ms a window (400,000.0 tok/s at full acceptance), 50% of the roofline; "
                             "baseline 0.002 ms, +25.0%"), again
         assert again[1].endswith("+25.0%") and again[5] == (
             "prefill 64: 0.160 ms a chunk (400,000 tok/s), 50% of the roofline; baseline 0.128 ms, +25.0%"), again
