@@ -141,14 +141,15 @@ void gemv_q8_experts_down_window(Type type, const uint8_t* const* down, const ui
                                  const int32_t* count, int slots, int k, int rows, int cols, const BlockQ8* x, float* y,
                                  int window, cudaStream_t stream);
 
-// A window's routed and shared experts in two launches, for Q6_K or Q8_0 experts and a Q8_0 shared expert
-// (Qwen4-35B-A3B UD-Q6_K_XL and its draft layer): moe_gate_up, then quantize_q8 of h, then moe_down. A warp reads a
-// tile of rows with 16-byte loads into registers, stores it to shared memory and decodes it there, once for every
-// column that routed it, while the next tile's loads are in flight. Each row of each column is the canonical sum
-// (dot_q8.cuh's unit formula, the lanes' sums and butterfly of the top comment), so every output is bitwise the
-// separate launches' and each column is bitwise the one-column result. True when the launches take these formats and
-// sizes: routed experts of n_ff rows (gate, up) and n_embd rows (down), a shared expert of n_ff_shared, k routes a
-// column; every matrix 16-byte aligned (the caller checks the pointers).
+// A window's routed and shared experts in two launches, for Q6_K, Q8_0, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or
+// IQ3_S experts and a Q8_0 shared expert (Qwen4-35B-A3B UD-Q6_K_XL, its draft layer, the GSQ-RCO IQ3_XXS file):
+// moe_gate_up, then quantize_q8 of h, then moe_down. A warp reads a tile of rows with 16-byte loads into registers,
+// stores it to shared memory and decodes it there (an IQ format with its grid in shared memory), once for every column
+// that routed it, while the next tile's loads are in flight. Each row of each column is the canonical sum (dot_q8.cuh's
+// unit formula, the lanes' sums and butterfly of the top comment), so every output is bitwise the separate launches'
+// and each column is bitwise the one-column result. True when the launches take these formats and sizes: routed
+// experts of n_ff rows (gate, up) and n_embd rows (down), a shared expert of n_ff_shared, k routes a column (the IQ
+// formats only at Qwen4-35B-A3B's sizes); every matrix 16-byte aligned (the caller checks the pointers).
 bool moe_fused_supports(Type routed_gate_up, Type routed_down, Type shared_gate_up, Type shared_down, int n_embd,
                         int n_ff, int n_ff_shared, int k);
 

@@ -353,12 +353,18 @@ Both draft layers gave the same tokens; the installer passes the Q8_0 file. On r
   ([Find the highest score with fewer weight reads](#find-the-highest-score-with-fewer-weight-reads)): on review-1
   the head takes 1.68 ms a token instead of 2.54, and 2.42 ms instead of 3.98 in windows of six columns.
 - **Prompts** take 5.1 s against 3.8 s: the prompt kernels of the IQ formats and the K-quants are slower than those of
-  Q8_0 and Q6_K.
+  Q8_0 and Q6_K. Per stage (`TORCH_PREFILL_STAGES=1`, review-1, 2026-12-19): the dense matrices take 1,727 ms against
+  1,067, the experts 1,592 against 1,145 and the BF16 matrices 271 against 166; attention, DeltaNet and the rest take
+  the same.
 - **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
   107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
-- **Fused expert launches** (`moe_gate_up` and `moe_down` taking the IQ formats) were tried and dropped. Their experts
-  took as long at one column (5.5 ms a window), 0.1 ms less at three, and 0.3 to 2.2 ms more at two, four, five and
-  six; a speculative run decoded 65.7 tok/s against 67.2 with the window kernels.
+- **Fused expert launches**: the experts now run in `moe_gate_up` and `moe_down` as Q6_K's do
+  ([architecture](architecture.md#3-experts-grouped-across-the-window)). On review-1 against 0.8.18 (one session on
+  2026-12-19, the same tokens), the experts' stages (gate and up, down, the shared expert and the combine) take 4.35
+  ms a window instead of 5.46 one token at a time, 6.23 instead of 7.95 at two columns, 9.66 instead of 12.42 at four
+  and 16.82 instead of 21.15 at eight: about 87 GB/s against 69, where Q6_K's read 130. A speculative run decodes
+  76.2 tok/s against 66.5, and the README command 89.6 tok/s on code review, 80.8 on prose and 238.7 on repetition
+  (0.8.18's release gate: 79.6, 72.7 and 227.5).
 
 ### Images
 

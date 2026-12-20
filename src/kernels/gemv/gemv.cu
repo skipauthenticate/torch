@@ -542,10 +542,10 @@ __device__ void stage_columns(const BlockQ8* x, int units, int columns, Act* act
 }
 
 template <Type T>
-__device__ void stage_grid(uint4* shared) {
+__device__ void stage_grid(uint4* shared, int threads = kThreads) {
     if constexpr (kColumnGridBytes<T> > 0) {
         const auto* source = static_cast<const uint4*>(column_grid_source<T>());
-        for (int i = threadIdx.x; i < kColumnGridBytes<T> / static_cast<int>(sizeof(uint4)); i += kThreads)
+        for (int i = threadIdx.x; i < kColumnGridBytes<T> / static_cast<int>(sizeof(uint4)); i += threads)
             shared[i] = source[i];
     }
 }
@@ -1017,11 +1017,12 @@ constexpr int kMoeDownWarps = 16;  // one block an SM: the activations staged on
 constexpr int kMoeMaxSlots = kMaxColumns * 8;  // a window's routes (8 a column)
 
 // n chunks from `first`, the chunks past first_chunks from `second`, into the lanes' registers.
-__device__ __forceinline__ void load_tile(uint4 (&r)[kTileChunks], const uint8_t* first, int first_chunks,
+template <int kChunks>
+__device__ __forceinline__ void load_tile(uint4 (&r)[kChunks], const uint8_t* first, int first_chunks,
                                           const uint8_t* second, int chunks) {
     const int lane = threadIdx.x % kWarp;
 #pragma unroll
-    for (int j = 0; j < kTileChunks; ++j) {
+    for (int j = 0; j < kChunks; ++j) {
         const int c = lane + kWarp * j;
         r[j] = c < first_chunks ? __ldg(reinterpret_cast<const uint4*>(first) + c)
                : c < chunks     ? __ldg(reinterpret_cast<const uint4*>(second) + c - first_chunks)
@@ -1030,10 +1031,11 @@ __device__ __forceinline__ void load_tile(uint4 (&r)[kTileChunks], const uint8_t
 }
 
 // The tile into a warp's buffer of `tile` chunks.
-__device__ __forceinline__ void store_tile(const uint4 (&r)[kTileChunks], uint4* buf, int tile = kTileBytes / 16) {
+template <int kChunks>
+__device__ __forceinline__ void store_tile(const uint4 (&r)[kChunks], uint4* buf, int tile = kTileBytes / 16) {
     const int lane = threadIdx.x % kWarp;
 #pragma unroll
-    for (int j = 0; j < kTileChunks; ++j)
+    for (int j = 0; j < kChunks; ++j)
         if (lane + kWarp * j < tile)
             buf[lane + kWarp * j] = r[j];
 }
@@ -1057,10 +1059,52 @@ __device__ __forceinline__ uint32_t staged_u16(const uint32_t* s, int at) {
     return reinterpret_cast<const uint16_t*>(s)[at >> 1];
 }
 
-// decode_unit<T> of unit u of the row at byte `row` of a staged tile: Q6_K and Q8_0 through staged_words, the other
-// formats (no IQ grid) by decode_unit itself on the tile.
+// The fused launches of the IQ formats: one moe_gate_up block an SM, so the grid is staged once an SM, with 24 warps
+// at one and two columns (80 registers) and 16 wider. The warps' buffers and registers hold an IQ tile (at most 1,760
+// bytes) or a step of 32 units of a shared gate and up row (kMoeHalf of each) in moe_gate_up, 8 units of 8 shared down
+// rows in moe_down: the shared rows take two steps, which leaves moe_down room for IQ3_S's signed grid at 8 columns.
 template <Type T>
-__device__ __forceinline__ Unit decode_staged(const uint32_t* s, int row, int u) {
+inline constexpr bool kMoeIq = T != Type::Q6_K && T != Type::Q8_0;
+template <Type T, int kCols>
+inline constexpr int kMoeGateUpThreads = !kMoeIq<T>   ? kThreads
+                                         : kCols <= 2 ? 3 * kThreads
+                                                      : 2 * kThreads;
+constexpr int kMoeHalf = 32 * 34;                   // 32 Q8_0 units: half a shared row of 2,048 values
+constexpr int kMoeDownHalf = 8 * 34;                // 8 Q8_0 units: half a shared down row of 512 values
+constexpr int kMoeIqChunks = 5;                     // 16-byte chunks a lane holds
+constexpr int kMoeIqTileBytes = 2 * kMoeHalf + 16;  // a warp's buffer, with the word staged_words reads past it
+template <Type T>
+inline constexpr int kMoeTileBytes = kMoeIq<T> ? kMoeIqTileBytes : kTileBytes;
+// Bytes of 256 values of a routed format, for the kernels' Qwen4-35B-A3B sizes.
+template <Type T>
+inline constexpr int kMoeBytes256 = T == Type::Q6_K      ? 210
+                                    : T == Type::IQ3_S   ? 110
+                                    : T == Type::IQ3_XXS ? 98
+                                    : T == Type::IQ2_S   ? 82
+                                    : T == Type::IQ2_XS  ? 74
+                                    : T == Type::IQ2_XXS ? 66
+                                    : T == Type::IQ1_M   ? 56
+                                                         : 8 * 34;
+
+// The grid the fused launches stage for routed format T (IQ3_S's signed one: decode_iq3s_signed loads a word where
+// decode_iq3s applies the signs), its bytes and the staging.
+template <Type T>
+inline constexpr int kMoeGridBytes = T == Type::IQ3_S ? sizeof g_iq3s_signed : kColumnGridBytes<T>;
+template <Type T>
+__device__ void stage_moe_grid(uint4* shared, int threads) {
+    if constexpr (T == Type::IQ3_S) {
+        for (int i = threadIdx.x; i < kMoeGridBytes<T> / static_cast<int>(sizeof(uint4)); i += threads)
+            shared[i] = reinterpret_cast<const uint4*>(g_iq3s_signed)[i];
+    } else {
+        stage_grid<T>(shared, threads);
+    }
+}
+
+// decode_unit<T> of unit u of the row at byte `row` of a staged tile: Q6_K and Q8_0 through staged_words, the other
+// formats by decode_unit itself on the tile, an IQ format with its grid staged in shared memory at `grid` (IQ3_S's
+// signed one).
+template <Type T>
+__device__ __forceinline__ Unit decode_staged(const uint32_t* s, int row, int u, const uint32_t* grid) {
     Unit w;
     if constexpr (T == Type::Q6_K) {
         const int b = row + u / 8 * 210;
@@ -1078,8 +1122,10 @@ __device__ __forceinline__ Unit decode_staged(const uint32_t* s, int row, int u)
         const int b = row + u * 34;
         staged_words(s, b + 2, reinterpret_cast<uint32_t(&)[8]>(w.w));
         w.d = f16_to_f32(staged_u16(s, b));
+    } else if constexpr (T == Type::IQ3_S) {
+        w = decode_iq3s_signed(reinterpret_cast<const uint8_t*>(s) + row, u, grid);
     } else {
-        w = decode_unit<T>(reinterpret_cast<const uint8_t*>(s) + row, u, nullptr);
+        w = decode_unit<T, true>(reinterpret_cast<const uint8_t*>(s) + row, u, grid);
     }
     return w;
 }
@@ -1122,33 +1168,39 @@ struct MoeGateUpArgs {
 // warps in turn, item j to warp j % warps, so the warps sweep the matrices together (shared rows first measured 95.5
 // against 94.1 us at one column). For each column c that routed the row's expert (every column for the shared rows),
 // lane l sums units l and l + 32 (canonical lane l) and warp_sum adds the lanes: the routed rows as gemv_q8_kernel's 16
-// lanes do, the shared ones as gemv_q8_group_kernel's.
+// lanes do, the shared ones as gemv_q8_group_kernel's. With IQ experts a shared row takes two steps, its units 0-31
+// and then 32-63: a lane's two units in their order, so the sums are the same.
 template <int kCols, Type TR, bool kQwen4 = false>
-__global__ void __launch_bounds__(kThreads, 2) moe_gate_up_kernel(MoeGateUpArgs a) {
+__global__ void __launch_bounds__((kMoeGateUpThreads<TR, kCols>), (kMoeIq<TR> ? 1 : 2))
+    moe_gate_up_kernel(MoeGateUpArgs a) {
     // The host checks the Qwen4 dimensions. Constant strides let the compiler unroll the tile loads
     // and both 32-unit passes without changing the order of the floating-point sums.
     if constexpr (kQwen4) {
         a.rows = a.shared_rows = 512;
         a.k = 8;
         a.units = 2048 / 32;
-        a.row_bytes = 2048 / 256 * 210;
+        a.row_bytes = 2048 / 256 * kMoeBytes256<TR>;
         a.shared_row_bytes = 2048 / 32 * 34;
     }
-    extern __shared__ uint4 shared[];
+    constexpr int kWarps = kMoeGateUpThreads<TR, kCols> / kWarp;
+    extern __shared__ uint4 shared[];  // the routed format's IQ grid, if it has one, the warps' tiles, the activations
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
-    const int warps = gridDim.x * (kThreads / kWarp), g = blockIdx.x * (kThreads / kWarp) + warp;
-    uint4* buf = shared + warp * (kTileBytes / 16);
+    const int warps = gridDim.x * kWarps, g = blockIdx.x * kWarps + warp;
+    const auto* grid = reinterpret_cast<const uint32_t*>(shared);
+    uint4* tiles = shared + kMoeGridBytes<TR> / sizeof(uint4);
+    uint4* buf = tiles + warp * (kMoeTileBytes<TR> / 16);
     const auto* s = reinterpret_cast<const uint32_t*>(buf);
-    Act* acts = reinterpret_cast<Act*>(shared + (kThreads / kWarp) * (kTileBytes / 16));  // [window][units]
+    Act* acts = reinterpret_cast<Act*>(tiles + kWarps * (kMoeTileBytes<TR> / 16));  // [window][units]
     const int count = min(*a.count, a.slots);
+    stage_moe_grid<TR>(shared, kWarps * kWarp);
     for (int i = threadIdx.x; i < a.window * a.units; i += blockDim.x)
-        acts[i] = act_of<TR>(a.x[i]);  // Q6_K and Q8_0 read the activations in value order
+        acts[i] = act_of<TR>(a.x[i]);  // the routed formats read the activations in value order, as Q8_0 does
     stage_tables(tables, a.gate, a.up, a.columns, a.rank, count);
     __syncthreads();
     const int routed = count * a.rows, items = routed + a.shared_rows;
     const int n = g < items ? (items - 1 - g) / warps + 1 : 0;
-    uint4 r[kTileChunks];
+    uint4 r[kMoeIq<TR> ? kMoeIqChunks : kTileChunks];
     const auto load = [&](int t) {
         const int item = g + t * warps;
         if (item < routed) {
@@ -1168,13 +1220,13 @@ __global__ void __launch_bounds__(kThreads, 2) moe_gate_up_kernel(MoeGateUpArgs 
             const int u = lane + kWarp * j;
             if (u >= a.units)
                 break;
-            const Unit gate = decode_staged<T>(s, 0, u), up = decode_staged<T>(s, rb, u);
+            const Unit gate = decode_staged<T>(s, 0, u, grid), up = decode_staged<T>(s, rb, u, grid);
 #pragma unroll
             for (int c = 0; c < kCols; ++c)
                 if ((mask >> c & 1) != 0) {
                     const Act& x = acts[c * a.units + u];
-                    sum[c] += apply<T>(gate, x);
-                    sum_up[c] += apply<T>(up, x);
+                    sum[c] += apply_unit<T>(gate, x);
+                    sum_up[c] += apply_unit<T>(up, x);
                 }
         }
 #pragma unroll
@@ -1185,24 +1237,81 @@ __global__ void __launch_bounds__(kThreads, 2) moe_gate_up_kernel(MoeGateUpArgs 
                     *out(c) = silu(g_sum) * u_sum;
             }
     };
-    if (n > 0)
-        load(0);
-    for (int t = 0; t < n; ++t) {
-        __syncwarp();  // the previous tile's decode is done with buf
-        store_tile(r, buf);
-        __syncwarp();
-        if (t + 1 < n)
-            load(t + 1);
-        const int item = g + t * warps;
-        if (item < routed) {
-            const int u = item / a.rows, i = item % a.rows;
+    if constexpr (!kMoeIq<TR>) {
+        if (n > 0)
+            load(0);
+        for (int t = 0; t < n; ++t) {
+            __syncwarp();  // the previous tile's decode is done with buf
+            store_tile(r, buf);
+            __syncwarp();
+            if (t + 1 < n)
+                load(t + 1);
+            const int item = g + t * warps;
+            if (item < routed) {
+                const int u = item / a.rows, i = item % a.rows;
+                row.template operator()<TR>(a.row_bytes, tables.columns[u], [&](int c) {
+                    return a.h + (int64_t{c} * a.k + tables.rank[u][c]) * a.rows + i;
+                });
+            } else {
+                const int i = item - routed;
+                row.template operator()<Type::Q8_0>(a.shared_row_bytes, (1u << a.window) - 1,
+                                                    [&](int c) { return a.shared_h + int64_t{c} * a.shared_rows + i; });
+            }
+        }
+    } else {
+        // The warp's routed items, then its shared rows in two steps each: units 0-31 of the gate and the up row
+        // (kMoeHalf bytes of each), then 32-63.
+        const int routed_n = min(n, g < routed ? (routed - 1 - g) / warps + 1 : 0),
+                  steps = routed_n + 2 * (n - routed_n);
+        const auto load_step = [&](int step) {
+            if (step < routed_n) {
+                load(step);
+            } else {
+                const int i = g + (routed_n + (step - routed_n) / 2) * warps - routed;
+                const int64_t at = int64_t{i} * a.shared_row_bytes + (step - routed_n) % 2 * kMoeHalf;
+                load_tile(r, a.shared_gate + at, kMoeHalf / 16, a.shared_up + at, kMoeHalf / 8);
+            }
+        };
+        // The step's tile into buf (an IQ tile fills part of it), then the next step's loads.
+        const auto stage = [&](int step) {
+            __syncwarp();  // the previous tile's decode is done with buf
+            store_tile(r, buf, (step < routed_n ? a.row_bytes : kMoeHalf) / 8);
+            __syncwarp();
+            if (step + 1 < steps)
+                load_step(step + 1);
+        };
+        if (steps > 0)
+            load_step(0);
+        for (int step = 0; step < routed_n; ++step) {
+            stage(step);
+            const int item = g + step * warps, u = item / a.rows, i = item % a.rows;
             row.template operator()<TR>(a.row_bytes, tables.columns[u], [&](int c) {
                 return a.h + (int64_t{c} * a.k + tables.rank[u][c]) * a.rows + i;
             });
-        } else {
-            const int i = item - routed;
-            row.template operator()<Type::Q8_0>(a.shared_row_bytes, (1u << a.window) - 1,
-                                                [&](int c) { return a.shared_h + int64_t{c} * a.shared_rows + i; });
+        }
+        for (int t = routed_n; t < n; ++t) {
+            const int i = g + t * warps - routed;
+            float sum[kCols] = {}, sum_up[kCols] = {};
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                stage(routed_n + 2 * (t - routed_n) + h);
+                const Unit gate = decode_staged<Type::Q8_0>(s, 0, lane, nullptr),
+                           up = decode_staged<Type::Q8_0>(s, kMoeHalf, lane, nullptr);
+#pragma unroll
+                for (int c = 0; c < kCols; ++c)
+                    if (c < a.window) {
+                        const Act& x = acts[c * a.units + kWarp * h + lane];
+                        sum[c] += apply_unit<Type::Q8_0>(gate, x);
+                        sum_up[c] += apply_unit<Type::Q8_0>(up, x);
+                    }
+            }
+#pragma unroll
+            for (int c = 0; c < kCols; ++c)
+                if (c < a.window) {
+                    const float g_sum = warp_sum(sum[c]), u_sum = warp_sum(sum_up[c]);
+                    if (lane == 0)
+                        a.shared_h[int64_t{c} * a.shared_rows + i] = silu(g_sum) * u_sum;
+                }
         }
     }
 }
@@ -1234,25 +1343,30 @@ struct MoeDownArgs {
 template <int kCols, Type TR, bool kQwen4 = false>
 __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDownArgs a) {
     if constexpr (kQwen4) {
-        // Keep the activation and output strides constant, including windows of 3, 5, 6 and 7.
-        a.window = kCols;
+        // Keep the activation and output strides constant, including windows of 3, 5, 6 and 7 (Q6_K, launched at the
+        // exact width; the IQ formats at 1, 2, 4 or 8 columns).
+        if constexpr (!kMoeIq<TR>)
+            a.window = kCols;
         a.rows = 2048;
         a.k = 8;
         a.units = a.shared_units = 512 / 32;
-        a.row_bytes = 512 / 256 * 210;
+        a.row_bytes = 512 / 256 * kMoeBytes256<TR>;
         a.shared_row_bytes = 512 / 32 * 34;
     }
-    extern __shared__ uint4 shared[];
+    extern __shared__ uint4 shared[];  // the routed format's IQ grid, if it has one, the tiles, activations, products
     __shared__ MoeTables tables;
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
     const int routed = a.window * a.k * a.units, blocks = routed + a.window * a.shared_units;
     const int kept = a.window * a.k + a.window;  // products a row keeps
-    uint4* buf = shared + warp * (kTileBytes / 16);
+    const auto* grid = reinterpret_cast<const uint32_t*>(shared);
+    uint4* tiles = shared + kMoeGridBytes<TR> / sizeof(uint4);
+    uint4* buf = tiles + warp * (kMoeTileBytes<TR> / 16);
     const auto* s = reinterpret_cast<const uint32_t*>(buf);
-    Act* acts = reinterpret_cast<Act*>(shared + kMoeDownWarps * (kTileBytes / 16));
+    Act* acts = reinterpret_cast<Act*>(tiles + kMoeDownWarps * (kMoeTileBytes<TR> / 16));
     float* products = reinterpret_cast<float*>(acts + blocks);
     auto* q8 = reinterpret_cast<BlockQ8*>(products);  // the shared expert's h quantized, before the products
     const int count = min(*a.count, a.slots);
+    stage_moe_grid<TR>(shared, kMoeDownWarps * kWarp);
     for (int b = warp; b < a.window * a.shared_units; b += kMoeDownWarps)
         quantize_q8_block(a.shared_h[b * 32 + lane], q8 + b);
     stage_tables(tables, a.down, nullptr, a.columns, a.rank, count);
@@ -1262,9 +1376,24 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDo
     __syncthreads();
     products += warp * kMoeDownRows * kept;
     const int first = (blockIdx.x * kMoeDownWarps + warp) * kMoeDownRows;
-    const int n = first < a.rows ? count + 1 : 0;
-    uint4 r[kTileChunks];
+    const int n = first < a.rows ? count + (kMoeIq<TR> ? 2 : 1) : 0;  // the IQ formats' shared rows in two steps
+    uint4 r[kMoeIq<TR> ? kMoeIqChunks : kTileChunks];
+    // Tile t: unique expert t's rows, then the shared expert's.
     const auto load = [&](int t) {
+        if constexpr (kMoeIq<TR>) {
+            if (t >= count) {  // half t - count of the shared rows: kMoeDownHalf bytes of each
+                constexpr int kChunks = kMoeDownHalf / 16;
+                const uint8_t* src = a.shared_down + int64_t{first} * a.shared_row_bytes + (t - count) * kMoeDownHalf;
+#pragma unroll
+                for (int j = 0; j < kMoeIqChunks; ++j) {
+                    const int c = lane + kWarp * j;
+                    if (c < kMoeDownRows * kChunks)
+                        r[j] = __ldg(reinterpret_cast<const uint4*>(src + int64_t{c / kChunks} * a.shared_row_bytes) +
+                                     c % kChunks);
+                }
+                return;
+            }
+        }
         const int rb = t == count ? a.shared_row_bytes : a.row_bytes;
         const uint8_t* src = (t == count ? a.shared_down : tables.matrices[0][t]) + int64_t{first} * rb;
         load_tile(r, src, kMoeDownRows * rb / 16, src, kMoeDownRows * rb / 16);
@@ -1278,7 +1407,7 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDo
 #pragma unroll
         for (int k = 0; k < 4; ++k)
             if (q + 4 * k < units)
-                unit[k] = decode_staged<T>(s, i * rb, q + 4 * k);
+                unit[k] = decode_staged<T>(s, i * rb, q + 4 * k, grid);
 #pragma unroll
         for (int c = 0; c < kCols; ++c)
             if ((mask >> c & 1) != 0) {
@@ -1287,7 +1416,7 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDo
                 for (int k = 0; k < 4; ++k)
                     if (q + 4 * k < units) {
                         float v = 0.0f;
-                        v += apply<T>(unit[k], xs(c)[q + 4 * k]);
+                        v += apply_unit<T>(unit[k], xs(c)[q + 4 * k]);
                         sums[k] = v;
                     }
                 const float y = row_sum<4>(sums);
@@ -1295,21 +1424,66 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_kernel(MoeDo
                     products[i * kept + at(c)] = y;
             }
     };
-    for (int t = 0; t < n; ++t) {
-        __syncwarp();
-        store_tile(r, buf);
-        __syncwarp();
-        if (t + 1 < n)
+    if constexpr (!kMoeIq<TR>) {
+        for (int t = 0; t < n; ++t) {
+            __syncwarp();
+            store_tile(r, buf);
+            __syncwarp();
+            if (t + 1 < n)
+                load(t + 1);
+            if (t < count)
+                row.template operator()<TR>(
+                    a.row_bytes, a.units, tables.columns[t],
+                    [&](int c) { return acts + (c * a.k + tables.rank[t][c]) * a.units; },
+                    [&](int c) { return c * a.k + tables.rank[t][c]; });
+            else
+                row.template operator()<Type::Q8_0>(
+                    a.shared_row_bytes, a.shared_units, (1u << a.window) - 1,
+                    [&](int c) { return acts + routed + c * a.shared_units; },
+                    [&](int c) { return a.window * a.k + c; });
+        }
+    } else {
+        for (int t = 0; t < n - 2; ++t) {  // the routed tiles (n is count + 2)
+            __syncwarp();
+            store_tile(r, buf, kMoeDownRows * a.row_bytes / 16);  // an IQ tile fills part of the buffer
+            __syncwarp();
             load(t + 1);
-        if (t < count)
             row.template operator()<TR>(
                 a.row_bytes, a.units, tables.columns[t],
                 [&](int c) { return acts + (c * a.k + tables.rank[t][c]) * a.units; },
                 [&](int c) { return c * a.k + tables.rank[t][c]; });
-        else
-            row.template operator()<Type::Q8_0>(
-                a.shared_row_bytes, a.shared_units, (1u << a.window) - 1,
-                [&](int c) { return acts + routed + c * a.shared_units; }, [&](int c) { return a.window * a.k + c; });
+        }
+        // The shared rows' 16 units in two steps: lane 4i + q's units q and q + 4 of each half, the first half's
+        // products kept for row_sum<4>, so the four sums are row()'s.
+        if (n > 0) {
+            float kept0[kCols][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                __syncwarp();
+                store_tile(r, buf, kMoeDownRows * kMoeDownHalf / 16);
+                __syncwarp();
+                if (h == 0)
+                    load(count + 1);
+                const Unit u0 = decode_staged<Type::Q8_0>(s, i * kMoeDownHalf, q, nullptr),
+                           u1 = decode_staged<Type::Q8_0>(s, i * kMoeDownHalf, q + 4, nullptr);
+#pragma unroll
+                for (int c = 0; c < kCols; ++c)
+                    if (c < a.window) {
+                        const Act* x = acts + routed + c * a.shared_units + 8 * h;
+                        float v0 = 0.0f, v1 = 0.0f;
+                        v0 += apply_unit<Type::Q8_0>(u0, x[q]);
+                        v1 += apply_unit<Type::Q8_0>(u1, x[q + 4]);
+                        if (h == 0) {
+                            kept0[c][0] = v0, kept0[c][1] = v1;
+                        } else {
+                            float sums[8] = {kept0[c][0], kept0[c][1], v0, v1};
+                            const float y = row_sum<4>(sums);
+                            if (q == 0)
+                                products[i * kept + a.window * a.k + c] = y;
+                        }
+                    }
+            }
+        }
     }
     __syncwarp();
     for (int p = lane; n > 0 && p < kMoeDownRows * a.window; p += kWarp) {
@@ -1378,7 +1552,7 @@ __global__ void __launch_bounds__(kMoeDownWarps* kWarp, 1) moe_down_wide_kernel(
 #pragma unroll
         for (int k = 0; k < kUnits; ++k)
             if (q + 4 * k < units)
-                unit[k] = decode_staged<T>(s, i * rb, q + 4 * k);
+                unit[k] = decode_staged<T>(s, i * rb, q + 4 * k, nullptr);
 #pragma unroll
         for (int c = 0; c < kCols; ++c)
             if ((mask >> c & 1) != 0) {
@@ -1959,6 +2133,15 @@ void upload_iq_tables() {
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq2xxs_grid, kIq2xxsGrid, sizeof kIq2xxsGrid));
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq2xs_grid, kIq2xsGrid, sizeof kIq2xsGrid));
     TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq1m_grid, iq1m_grid(), sizeof g_iq1m_grid));
+    static uint32_t iq3s_signed[512 * 16];
+    for (int i = 0; i < 512; ++i)
+        for (uint32_t n = 0; n < 16; ++n) {
+            uint32_t m = 0;
+            for (int b = 0; b < 4; ++b)
+                m |= (n >> b & 1u) * (0xffu << 8 * b);
+            iq3s_signed[16 * i + n] = (kIq3sGrid[i] ^ m) + (m & 0x01010101u);  // set_signed's word
+        }
+    TORCH_CUDA_CHECK(cudaMemcpyToSymbol(g_iq3s_signed, iq3s_signed, sizeof iq3s_signed));
 }
 
 const uint32_t* iq1m_grid() {
@@ -2240,30 +2423,59 @@ int64_t tile_bytes(Type type, int cols, int rows) {
     return bytes % 16 == 0 && bytes + 4 <= kTileBytes ? bytes : 0;
 }
 
+// The routed formats of the fused launches: Qwen4-35B-A3B UD-Q6_K_XL's and its draft layer's, and the IQ formats of
+// the GSQ-RCO IQ3_XXS file's experts, which stage their grids in shared memory as the window kernels do.
+template <Type T>
+inline constexpr bool kMoeRouted = T == Type::Q6_K || T == Type::Q8_0 || T == Type::IQ1_M || T == Type::IQ2_XXS ||
+                                   T == Type::IQ2_XS || T == Type::IQ2_S || T == Type::IQ3_XXS || T == Type::IQ3_S;
+
 bool moe_routed(Type t) {
-    return t == Type::Q6_K || t == Type::Q8_0;
+    bool routed = false;
+    with_q8_type(t, [&]<Type T>() { routed = kMoeRouted<T>; });
+    return routed;
 }
 
 // f.template operator()<C, TR>() for the window's columns and the routed format.
 template <class F>
 void with_moe(int window, Type routed, F&& f) {
     if (!moe_routed(routed))
-        throw Error("The fused expert launches take Q6_K and Q8_0 experts; this is a bug in the engine.");
+        throw Error("The fused expert launches do not take " +
+                    std::string(type_info(static_cast<uint32_t>(routed))->name) +
+                    " experts; this is a bug in the engine.");
     with_moe_columns(window, [&]<int C>() {
-        if (routed == Type::Q6_K)
-            f.template operator()<C, Type::Q6_K>();
-        else
-            f.template operator()<C, Type::Q8_0>();
+        with_q8_type(routed, [&]<Type T>() {
+            if constexpr (kMoeRouted<T>)
+                f.template operator()<C, T>();
+        });
     });
 }
 
-// moe_down's dynamic shared memory: the warps' tiles, the activations, the products the rows keep (first the shared
-// expert's h quantized), within what a block may take besides its tables.
+// The fused launches' grid bytes (kMoeGridBytes) and warp buffer bytes (kMoeTileBytes) for routed format t.
+size_t moe_grid_bytes(Type t) {
+    size_t bytes = 0;
+    with_q8_type(t, [&]<Type T>() { bytes = kMoeGridBytes<T>; });
+    return bytes;
+}
+size_t moe_tile_bytes(Type t) {
+    size_t bytes = 0;
+    with_q8_type(t, [&]<Type T>() { bytes = kMoeTileBytes<T>; });
+    return bytes;
+}
+
+// The IQ formats' launches take Qwen4-35B-A3B's sizes (constants in the kernels, kQwen4): their buffers
+// (kMoeIqTileBytes) hold a tile of a gate and an up row or of 8 down rows, and a step of the shared rows.
+bool moe_iq_sizes(Type gate_up, Type down, int n_embd, int n_ff, int n_ff_shared, int k) {
+    const auto iq = [](Type t) { return moe_tile_bytes(t) == kMoeIqTileBytes; };
+    return (!iq(gate_up) && !iq(down)) || (n_embd == 2048 && n_ff == 512 && n_ff_shared == 512 && k == 8);
+}
+
+// moe_down's dynamic shared memory: the routed format's grid, the warps' tiles, the activations, the products the rows
+// keep (first the shared expert's h quantized), within what a block may take besides its tables.
 constexpr size_t kMoeDownMaxShared = 163 * 1024 - sizeof(MoeTables);
-size_t moe_down_shared_bytes(int k, int cols, int shared_cols, int window) {
+size_t moe_down_shared_bytes(Type routed, int k, int cols, int shared_cols, int window) {
     const size_t acts = sizeof(Act) * window * (k * (cols / 32) + shared_cols / 32);
     const size_t kept = sizeof(float) * kMoeDownWarps * kMoeDownRows * (window * k + window);
-    return size_t{kMoeDownWarps} * kTileBytes + acts +
+    return moe_grid_bytes(routed) + kMoeDownWarps * moe_tile_bytes(routed) + acts +
            std::max(kept, sizeof(BlockQ8) * window * static_cast<size_t>(shared_cols / 32));
 }
 
@@ -2307,7 +2519,8 @@ bool moe_fused_supports(Type routed_gate_up, Type routed_down, Type shared_gate_
            k * kMaxColumns <= kMoeMaxSlots && tile_bytes(routed_gate_up, n_embd, 2) > 0 &&
            tile_bytes(shared_gate_up, n_embd, 2) > 0 && tile_bytes(routed_down, n_ff, kMoeDownRows) > 0 &&
            tile_bytes(shared_down, n_ff_shared, kMoeDownRows) > 0 &&
-           moe_down_shared_bytes(k, n_ff, n_ff_shared, kMaxColumns) <= kMoeDownMaxShared;
+           moe_iq_sizes(routed_gate_up, routed_down, n_embd, n_ff, n_ff_shared, k) &&
+           moe_down_shared_bytes(routed_down, k, n_ff, n_ff_shared, kMaxColumns) <= kMoeDownMaxShared;
 }
 
 void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* up, const uint8_t* columns,
@@ -2332,16 +2545,24 @@ void moe_gate_up(Type routed, const uint8_t* const* gate, const uint8_t* const* 
                           x,
                           h,
                           shared_h};
-    const size_t bytes = size_t{kThreads / kWarp} * kTileBytes + sizeof(Act) * window * (cols / 32);
     const int items = slots * rows + shared_rows;  // at most: the unique experts are counted on the GPU
-    const auto launch = [&](auto kernel) {
-        allow_shared(kernel, bytes);
-        kernel<<<std::min(blocks_for(items, kThreads / kWarp), resident_blocks(2)), kThreads, bytes, stream>>>(a);
+    // kernel with `threads` a block, `per_sm` blocks an SM, a warp buffer of `tile` bytes
+    const auto launch = [&](auto kernel, int threads, int per_sm, int tile) {
+        const size_t bytes =
+            moe_grid_bytes(routed) + static_cast<size_t>(threads / kWarp) * tile + sizeof(Act) * window * (cols / 32);
+        allow_shared(kernel, bytes, sizeof(MoeTables));
+        kernel<<<std::min(blocks_for(items, threads / kWarp), resident_blocks(per_sm)), threads, bytes, stream>>>(a);
     };
     if (routed == Type::Q6_K && cols == 2048 && rows == 512 && shared_rows == 512 && k == 8)
-        with_moe_columns(window, [&]<int C>() { launch(moe_gate_up_kernel<C, Type::Q6_K, true>); });
+        with_moe_columns(window,
+                         [&]<int C>() { launch(moe_gate_up_kernel<C, Type::Q6_K, true>, kThreads, 2, kTileBytes); });
     else
-        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_gate_up_kernel<C, TR>); });
+        with_moe(window, routed, [&]<int C, Type TR>() {
+            if constexpr (kMoeIq<TR>)  // at Qwen4-35B-A3B's sizes only (moe_iq_sizes)
+                launch(moe_gate_up_kernel<C, TR, true>, kMoeGateUpThreads<TR, C>, 1, kMoeIqTileBytes);
+            else
+                launch(moe_gate_up_kernel<C, TR>, kThreads, 2, kTileBytes);
+        });
 }
 
 void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, const int8_t* rank, const int32_t* count,
@@ -2382,9 +2603,9 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
         });
         return;
     }
-    const size_t bytes = moe_down_shared_bytes(k, cols, shared_cols, window);
+    const size_t bytes = moe_down_shared_bytes(routed, k, cols, shared_cols, window);
     const auto launch = [&](auto kernel) {
-        allow_shared(kernel, bytes);
+        allow_shared(kernel, bytes, sizeof(MoeTables));
         kernel<<<blocks_for(rows, kMoeDownWarps * kMoeDownRows), kMoeDownWarps * kWarp, bytes, stream>>>(a);
     };
     if (routed == Type::Q6_K && shared_type == Type::Q8_0 && rows == 2048 && cols == 512 && shared_cols == 512 &&
@@ -2397,7 +2618,12 @@ void moe_down(Type routed, const uint8_t* const* down, const uint8_t* columns, c
             moe_down_kernel<7, Type::Q6_K, true>, moe_down_kernel<8, Type::Q6_K, true>};
         launch(exact[window - 1]);
     } else
-        with_moe(window, routed, [&]<int C, Type TR>() { launch(moe_down_kernel<C, TR>); });
+        with_moe(window, routed, [&]<int C, Type TR>() {
+            if constexpr (kMoeIq<TR>)  // at Qwen4-35B-A3B's sizes only (moe_iq_sizes)
+                launch(moe_down_kernel<C, TR, true>);
+            else
+                launch(moe_down_kernel<C, TR>);
+        });
 }
 
 namespace {

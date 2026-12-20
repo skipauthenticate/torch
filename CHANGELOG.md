@@ -7,6 +7,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The GSQ-RCO IQ3_XXS file decodes faster: its experts (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S) run in
+  the two fused launches Q6_K experts use, with the format's grid in shared memory. On review-1 the experts take 4.35
+  ms a window instead of 5.46 one token at a time, and 16.82 instead of 21.15 at eight columns. The README command
+  decodes 89.6 tok/s on code review (79.6 in 0.8.18's release gate), 80.8 on prose (72.7) and 238.7 on repetition
+  (227.5); a sampled server at temperature 1.0 writes 101.4 tok/s instead of 94.1 and thinks at 72.9 instead of
+  67.4. The tokens are the same.
 - Greedy command-line runs of the GSQ-RCO IQ3_XXS file find each token's highest score with fewer weight reads, as
   Q8_0 output heads already did: a 277 MiB index of its Q6_K head (the four leading bits of each weight and both
   scales) bounds every row's score, and only the rows that could still win are read in full. On review-1 the head
