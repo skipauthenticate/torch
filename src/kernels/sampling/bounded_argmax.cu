@@ -29,6 +29,27 @@ struct OutputIndex {
 };
 
 namespace {
+// A Q6_K matrix's unit (32 values, two halves of 16 with an int8 scale each, value d * scale * (q - 32)) keeps the top
+// four of each value's six bits. The two it drops add 0 to 3, so a half's sum of (q - 32) * x is four times the top
+// bits' sum plus the (q - 32) offset, -32 sum x, plus at most 3 times the half's positive values or at least 3 times
+// its negative ones; the bound takes whichever end raises d * scale times it.
+struct Q6Input {
+    int q[8];
+    float scale;
+    int offset[2];    // -32 times each half's sum, as gemv_q8 starts its sums
+    int positive[2];  // offset + 3 times the half's positive values
+    int negative[2];  // offset + 3 times its negative values
+};
+static_assert(sizeof(Q6Input) == 15 * sizeof(int));
+
+struct Q6Index {
+    uint4 high[kBlocks];  // nibble 4h of byte b of word j: the top bits of value 16h + 4j + b
+    uint16_t scale[kBlocks];
+    uint16_t d[kBlocks / 8];  // one a super-block of eight units
+    Q6Input input[kOutputColumns * kUnits];
+    BlockQ8 saved[kOutputColumns * kUnits];
+};
+
 // Pack the leading four bits from each signed byte. Keep the full weights for the exact check.
 __global__ void pack_output(OutputIndex* index, const uint8_t* weights) {
     const int u = blockIdx.x * blockDim.x + threadIdx.x;
@@ -156,18 +177,187 @@ __global__ void refine(const OutputIndex* index, const uint8_t* weights, const A
         keep &= keep - 1;
     }
 }
+
+// ---- Q6_K output matrices: the same search on Q6Index ----
+
+// One thread a unit: value l of sub-block s = 4n + k is ql[64n + 32(k % 2) + l] (nibble k / 2) and bits 2k of
+// qh[32n + l] (gemv_q8's dot_unit<Q6_K>).
+__global__ void q6_pack_output(Q6Index* index, const uint8_t* weights) {
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint8_t* b = weights + int64_t{u / 8} * 210;
+    const int s = u % 8, n = s / 4, k = s % 4;
+    const uint8_t *ql = b + 64 * n + 32 * (k % 2), *qh = b + 128 + 32 * n;
+    unsigned p[4] = {};
+#pragma unroll
+    for (int l = 0; l < 32; l++) {
+        const unsigned q = (ql[l] >> 4 * (k / 2) & 15u) | (qh[l] >> 2 * k & 3u) << 4;
+        p[l % 16 / 4] |= (q >> 2) << (8 * (l % 4) + 4 * (l / 16));
+    }
+    index->high[u] = make_uint4(p[0], p[1], p[2], p[3]);
+    index->scale[u] = static_cast<uint16_t>(load_u16(b + 192 + 8 * n + 2 * k));
+    if (s == 0)
+        index->d[u / 8] = static_cast<uint16_t>(load_u16(b + 208));
+}
+
+__global__ void q6_prepare_input(Q6Input* input, BlockQ8* saved, const BlockQ8* x, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    Q6Input& a = input[i];
+    const auto& b = x[i];
+    saved[i] = b;
+    a.scale = f16_to_f32(b.d);
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+        a.q[k] = reinterpret_cast<const int*>(b.q)[k];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        int sum = 0, pos = 0, neg = 0;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            const int v = b.q[16 * h + k];
+            sum += v;
+            pos += max(0, v);
+            neg += min(0, v);
+        }
+        a.offset[h] = -32 * sum;
+        a.positive[h] = a.offset[h] + 3 * pos;
+        a.negative[h] = a.offset[h] + 3 * neg;
+    }
+}
+
+// upper_scores for Q6Index: a half's term is d * x.scale * scale * (its integer sum), so its sum takes the top end
+// when d and the half's scale have the same sign. Four times the top bits are the nibbles shifted to bits 2-5.
+template <int C, int R>
+__global__ void q6_upper_scores(const Q6Index* index, float* scores) {
+    const int lane = threadIdx.x % kWarp, row = (blockIdx.x * (kThreads / kWarp) + threadIdx.x / kWarp) * R;
+    __shared__ Q6Input input[C * kUnits];
+    for (int i = threadIdx.x; i < C * kUnits * 15; i += kThreads)
+        reinterpret_cast<int*>(input)[i] = reinterpret_cast<const int*>(index->input)[i];
+    __syncthreads();
+    float acc[R][C]{};
+#pragma unroll
+    for (int u = lane; u < kUnits; u += kWarp) {
+        unsigned q[R][8];
+        float d[R];
+        int scale[R][2];
+        bool top[R][2];
+#pragma unroll
+        for (int i = 0; i < R; i++) {
+            const int off = (row + i) * kUnits + u;
+            const auto h = index->high[off];
+            const unsigned sc = index->scale[off];
+            d[i] = f16_to_f32(index->d[off / 8]);
+            scale[i][0] = static_cast<int8_t>(sc & 0xff), scale[i][1] = static_cast<int8_t>(sc >> 8);
+            top[i][0] = (d[i] < 0) == (scale[i][0] < 0), top[i][1] = (d[i] < 0) == (scale[i][1] < 0);
+            const unsigned p[4] = {h.x, h.y, h.z, h.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                q[i][j] = p[j] << 2 & 0x3c3c3c3cu;
+                q[i][j + 4] = p[j] >> 2 & 0x3c3c3c3cu;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+            const auto& x = input[c * kUnits + u];
+#pragma unroll
+            for (int i = 0; i < R; i++) {
+                int sum[2];
+#pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    sum[k] = top[i][k] ? x.positive[k] : x.negative[k];
+#pragma unroll
+                    for (int j = 0; j < 4; j++)
+                        sum[k] = __dp4a(static_cast<int>(q[i][4 * k + j]), x.q[4 * k + j], sum[k]);
+                }
+                acc[i][c] += d[i] * x.scale * static_cast<float>(scale[i][0] * sum[0] + scale[i][1] * sum[1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; c++)
+#pragma unroll
+        for (int i = 0; i < R; i++) {
+            const float v = warp_sum(acc[i][c]);
+            if (lane == 0)
+                scores[c * kOutputRows + row + i] = v;
+        }
+}
+
+// gemv_q8's score of a Q6_K row: dot_unit<Q6_K>'s arithmetic, lanes and butterfly.
+__device__ __forceinline__ float q6_exact_score(const Q6Index* index, const uint8_t* weights, int c, int row) {
+    float result = 0;
+#pragma unroll
+    for (int u = threadIdx.x % kWarp; u < kUnits; u += kWarp) {
+        const Q6Input& x = index->input[c * kUnits + u];
+        const uint8_t* b = weights + (int64_t{row} * kUnits + u) / 8 * 210;
+        const int s = u % 8, n = s / 4, k = s % 4;
+        const uint8_t *ql = b + 64 * n + 32 * (k % 2), *qh = b + 128 + 32 * n;
+        int sum[2] = {x.offset[0], x.offset[1]};
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const unsigned low = load_u32_a2(ql + 4 * j) >> 4 * (k / 2) & 0x0f0f0f0fu;
+            const unsigned high = (load_u32_a2(qh + 4 * j) >> 2 * k & 0x03030303u) << 4;
+            sum[j / 4] = __dp4a(static_cast<int>(low | high), x.q[j], sum[j / 4]);
+        }
+        const unsigned scales = load_u16(b + 192 + 8 * n + 2 * k);
+        const int total = static_cast<int8_t>(scales & 0xff) * sum[0] + static_cast<int8_t>(scales >> 8) * sum[1];
+        result += f16_to_f32(static_cast<uint16_t>(load_u16(b + 208))) * x.scale * static_cast<float>(total);
+    }
+    return warp_sum(result);
+}
+
+__global__ void q6_first_score(const Q6Index* index, const uint8_t* weights, ArgmaxResult* top) {
+    const int c = blockIdx.x, row = top[c].index;
+    if (row < 0 || row >= kOutputRows)
+        return;
+    const float v = q6_exact_score(index, weights, c, row);
+    if (!threadIdx.x)
+        top[c].value = isnan(v) ? -INFINITY : v;
+}
+
+__global__ void q6_refine(const Q6Index* index, const uint8_t* weights, const ArgmaxResult* top, float* scores) {
+    const int c = blockIdx.y, lane = threadIdx.x % kWarp;
+    const int start = blockIdx.x * kThreads + threadIdx.x - lane;
+    float* y = scores + kOutputRows * c + start;
+    unsigned keep = __ballot_sync(0xffffffffu, !(y[lane] < top[c].value));
+    while (keep) {
+        const int k = __ffs(keep) - 1;
+        const float v = q6_exact_score(index, weights, c, start + k);
+        if (!lane)
+            y[k] = v;
+        keep &= keep - 1;
+    }
+}
 }  // namespace
 
-size_t output_index_bytes() {
-    return sizeof(OutputIndex);
+size_t output_index_bytes(Type type) {
+    return type == Type::Q6_K ? sizeof(Q6Index) : sizeof(OutputIndex);
 }
 
-void index_output(OutputIndex* index, const uint8_t* weights, cudaStream_t stream) {
-    pack_output<<<kBlocks / kThreads, kThreads, 0, stream>>>(index, weights);
+void index_output(OutputIndex* index, Type type, const uint8_t* weights, cudaStream_t stream) {
+    if (type == Type::Q6_K)
+        q6_pack_output<<<kBlocks / kThreads, kThreads, 0, stream>>>(reinterpret_cast<Q6Index*>(index), weights);
+    else
+        pack_output<<<kBlocks / kThreads, kThreads, 0, stream>>>(index, weights);
 }
 
-void bounded_argmax(OutputIndex* index, const uint8_t* weights, const BlockQ8* x, float* work, ArgmaxResult* scratch,
-                    ArgmaxResult* out, int columns, cudaStream_t stream) {
+void bounded_argmax(OutputIndex* index, Type type, const uint8_t* weights, const BlockQ8* x, float* work,
+                    ArgmaxResult* scratch, ArgmaxResult* out, int columns, cudaStream_t stream) {
+    if (type == Type::Q6_K) {
+        auto* q6 = reinterpret_cast<Q6Index*>(index);
+        q6_prepare_input<<<(columns + 1) / 2, 128, 0, stream>>>(q6->input, q6->saved, x, columns * kUnits);
+        static void (*const kernels[])(const Q6Index*, float*) = {
+            q6_upper_scores<1, 1>, q6_upper_scores<2, 1>, q6_upper_scores<3, 1>, q6_upper_scores<4, 2>,
+            q6_upper_scores<5, 2>, q6_upper_scores<6, 2>, q6_upper_scores<7, 2>, q6_upper_scores<8, 2>};
+        const int rows_per_block = (kThreads / kWarp) * (columns <= 3 ? 1 : 2);
+        kernels[columns - 1]<<<kOutputRows / rows_per_block, kThreads, 0, stream>>>(q6, work);
+        argmax(work, kOutputRows, scratch, out, stream, columns);
+        q6_first_score<<<columns, kWarp, 0, stream>>>(q6, weights, out);
+        q6_refine<<<dim3(kOutputRows / kThreads, columns), kThreads, 0, stream>>>(q6, weights, out, work);
+        argmax(work, kOutputRows, scratch, out, stream, columns);
+        return;
+    }
     prepare_input<<<(columns + 1) / 2, 128, 0, stream>>>(index->input, index->saved, x, columns * kUnits);
     // Two rows per warp amortize activation reads in the wider windows.
     static void (*const kernels[])(const OutputIndex*, float*) = {
@@ -181,9 +371,11 @@ void bounded_argmax(OutputIndex* index, const uint8_t* weights, const BlockQ8* x
     argmax(work, kOutputRows, scratch, out, stream, columns);
 }
 
-void output_logits(const OutputIndex* index, const uint8_t* weights, float* logits, int first, int columns,
+void output_logits(const OutputIndex* index, Type type, const uint8_t* weights, float* logits, int first, int columns,
                    cudaStream_t stream) {
-    gemv_q8(Type::Q8_0, weights, kOutputRows, kOutputWidth, index->saved + first * kUnits, logits, stream, columns);
+    const BlockQ8* saved =
+        type == Type::Q6_K ? reinterpret_cast<const Q6Index*>(index)->saved : index->saved;  // the window's inputs
+    gemv_q8(type, weights, kOutputRows, kOutputWidth, saved + first * kUnits, logits, stream, columns);
 }
 
 // ---- The draft's head ----

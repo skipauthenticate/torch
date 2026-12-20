@@ -3,6 +3,16 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Greedy command-line runs of the GSQ-RCO IQ3_XXS file find each token's highest score with fewer weight reads, as
+  Q8_0 output heads already did: a 277 MiB index of its Q6_K head (the four leading bits of each weight and both
+  scales) bounds every row's score, and only the rows that could still win are read in full. On review-1 the head
+  takes 1.68 ms a token instead of 2.54 one token at a time, and 2.42 ms instead of 3.98 in windows of six columns.
+  The tokens are the same.
+
 ## [0.8.19] - 2026-12-18
 
 ### Added
