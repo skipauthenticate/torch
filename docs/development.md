@@ -137,6 +137,17 @@ calib-spec.txt --placement calib.txt` with ARGS up to `adaptive-stop`. `build/to
 times every kernel of a token in GB/s against the 180 GB/s ceiling, and `bench/kernel_gates.py FILE` checks that result
 against the decode gates.
 
+`bench/tune_kernels.py MODEL --save RUN.json` is the tuning harness for any model the engine can read the tensor table
+of. It runs `torch_bench_kernels MODEL --matrices` at verify-window widths 1 to 16, 24, 32, 48 and 64 (`--widths`) and
+on prompt chunks of 256 to 4,096 columns (`--chunks`). Every 2-D weight a token multiplies, deduplicated by format and
+shape, is timed on the kernel the engine runs it with: `gemv_q8` or `gemv_bf16` in windows (more than 8 columns in
+launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` cannot run). Each case shows GB/s, TOPS
+and its share of its roofline: its bytes at the 204.8 GB/s peak (streaming reaches about 180) or its operations at the
+85 TOPS int8 tensor-core peak, whichever takes longer. The bytes count the weights once, so a window or chunk split into
+launches of 8 shows what the split costs. `--baseline OLD.json` adds each case's change in time per launch against a
+saved run, and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose kernel refuses a
+width is listed as failing. The harness only times: the bitwise checks stay in ctest.
+
 ### Model parity
 
 `tests/model/parity.py` (standard library only) compares Torch's next-token log-probabilities with those of a second

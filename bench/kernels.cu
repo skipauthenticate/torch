@@ -27,7 +27,19 @@
 // the token and PLE row reads, the routing wait, expert reads on a miss, the copies, and the gaps between launches
 // in the real forward pass.
 //
-// usage: torch_bench_kernels MODEL-00001-of-0000N.gguf [--json FILE] [--ceiling GB/s, default 180] [--columns 1-8]
+// Matrices alone (--matrices; any architecture but qwen4exp, whose forward pass the cases above follow): every 2-D
+// weight a token multiplies, deduplicated by format and shape, on the kernel its format takes (gemv_q8 or gemv_bf16),
+// with no grouping and no small kernels. Windows wider than 8 columns run in launches of 8, as model.cpp's groups()
+// runs them, and their bytes count the weights once: the share of the roofline shows what the split costs. --prefill
+// N runs the matrices as a prompt chunk of N columns: gemm_q8 where gemm_q8_can_run, otherwise the window kernel in
+// launches of 8; the head (a prompt scores its last column only) and BF16 matrices (gemm_bf16) are left out, and
+// times, counts and totals are per chunk. Every case also reports TOPS and its share of the roofline: the
+// larger of bytes at the ceiling and FLOPs at --peak-tops. bench/tune_kernels.py runs a model over window widths and
+// chunk sizes and compares the result with a saved baseline.
+//
+// usage: torch_bench_kernels MODEL-00001-of-0000N.gguf [--json FILE] [--ceiling GB/s, default 180]
+//                            [--columns N: 1-8, any with --matrices] [--matrices] [--prefill N]
+//                            [--peak-tops TOPS, default 85]
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -54,6 +66,7 @@
 #include "gguf/gguf.h"
 #include "kernels/attention/attention.h"
 #include "kernels/deltanet/deltanet.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/gemv/gemv.h"
 #include "kernels/hc/hc.h"
 #include "kernels/moe/moe.h"
@@ -205,10 +218,10 @@ Device<BlockQ8> random_q8(size_t blocks, Rng& rng) {
 }
 
 // Captures launch(0) .. launch(launches - 1) as one CUDA graph and returns microseconds per launch: the mean over
-// kReplays replays that follow one warm-up replay. launch(0) also runs once eagerly first, so lazy loading of the
+// `replays` replays that follow one warm-up replay. launch(0) also runs once eagerly first, so lazy loading of the
 // kernels and attribute opt-ins stay out of the capture.
 template <class Launch>
-double time_graph(cudaStream_t stream, int launches, Launch&& launch) {
+double time_graph(cudaStream_t stream, int launches, Launch&& launch, int replays = kReplays) {
     launch(0);
     TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
     TORCH_CUDA_CHECK(cudaGetLastError());
@@ -227,7 +240,7 @@ double time_graph(cudaStream_t stream, int launches, Launch&& launch) {
     TORCH_CUDA_CHECK(cudaEventCreate(&stop));
     TORCH_CUDA_CHECK(cudaGraphLaunch(exec, stream));  // warm-up
     TORCH_CUDA_CHECK(cudaEventRecord(start, stream));
-    for (int r = 0; r < kReplays; ++r)
+    for (int r = 0; r < replays; ++r)
         TORCH_CUDA_CHECK(cudaGraphLaunch(exec, stream));
     TORCH_CUDA_CHECK(cudaEventRecord(stop, stream));
     TORCH_CUDA_CHECK(cudaEventSynchronize(stop));
@@ -237,7 +250,7 @@ double time_graph(cudaStream_t stream, int launches, Launch&& launch) {
     cudaEventDestroy(stop);
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
-    return static_cast<double>(ms) * 1000.0 / (static_cast<double>(kReplays) * launches);
+    return static_cast<double>(ms) * 1000.0 / (static_cast<double>(replays) * launches);
 }
 
 // Highest GPU clock seen in sysfs while the object lives, in MHz (as in bench/memory_bandwidth.cu).
@@ -288,14 +301,23 @@ struct Row {
     double weight_bytes = 0;  // of which weights
     double us = 0;            // per launch
     int count = 0;            // launches per token
+    double flops = 0;         // per launch; 0 where the harness does not count them
 
     double gbs() const { return bytes / (us * 1e-6) / 1e9; }
+    double tops() const { return flops / (us * 1e-6) / 1e12; }
     double ms_per_token() const { return count * us / 1000.0; }
 };
 
 // Columns of a verify window (--columns): the dense matrix products run on this many inputs at once; bytes count the
 // weights once and the inputs and outputs per column.
 int g_columns = 1;
+int g_prefill = 0;          // --prefill: columns of a prompt chunk, 0 for decode
+double g_peak_tops = 85.0;  // --peak-tops: the int8 tensor-core roof (the Orin's 170 sparse TOPS, dense, at 1.3 GHz)
+
+// A row's share of its roofline, in percent: the time its bytes take at the ceiling or its FLOPs at the peak.
+double percent_of_roofline(const Row& r, double ceiling) {
+    return 100.0 * std::max(r.bytes / (ceiling * 1e3), r.flops / (g_peak_tops * 1e6)) / r.us;
+}
 
 // A matrix-vector product the forward pass runs.
 struct Matvec {
@@ -621,20 +643,102 @@ Row time_matrix(const Matvec& c, cudaStream_t stream, Rng& rng) {
     } else if (c.type == Type::BF16) {
         Device<float> x = random_floats(static_cast<size_t>(c.cols) * T, -1.0f, 1.0f, rng);
         row.bytes = row.weight_bytes + 4.0 * T * (c.cols + c.rows + c.rows2);
+        row.flops = 2.0 * (c.rows + c.rows2) * c.cols * T;
         row.us = time_graph(stream, launches, [&](int i) {
             const uint8_t* w = weights.device() + stride * (static_cast<uint64_t>(i) % copies);
-            kernels::gemv_bf16_pair(w, c.rows, w + c.rows * row_size, c.rows2, c.cols, x.get(), y.get(),
-                                    y.get() + static_cast<size_t>(c.rows) * T, stream, c.silu_scale, T);
+            for (int g = 0; g < T; g += kernels::kMaxColumns)  // a wider window: launches of 8, as model.cpp's groups()
+                kernels::gemv_bf16_pair(w, c.rows, w + c.rows * row_size, c.rows2, c.cols,
+                                        x.get() + static_cast<size_t>(g) * c.cols,
+                                        y.get() + static_cast<size_t>(g) * c.rows,
+                                        y.get() + static_cast<size_t>(T) * c.rows + static_cast<size_t>(g) * c.rows2,
+                                        stream, c.silu_scale, std::min(kernels::kMaxColumns, T - g));
         });
     } else {
         const size_t blocks = static_cast<size_t>(c.cols) / 32;
         Device<BlockQ8> x = random_q8(blocks * T, rng);
         row.bytes = row.weight_bytes + T * (static_cast<double>(blocks * sizeof(BlockQ8)) + 4.0 * c.rows);
+        row.flops = 2.0 * c.rows * c.cols * T;
         row.us = time_graph(stream, launches, [&](int i) {
-            kernels::gemv_q8(c.type, weights.device() + stride * (static_cast<uint64_t>(i) % copies), c.rows, c.cols,
-                             x.get(), y.get(), stream, T);
+            for (int g = 0; g < T; g += kernels::kMaxColumns)  // a wider window: launches of 8, as model.cpp's groups()
+                kernels::gemv_q8(c.type, weights.device() + stride * (static_cast<uint64_t>(i) % copies), c.rows,
+                                 c.cols, x.get() + g * blocks, y.get() + static_cast<size_t>(g) * c.rows, stream,
+                                 std::min(kernels::kMaxColumns, T - g));
         });
     }
+    return row;
+}
+
+// Every 2-D weight a token multiplies, deduplicated by format and shape with its count (--matrices): the lookup tables
+// (token_embd), routed experts (3-D), the draft blocks (nextn_predict_layers) and, for a prompt chunk, the head (its
+// last column only) are left out.
+std::vector<Matvec> matrix_cases(const gguf::File& file) {
+    const std::string arch = file.get<std::string>("general.architecture").value_or("");
+    const uint32_t trunk = file.get<uint32_t>(arch + ".block_count").value_or(0) -
+                           file.get<uint32_t>(arch + ".nextn_predict_layers").value_or(0);
+    std::vector<Matvec> cases;
+    std::map<std::tuple<Type, int, int>, size_t> index;
+    for (const gguf::TensorInfo& t : file.tensors()) {
+        const std::string name = short_name(t.name);
+        const bool draft = t.name.rfind("blk.", 0) == 0 && std::stoul(t.name.substr(4)) >= trunk;
+        const bool head = name.rfind("output", 0) == 0;
+        const Type type = model::matrix_type(t);
+        // 2-D by its shape, not n_dims: some writers pad every shape to four dimensions (Glimmer's file).
+        if (t.shape[2] != 1 || t.shape[3] != 1 || t.shape[1] < 2 || t.shape[0] % 32 != 0 || name.empty() ||
+            name.find("token_embd") != std::string::npos || draft || (head && g_prefill > 0) ||
+            (type != Type::BF16 && !kernels::gemv_q8_supports(type)))
+            continue;
+        const int rows = static_cast<int>(t.shape[1]), cols = static_cast<int>(t.shape[0]);
+        auto [at, fresh] = index.try_emplace({type, rows, cols}, cases.size());
+        if (fresh)
+            cases.push_back({type == Type::BF16 ? "gemv_bf16" : "gemv_q8", name, type, rows, cols, false});
+        Matvec& c = cases[at->second];
+        if (!fresh && c.name.find(name) == std::string::npos)
+            c.name += "/" + name;
+        ++c.count;
+    }
+    return cases;
+}
+
+// A matrix over a prompt chunk of g_prefill columns on gemm_q8, rotated through copies like time_matrix (a few replays:
+// a launch of a wide chunk takes tens of milliseconds).
+Row time_prefill(const Matvec& c, cudaStream_t stream, Rng& rng) {
+    const int n = g_prefill, units = c.cols / 32;
+    if (!kernels::gemm_q8_can_run(c.type, c.cols, n)) {
+        // A chunk runs this format on the window kernel in launches of kMaxColumns columns (model.cpp's groups()):
+        // timed at 8 columns, the row is the chunk's ceil(n / 8) launches against the chunk's own bytes and FLOPs.
+        const int window = std::exchange(g_columns, kernels::kMaxColumns);
+        Row row = time_matrix(c, stream, rng);
+        g_columns = window;
+        row.us *= (n + kernels::kMaxColumns - 1) / kernels::kMaxColumns;
+        row.bytes = row.weight_bytes + (row.bytes - row.weight_bytes) * n / kernels::kMaxColumns;
+        row.flops = row.flops * n / kernels::kMaxColumns;
+        return row;
+    }
+    const uint64_t matrix_bytes =
+        static_cast<uint64_t>(c.rows) * row_bytes(*type_info(static_cast<uint32_t>(c.type)), c.cols);
+    const uint64_t stride = round_up(matrix_bytes, 256), copies = copies_for(matrix_bytes);
+    Pinned weights(stride * copies);
+    fill_weights(c.type, weights.host(), matrix_bytes, rng);
+    for (uint64_t i = 1; i < copies; ++i)
+        std::memcpy(weights.host() + i * stride, weights.host(), matrix_bytes);
+    Device<BlockQ8> xq = random_q8(static_cast<size_t>(units) * n, rng);
+    Device<uint8_t> memory(kernels::q8_columns_bytes(units, n));
+    const kernels::Q8Columns x = kernels::q8_columns_at(memory.get(), units, n);
+    kernels::q8_to_columns(xq.get(), x, stream);
+    Device<float> y(static_cast<size_t>(c.rows) * n);
+
+    Row row{"gemm_q8", c.name, c.format(), c.shape()};
+    row.weight_bytes = static_cast<double>(matrix_bytes);
+    row.bytes = row.weight_bytes + static_cast<double>(n) * (units * 38.0 + 4.0 * c.rows);  // Q8Columns: 38 B a unit
+    row.flops = 2.0 * c.rows * c.cols * n;
+    row.count = c.count;
+    row.us = time_graph(
+        stream, static_cast<int>(copies),
+        [&](int i) {
+            kernels::gemm_q8(c.type, weights.device() + stride * (static_cast<uint64_t>(i) % copies), c.rows, c.cols, x,
+                             y.get(), stream);
+        },
+        5);
     return row;
 }
 
@@ -1089,12 +1193,19 @@ Totals totals_of(const std::vector<Row>& rows) {
 }
 
 void print_table(const std::vector<Row>& rows, const Totals& t, double ceiling) {
-    std::printf("\n%-16s %-36s %-8s %-11s %9s %9s %8s %6s %5s %10s\n", "kernel", "case", "format", "shape", "MB/launch",
-                "us/launch", "GB/s", "% ceil", "count", "ms/token");
+    const char* per = g_prefill > 0 ? "ms/chunk" : "ms/token";
+    const std::string each = g_prefill > 0 ? "chunk" : g_columns > kernels::kMaxColumns ? "window" : "launch";
+    std::printf("\n%-16s %-36s %-8s %-11s %9s %9s %8s %6s %6s %5s %10s\n", "kernel", "case", "format", "shape",
+                ("MB/" + each).c_str(), ("us/" + each).c_str(), "GB/s", "TOPS", "% roof", "count", per);
     for (const Row& r : rows) {
-        std::printf("%-16s %-36.36s %-8s %-11s %9.3f %9.2f %8.1f %5.0f%% %5d %10.3f\n", r.kernel.c_str(),
-                    r.name.c_str(), r.format.c_str(), r.shape.c_str(), r.bytes / 1e6, r.us, r.gbs(),
-                    100.0 * r.gbs() / ceiling, r.count, r.ms_per_token());
+        std::printf("%-16s %-36.36s %-8s %-11s %9.3f %9.2f %8.1f %6.2f %5.0f%% %5d %10.3f\n", r.kernel.c_str(),
+                    r.name.c_str(), r.format.c_str(), r.shape.c_str(), r.bytes / 1e6, r.us, r.gbs(), r.tops(),
+                    percent_of_roofline(r, ceiling), r.count, r.ms_per_token());
+    }
+    if (g_prefill > 0) {
+        std::printf("\nsummed kernel time per chunk   %9.3f ms (%d columns)\n", t.ms, g_prefill);
+        std::printf("prompt rate, these kernels    %9.0f tok/s\n", g_prefill * 1000.0 / t.ms);
+        return;
     }
     std::printf("\nsummed kernel time per token   %9.3f ms\n", t.ms);
     std::printf("bytes per token                %9.3f GB (weights %.3f GB)\n", t.bytes / 1e9, t.weight_bytes / 1e9);
@@ -1116,8 +1227,8 @@ std::string json_string(const std::string& s) {
     return out + "\"";
 }
 
-void write_json(const char* path, const std::vector<Row>& rows, const Totals& t, double ceiling, long peak_mhz,
-                const std::string& model, const std::string& power_mode) {
+void write_json(const char* path, const std::vector<Row>& rows, const std::vector<std::string>& failed, const Totals& t,
+                double ceiling, long peak_mhz, const std::string& model, const std::string& power_mode) {
     std::FILE* f = std::fopen(path, "w");
     if (f == nullptr)
         throw Error(std::string("Cannot write ") + path + "; choose a writable path for --json.");
@@ -1128,45 +1239,41 @@ void write_json(const char* path, const std::vector<Row>& rows, const Totals& t,
                  json_string(TORCH_GIT_SHA).c_str(),
                  json_string(std::filesystem::path(model).filename().string()).c_str(),
                  json_string(power_mode).c_str());
-    std::fprintf(f, "  \"gpu_clock_peak_mhz\": %ld,\n  \"ceiling_gbs\": %.1f,\n  \"columns\": %d,\n  \"cases\": [\n",
-                 peak_mhz, ceiling, g_columns);
+    std::fprintf(
+        f,
+        "  \"gpu_clock_peak_mhz\": %ld,\n  \"ceiling_gbs\": %.1f,\n  \"peak_tops\": %.1f,\n  \"columns\": %d,\n"
+        "  \"prefill\": %d,\n  \"cases\": [\n",
+        peak_mhz, ceiling, g_peak_tops, g_columns, g_prefill);
     for (size_t i = 0; i < rows.size(); ++i) {
         const Row& r = rows[i];
         std::fprintf(f,
                      "    {\"kernel\": %s, \"case\": %s, \"format\": %s, \"shape\": %s, \"bytes\": %.0f, "
-                     "\"weight_bytes\": %.0f, \"us\": %.3f, \"gbs\": %.2f, \"percent_of_ceiling\": %.1f, "
-                     "\"count_per_token\": %d, \"ms_per_token\": %.5f}%s\n",
+                     "\"weight_bytes\": %.0f, \"flops\": %.0f, \"us\": %.3f, \"gbs\": %.2f, \"tops\": %.3f, "
+                     "\"percent_of_ceiling\": %.1f, \"percent_of_roofline\": %.1f, \"count_per_token\": %d, "
+                     "\"ms_per_token\": %.5f}%s\n",
                      json_string(r.kernel).c_str(), json_string(r.name).c_str(), json_string(r.format).c_str(),
-                     json_string(r.shape).c_str(), r.bytes, r.weight_bytes, r.us, r.gbs(), 100.0 * r.gbs() / ceiling,
-                     r.count, r.ms_per_token(), i + 1 < rows.size() ? "," : "");
+                     json_string(r.shape).c_str(), r.bytes, r.weight_bytes, r.flops, r.us, r.gbs(), r.tops(),
+                     100.0 * r.gbs() / ceiling, percent_of_roofline(r, ceiling), r.count, r.ms_per_token(),
+                     i + 1 < rows.size() ? "," : "");
     }
+    std::fprintf(f, "  ],\n  \"failed\": [");
+    for (size_t i = 0; i < failed.size(); ++i)
+        std::fprintf(f, "%s%s", i > 0 ? ", " : "", json_string(failed[i]).c_str());
     std::fprintf(f,
-                 "  ],\n  \"totals\": {\"kernel_ms_per_token\": %.4f, \"bytes_per_token\": %.0f, "
+                 "],\n  \"totals\": {\"kernel_ms_per_token\": %.4f, \"bytes_per_token\": %.0f, "
                  "\"weight_bytes_per_token\": %.0f, \"tokens_per_second\": %.2f, \"launches_per_token\": %d, "
                  "\"small_launches_per_token\": %d, \"small_launch_ms_per_token\": %.4f}\n}\n",
-                 t.ms, t.bytes, t.weight_bytes, 1000.0 / t.ms, t.launches, t.small_launches, t.small_ms);
+                 t.ms, t.bytes, t.weight_bytes, std::max(g_prefill, 1) * 1000.0 / t.ms, t.launches, t.small_launches,
+                 t.small_ms);
     std::fclose(f);
 }
 
-int run(const std::string& model, const char* json_path, double ceiling) {
-    const gguf::File file = gguf::File::open_model(model, /*header_only=*/true);
+// One decoded token of a qwen4exp model as the forward pass launches it.
+void time_forward(const gguf::File& file, cudaStream_t stream, Rng& rng, std::vector<Row>& rows) {
     const model::Config cfg = model::Config::read(file);
     int swiglu_launches = 0;  // the shared experts' SwiGLU, where their gate and up are not one group launch
     int silu_launches = 0;    // silu_scale, where a mixer's down projection is not BF16
     const std::vector<Matvec> cases = matvec_cases(file, cfg, swiglu_launches, silu_launches);
-
-    cudaStream_t stream = nullptr;
-    TORCH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    kernels::upload_iq_tables();
-    int sms = 0;
-    TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-    const std::string power_mode = command_output("nvpmodel -q 2>/dev/null | head -1");
-    std::printf("torch_bench_kernels %s, %d SMs, power mode: %s, ceiling %.0f GB/s\n", TORCH_GIT_SHA, sms,
-                power_mode.c_str(), ceiling);
-    ClockSampler clock;
-
-    Rng rng;
-    std::vector<Row> rows;
     std::map<int, int> quantize_counts;
     for (const Matvec& c : cases) {
         std::fprintf(stderr, "  %-16s %-34s %-8s %s x%d\n", c.kernel.c_str(), c.name.c_str(), c.format().c_str(),
@@ -1190,14 +1297,57 @@ int run(const std::string& model, const char* json_path, double ceiling) {
     for (const Matvec& c : cases)
         collapse_launches -= c.collapse_hc > 0 ? c.count : 0;
     time_small_kernels(cfg, quantize_counts, swiglu_launches, silu_launches, collapse_launches, stream, rng, rows);
+}
+
+int run(const std::string& model, const char* json_path, double ceiling, bool matrices) {
+    const gguf::File file = gguf::File::open_model(model, /*header_only=*/true);
+    matrices = matrices || g_prefill > 0 || file.get<std::string>("general.architecture") != "qwen4exp";
+    if (!matrices && g_columns > kernels::kMaxColumns)
+        throw Error("The forward pass takes windows of 1 to 8 columns; add --matrices to time wider ones.");
+    cudaStream_t stream = nullptr;
+    TORCH_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    kernels::upload_iq_tables();
+    int sms = 0;
+    TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    const std::string power_mode = command_output("nvpmodel -q 2>/dev/null | head -1");
+    std::printf("torch_bench_kernels %s, %d SMs, power mode: %s, ceiling %.0f GB/s\n", TORCH_GIT_SHA, sms,
+                power_mode.c_str(), ceiling);
+    ClockSampler clock;
+
+    Rng rng;
+    std::vector<Row> rows;
+    std::vector<std::string> failed;  // matrices a kernel refused at this width or chunk (a launch error)
+    if (matrices) {
+        for (const Matvec& c : matrix_cases(file)) {
+            std::fprintf(stderr, "  %-16s %-34s %-8s %s x%d\n", c.kernel.c_str(), c.name.c_str(), c.format().c_str(),
+                         c.shape().c_str(), c.count);
+            if (g_prefill > 0 && c.type == Type::BF16) {
+                std::fprintf(stderr, "    left out: prompt chunks run BF16 on gemm_bf16 (TORCH_PREFILL_STAGES)\n");
+                continue;
+            }
+            try {  // time_graph's first launch runs outside any capture, so a refused launch leaves nothing behind
+                rows.push_back(g_prefill > 0 ? time_prefill(c, stream, rng) : time_matrix(c, stream, rng));
+            } catch (const Error& e) {
+                cudaGetLastError();  // a refused call also leaves its error as the last one: clear it for the next case
+                failed.push_back(c.name + " " + c.format() + " " + c.shape() + ": " + e.what());
+                std::fprintf(stderr, "    fails: %s\n", e.what());
+            }
+        }
+        if (rows.empty())  // say why instead of writing an empty table
+            throw Error(failed.empty() ? model + " has no 2-D weight the matrix kernels read."
+                                       : "Every matrix fails at this width or chunk; the first: " + failed[0]);
+    } else
+        time_forward(file, stream, rng, rows);
     TORCH_CUDA_CHECK(cudaStreamDestroy(stream));
 
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ms_per_token() > b.ms_per_token(); });
     const Totals totals = totals_of(rows);
     print_table(rows, totals, ceiling);
+    for (const std::string& f : failed)
+        std::printf("fails: %s\n", f.c_str());
     std::printf("highest GPU clock seen: %ld MHz\n", clock.peak_mhz());
     if (json_path != nullptr)
-        write_json(json_path, rows, totals, ceiling, clock.peak_mhz(), model, power_mode);
+        write_json(json_path, rows, failed, totals, ceiling, clock.peak_mhz(), model, power_mode);
     return 0;
 }
 
@@ -1205,9 +1355,11 @@ int run(const std::string& model, const char* json_path, double ceiling) {
 }  // namespace torch::bench
 
 int main(int argc, char** argv) {
+    using namespace torch::bench;
     std::string model;
     const char* json_path = nullptr;
     double ceiling = 180.0;
+    bool matrices = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--json" && i + 1 < argc)
@@ -1215,20 +1367,26 @@ int main(int argc, char** argv) {
         else if (arg == "--ceiling" && i + 1 < argc)
             ceiling = std::atof(argv[++i]);
         else if (arg == "--columns" && i + 1 < argc)
-            torch::bench::g_columns = std::atoi(argv[++i]);
+            g_columns = std::atoi(argv[++i]);
+        else if (arg == "--prefill" && i + 1 < argc)
+            g_prefill = std::atoi(argv[++i]);
+        else if (arg == "--peak-tops" && i + 1 < argc)
+            g_peak_tops = std::atof(argv[++i]);
+        else if (arg == "--matrices")
+            matrices = true;
         else if (arg.rfind("--", 0) != 0 && model.empty())
             model = arg;
         else
             model.clear(), ceiling = 0;
     }
-    if (model.empty() || ceiling <= 0 || torch::bench::g_columns < 1 || torch::bench::g_columns > 8) {
+    if (model.empty() || ceiling <= 0 || g_peak_tops <= 0 || g_columns < 1 || g_prefill < 0) {
         std::fprintf(stderr,
                      "usage: torch_bench_kernels MODEL-00001-of-0000N.gguf [--json FILE] [--ceiling GB/s] "
-                     "[--columns 1-8]\n");
+                     "[--columns N] [--matrices] [--prefill N] [--peak-tops TOPS]\n");
         return 2;
     }
     try {
-        return torch::bench::run(model, json_path, ceiling);
+        return run(model, json_path, ceiling, matrices);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "torch_bench_kernels: %s\n", e.what());
         return 1;

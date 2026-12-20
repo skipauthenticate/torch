@@ -44,6 +44,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `tests/tools/tokenizer_export_test.py --against BASE_TOKENIZER_JSON DIR`: a model's exported tokenizer against its
   base model's tokenizer.json, for any model and without goldens: the vocabulary, every id's decoding, and the ids of
   the test's texts and chats and of the speed prompts ([development.md](docs/development.md#inspecting-a-model-file)).
+- `bench/tune_kernels.py`, a kernel tuning harness for any model: every matrix of the file at verify-window widths 1 to
+  64 and on prompt chunks of 256 to 4,096, in GB/s, TOPS and as a share of its roofline, saved as JSON and compared with
+  a saved baseline. `torch_bench_kernels` gains `--matrices` (every 2-D weight on its kernel, for any architecture),
+  windows wider than 8 columns there, and `--prefill N` (`gemm_q8` on a chunk of N columns)
+  ([development.md](docs/development.md#benchmarks)).
 
 ### Changed
 
