@@ -146,9 +146,9 @@ launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` ca
 and its share of its roofline: its bytes at the 204.8 GB/s peak (streaming reaches about 180) or its operations at the
 85 TOPS int8 tensor-core peak, whichever takes longer. The bytes count the weights once, so a window or chunk split into
 launches of 8 shows what the split costs. Each width's total is the time of one window over every matrix, with the
-tokens a second it gives when the draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time per launch against a
-saved run, and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose kernel refuses a
-width is listed as failing. The harness only times: the bitwise checks stay in ctest.
+tokens a second it gives when the draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time
+per launch against a saved run, and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose
+kernel refuses a width is listed as failing. The harness only times: the bitwise checks stay in ctest.
 
 ### Model parity
 
@@ -378,7 +378,9 @@ The development board is shared with other work, a server among it. Each kind of
   lock shared. A single-file compile (one compiler process, no `-j`) takes a lock of its own instead, so a kernel
   iteration never waits behind full builds; at most one runs beside the one full build.
 - A timed run holds the quiet lock alone, so no build runs beside it, and each engine process holds the board's GPU
-  lock. A long run that times nothing, such as training, keeps every build out the same way for its whole length.
+  lock. While it waits for the quiet lock it holds the build locks, so new builds queue behind it instead of keeping the
+  quiet lock busy, and once it has the locks it checks again that the server is idle before stopping it. A long run that
+  times nothing, such as training, keeps every build out the same way for its whole length.
 - A kernel microbenchmark on synthetic weights (`torch_bench_kernels`, `bench/tune_kernels.py`: they read only the
   GGUF header) needs no model, so it runs beside the server without stopping it: once the server is listening (its
   model loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running or due. It
