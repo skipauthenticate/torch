@@ -2935,8 +2935,8 @@ void gemm_q8_collapse(const uint8_t* w, int cols, const Q8Columns& x, const floa
 
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream) {
     const TypeInfo& info = *type_info(static_cast<uint32_t>(type));
-    if (!gemm_q8_can_run(type, cols, x.columns) || rows < 1 || cols % static_cast<int>(info.block_elements) != 0 ||
-        x.units != cols / 32 || x.columns < 1)
+    if (!gemm_q8_supports(type) || !(gemm_q8_fits(cols) || type == Type::Q8_0) || rows < 1 ||
+        cols % static_cast<int>(info.block_elements) != 0 || x.units != cols / 32 || x.columns < 1)
         throw Error(
             "gemm_q8 takes Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL or Q8_0 rows (of whole blocks, with a supported width and "
             "column count) and their columns.");

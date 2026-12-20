@@ -68,7 +68,8 @@ inline bool gemm_q8_can_run(Type type, int cols, int columns) {
 
 // y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. Any number of rows (the
 // kernel's tiles are 16 rows, 64 for wide Q8_0 rows; a short last one costs a whole tile), cols a whole number of the
-// format's blocks that gemm_q8_can_run accepts, and x.units == cols / 32.
+// format's blocks that gemm_q8_fits, or any for Q8_0 (rows past shared memory stream once per 32 columns, at any
+// column count: the block drafter's 16), and x.units == cols / 32.
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream);
 
 // A mixer's up projection and hc_collapse in one launch, for a chunk: w is hc * n_embd Q8_0 rows of `cols` values (the

@@ -97,6 +97,8 @@ if(TORCH_CUDA)
     src/kernels/vision/vision.cu
     src/kernels/sampling/argmax.cu
     src/kernels/sampling/bounded_argmax.cu
+    src/kernels/block_draft/block_draft.cu
+    src/model/block_draft.cpp
     src/model/draft.cpp
     src/kernels/sampling/sample.cu
     src/kernels/window/window.cu

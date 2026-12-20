@@ -529,7 +529,7 @@ int main() {
         // Long Q8_0 mixer rows keep each canonical lane's sum across all 320 weight blocks.
         CHECK(kernels::gemm_q8_fits(6144) && !kernels::gemm_q8_fits(10240));
         CHECK(!kernels::gemm_q8_can_run(Type::Q8_0, 10240, 63) && !kernels::gemm_q8_can_run(Type::Q6_K, 10240, 64));
-        for (const int columns : {64, 65, 257})
+        for (const int columns : {16, 64, 65, 257})  // 16: the block drafter's rows (model/block_draft.cpp)
             check_shape(Type::Q8_0, 320, 10240, columns, 640u + static_cast<uint32_t>(columns));
         for (const auto& [rows, cols] : {std::pair{10240, 320}, {10240, 2560}, {2560, 2560}, {2560, 640}})
             for (const int columns : {9, 300})
