@@ -58,7 +58,7 @@ The unit tests:
 | `dequant` | The CPU reference dequantization of all 16 formats against the numpy reference's values in `tests/fixtures/quant_blocks.bin` |
 | `gguf` | The reader on `tests/fixtures/tiny.gguf`, and on truncated and corrupt headers the test builds |
 | `tokenizer_export` | `torch inspect --export-tokenizer` on small headers the test builds: JSON escapes, the added tokens' flags, unused ids left out, and the files it refuses |
-| `inspect_json`, `inspect_header_only` | `torch inspect` on the fixture, and on a copy of it cut inside the tensor data |
+| `inspect_json`, `inspect_header_only`, `inspect_check` | `torch inspect` on the fixture, on a copy of it cut inside the tensor data, and `--check`, which opens the fixture as loading does and refuses it (shard 1 of 2 under another name) |
 
 With the sanitizers:
 
@@ -471,6 +471,14 @@ a file that stops after its tensor table, so the first 11 MiB of shard 1 shows t
 curl -L -r 0-11534335 -o shard1-head.gguf \
   'https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf'
 build/torch inspect --header-only shard1-head.gguf
+```
+
+`--check` reads the model's config and binds every weight by name and shape as loading does, without the GPU, so a file
+the loader refuses fails in under a second (0.02 s on the Orin) instead of at the start of a run (a build without CUDA
+reads the config only):
+
+```sh
+build/torch inspect --check MODEL-00001-of-0000N.gguf
 ```
 
 `--export-tokenizer DIR` writes the tokenizer and chat template from the same file ([model-files.md](model-files.md),

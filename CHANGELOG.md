@@ -51,6 +51,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   ([development.md](docs/development.md#benchmarks)).
 - [adding-a-model.md](docs/adding-a-model.md): the steps from a new GGUF file to a README row, each with its
   acceptance check.
+- `torch inspect --check`: reads a model's config and binds every weight by name and shape as loading does, without
+  the GPU, so a file the loader refuses fails in under a second
+  ([development.md](docs/development.md#inspecting-a-model-file)).
 
 ### Changed
 

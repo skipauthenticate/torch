@@ -45,7 +45,11 @@ add_test(NAME inspect_header_only
          COMMAND sh -c "head -c 600 \"$0\" > \"$1\" && \"$2\" inspect --header-only \"$1\" && ! \"$2\" inspect \"$1\""
                  ${fixtures}/tiny.gguf ${cut} $<TARGET_FILE:torch>)
 
-set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
+# --check opens the model as loading does, so tiny.gguf (shard 1 of 2, under another name) is refused for that.
+add_test(NAME inspect_check COMMAND torch inspect --check ${fixtures}/tiny.gguf)
+set_tests_properties(inspect_check PROPERTIES PASS_REGULAR_EXPRESSION "so the other shards cannot be found")
+
+set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only inspect_check PROPERTIES LABELS unit)
 
 if(TORCH_FUZZ)
   add_executable(gguf_fuzz fuzz/gguf_fuzz.cpp)
