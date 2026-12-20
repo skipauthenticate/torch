@@ -273,9 +273,23 @@ Result Generator::generate(const Request& r, const Observer& o) {
             o.on_window(i, kept, width, chunked, ms);
         int32_t next = -1;
         for (size_t t = chunked ? kept - 1 : 0; t < kept; ++t)  // a chunk has its last position's results
-            if (i + t + 1 == sequence.size())                   // greedy: the GPU's argmax, ties to the lowest id
-                next = r.sample ? m_.sample(params, chunked ? 0 : static_cast<int>(t), 1)[0]
-                                : m_.argmax(chunked ? 0 : static_cast<int>(t));
+            if (i + t + 1 == sequence.size()) {                 // greedy: the GPU's argmax, ties to the lowest id
+                const int column = chunked ? 0 : static_cast<int>(t);
+                // a constrained request draws from the tokens the caller allows, who sees the token it would draw
+                // without them (a sampled draw is a function of the position: drawing twice changes nothing); that
+                // counts in the decode time
+                if (o.on_allowed && sequence.size() < total) {
+                    const auto mask_start = Clock::now();
+                    const int32_t unmasked = r.sample ? m_.sample(params, column, 1)[0] : m_.argmax(column);
+                    if (o.on_allowed(m_.allowed(), unmasked))
+                        m_.constrain(column);
+                    else
+                        total = sequence.size(), out.stopped = true;
+                    if (i >= prompt.size())
+                        out.decode_ms += ms_since(mask_start);
+                }
+                next = r.sample ? m_.sample(params, column, 1)[0] : m_.argmax(column);
+            }
         // The prompt's last prefill chunk: the chunk buffer's lend (Model::lend_chunk) reads its experts from the SSD
         // while the draft's KV-only passes over the chunk run, and is joined before anything else uses the model.
         std::future<int> early;

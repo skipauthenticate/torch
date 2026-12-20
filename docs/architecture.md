@@ -490,6 +490,15 @@ API names them; the file recommends top_k 20, top_p 0.95, temperature 1.0 [file]
 the request has generated, from zero on every request, as the API penalises the text generated so far: counting a
 4,096-token prompt would make common tokens impossible at frequency_penalty 0.5. Benchmarks run greedy.
 
+A request can restrict each generated token to a set its caller gives (C API ABI 8, `allowed`): the server's JSON
+answers, whose grammar (llguidance, in the server) gives the tokens that can continue the JSON. The engine sets every
+other logit to minus infinity and takes the argmax again before the argmax or the sampler reads it, so a mask that
+allows everything draws the unconstrained tokens. The callback also gets the token the request would draw without
+the mask (the argmax, or the sampler's draw over every logit: the random number is a function of the request's seed
+and the position, so drawing again after the mask uses the same one); with tools the server follows those tokens
+to tell a call from the JSON. Such a request runs one token a window: a draft or a copied passage would need the
+grammar's state after each drafted token. Requests without a mask run the same launches as before.
+
 ### 14. Measured, not guessed
 
 Every kernel has a microbenchmark that reports achieved GB/s against the bytes it must move, and CI fails a kernel

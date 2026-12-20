@@ -6,8 +6,10 @@
  * max_tokens and after a stop id (greedy or sampled alike). A prompt that ends with the answer's first two or more ids
  * (the start of a call the server wrote) gets the rest of it, as a model would go on. Windows of TORCH_STUB_WINDOW
  * tokens when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window
- * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each image's
- * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. The
+ * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each
+ * image's tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A
+ * constrained request (ABI 8: params.allowed, whose unmasked token is the answer's next one) goes one token a window,
+ * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). The
  * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
@@ -55,11 +57,11 @@ static struct {
     int32_t checkpoints[MAX_IDS];
     uint8_t kinds[MAX_IDS];
     torch_engine_params params; /* its stop_ids point at the copy above: the caller's array is gone after the call */
-    int cancelled_by_progress, stopped_by_tokens, requests;
+    int cancelled_by_progress, stopped_by_tokens, requests, refused;
     int32_t images[64][4], n_images; /* width, height, start, a hash of the pixels */
 } last_request;
 
-enum { IMAGE_TOKEN = 248056 };
+enum { IMAGE_TOKEN = 248056, VOCAB = 248320 };
 
 /* FNV-1a over an image's size and pixels */
 static uint32_t image_hash(const torch_engine_image* im) {
@@ -161,6 +163,19 @@ static void remember(torch_engine* e, const int32_t* ids, int32_t n, int kind) {
     *slot = (struct saved_prefix){copy, n, kind, ++e->age};
 }
 
+/* A constrained request's next token: the answer's when the mask allows it, else the lowest allowed id (refused), or
+ * -1 when none is. */
+static int32_t allowed_token(const uint32_t* mask, int32_t token) {
+    if (token >= 0 && token < VOCAB && mask[token / 32] >> (token % 32) & 1u)
+        return token;
+    for (int32_t t = 0; t < VOCAB; ++t)
+        if (mask[t / 32] >> (t % 32) & 1u) {
+            ++last_request.refused;
+            return t;
+        }
+    return -1;
+}
+
 static int valid_stats(uint32_t size) {
     return size == sizeof(torch_engine_stats) || size == offsetof(torch_engine_stats, restored_tier);
 }
@@ -181,7 +196,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
-        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, images) &&
+        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, allowed) &&
+         p->struct_size != offsetof(torch_engine_params, images) &&
          p->struct_size != offsetof(torch_engine_params, checkpoints)) ||
         p->max_tokens < 1 || (stats && !valid_stats(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
         (p->speculative && !e->has_draft) || n_ids + p->max_tokens > e->context) {
@@ -190,7 +206,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         return TORCH_ENGINE_INVALID;
     }
     const int marks = p->struct_size >= offsetof(torch_engine_params, images) ? p->n_checkpoints : 0;
-    const int n_images = p->struct_size == sizeof(*p) ? p->n_images : 0;
+    const int n_images = p->struct_size >= offsetof(torch_engine_params, allowed) ? p->n_images : 0;
+    const torch_engine_on_allowed allowed = p->struct_size == sizeof(*p) ? p->allowed : NULL;
     /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
     int32_t* keyed = malloc(sizeof(int32_t) * (size_t)n_ids);
     memcpy(keyed, ids, sizeof(int32_t) * (size_t)n_ids);
@@ -254,6 +271,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         memcpy(last_request.stop_ids, p->stop_ids, sizeof(int32_t) * (size_t)last_request.params.n_stop_ids);
     last_request.params.stop_ids = last_request.stop_ids;
     last_request.cancelled_by_progress = 0, last_request.stopped_by_tokens = 0, ++last_request.requests;
+    last_request.refused = 0;
 
     /* the session: keep the previous request's stable prefix when this prompt starts with it */
     int32_t cached = 0;
@@ -293,16 +311,29 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     for (int32_t k = count < n_ids ? count : n_ids; k >= 2 && !at; --k)
         if (!memcmp(answer, ids + n_ids - k, sizeof(int32_t) * (size_t)k))
             at = k;
-    const int32_t window = p->speculative ? e->window : 1;
+    const int32_t window = p->speculative && !allowed ? e->window : 1;
     int32_t windows = 0;
+    uint32_t mask[(VOCAB + 31) / 32]; /* the tokens allowed next */
     while (status == TORCH_ENGINE_OK && generated < p->max_tokens && count > 0) {
         int32_t out[64], n = 0, stop = 0;
+        if (allowed && allowed(user, mask, (VOCAB + 31) / 32, answer[at % count])) { /* unmasked: the answer's */
+            stopped = 1;
+            finish = TORCH_ENGINE_FINISH_STOP;
+            break;
+        }
         while (n < window && generated + n < p->max_tokens && !stop) {
             out[n] = answer[(at++) % count];
+            if (allowed && (out[n] = allowed_token(mask, out[n])) < 0) {
+                snprintf(e->error, sizeof e->error, "stub: no token allowed");
+                status = TORCH_ENGINE_ERROR;
+                break;
+            }
             for (int32_t i = 0; i < p->n_stop_ids; ++i)
                 stop |= out[n] == p->stop_ids[i];
             ++n;
         }
+        if (status != TORCH_ENGINE_OK)
+            break;
         generated += n, ++windows;
         if (on_tokens && on_tokens(user, out, n)) {
             stopped = 1;
@@ -430,6 +461,10 @@ TORCH_ENGINE_API int torch_stub_last_fast_prefill(void) { /* of the last torch_e
 }
 TORCH_ENGINE_API int torch_stub_requests(void) {
     return last_request.requests;
+}
+/* The last constrained request's tokens that the mask refused (each replaced by the lowest allowed id). */
+TORCH_ENGINE_API int torch_stub_last_refused(void) {
+    return last_request.refused;
 }
 /* The last request's images: (width, height, start, pixel hash) each into out; returns how many. */
 TORCH_ENGINE_API int32_t torch_stub_last_images(int32_t* out, int32_t cap) {

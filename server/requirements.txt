@@ -1,7 +1,9 @@
 # torch_server's dependencies (architecture decision 13), Python 3.12 on Linux x86-64 and arm64; also what the tokenizer
 # and server tests use. Installed with `pip install --no-deps --require-hashes -r`: the tokenizer reads a local file,
 # so tokenizers' declared hub client (and its 15 dependencies) is not installed. Pillow decodes and resizes a request's
-# images (server/torch_server/images.py); the server imports it only when an image comes.
+# images (server/torch_server/images.py); the server imports it only when an image comes. llguidance (MIT, no
+# dependencies) turns a JSON answer's schema into the tokens allowed next (server/torch_server/grammar.py); the server
+# imports it only when such a request comes.
 tokenizers==0.23.3 \
     --hash=sha256:376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87 \
     --hash=sha256:ec82e80e65a862275b97c3d90b7a523df8d9519ee48aeb4e9625b2cc909274e0
@@ -13,3 +15,6 @@ markupsafe==3.0.4 \
 pillow==13.0.0 \
     --hash=sha256:8bf295fe459343bc6093c8e5e0df60bfa189e0fcb775a22e2c2488fdeccc6c0d \
     --hash=sha256:42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca
+llguidance==1.9.1 \
+    --hash=sha256:31b75c9f6e09d000d062ef7e4eb3bcb3759fc1eda5619be50fdd8a830b0e8bdf \
+    --hash=sha256:dfac6021d9c4c5ef16b3a1d336c05ca5e8208ff30dec29d1c63ebcafbee3a346

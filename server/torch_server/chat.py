@@ -156,6 +156,15 @@ class Chat:
         m = re.search(r"</think>(\s*)<tool_call>", text)
         return m.group(1) if m else ""
 
+    @functools.cached_property
+    def content_gap(self):
+        """What the template writes between </think> and an answer's text (Qwen4-35B-A3B nothing, Qwen3.8-Flash-Next a
+        blank line), found by rendering one."""
+        text = self.render([{"role": "user", "content": "x"},
+                            {"role": "assistant", "content": "y", "reasoning_content": "r"}], True, None, False)
+        m = re.search(r"</think>(\s*)y", text)
+        return m.group(1) if m else ""
+
     def call_start(self, name, after_think):
         """The ids a forced call starts with: up to its function's name, or (name None) up to where the model writes
         one; after_think: they follow the model's </think>, so the template's gap comes first."""

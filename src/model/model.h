@@ -215,6 +215,13 @@ public:
     // The history counts the sampler's penalties read, n_vocab of them, in memory the GPU reads directly: the caller
     // keeps them, between windows.
     std::span<int32_t> history_counts() noexcept;
+    // A constrained request (include/torch_engine.h, ABI 8): the tokens allowed next, one bit each (token t: bit t % 32
+    // of word t / 32), in memory the GPU reads directly, made at the slot's first call. constrain(column) then gives
+    // column `column` of the last window's other tokens the logit -infinity and takes its argmax again, so that
+    // argmax() and sample() pick an allowed token. Call it before them; it throws Error when the GPU fails or no token
+    // is allowed.
+    std::span<uint32_t> allowed();
+    void constrain(int column);
     const std::string& error() const noexcept;
 
     // Changes Options::swaps_per_window from the next window on (for example fewer during a prompt's one-token

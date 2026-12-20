@@ -128,6 +128,20 @@ def _tools(body):
     return schemas, tools
 
 
+def _response_format(fmt):
+    """(JSON schema, strict) when response_format asks for JSON (json_object: any object), else None."""
+    kind = fmt.get("type") if isinstance(fmt, dict) else None
+    if fmt is None or kind == "text":
+        return None
+    if kind == "json_object":
+        return {"type": "object"}, True
+    spec = fmt.get("json_schema") if kind == "json_schema" else None
+    if isinstance(spec, dict) and isinstance(spec.get("schema"), dict):
+        return spec["schema"], spec.get("strict") is True
+    raise RequestError(400, "response_format must be text, json_object, or json_schema with json_schema.schema a JSON "
+                            "schema object.", "response_format")
+
+
 def _history_calls(calls, param):
     """An assistant message's tool_calls as the template takes them: arguments as a mapping (sent as a JSON string,
     an object, or nothing)."""
@@ -157,8 +171,9 @@ def _history_calls(calls, param):
 class Job:
     """One request between its HTTP thread and the engine thread."""
 
-    def __init__(self, conn, ids, stable, params, output):
+    def __init__(self, conn, ids, stable, params, output, constraint=None):
         self.conn, self.ids, self.stable, self.params, self.output = conn, ids, stable, params, output
+        self.constraint = constraint  # grammar.Constraint: a JSON answer
         self.events = queue.Queue()
         self.gone = False  # the client closed its connection (seen by a write or a poll)
         self.gone_at = None  # (time, tokens the engine had generated) when that was seen
@@ -232,9 +247,23 @@ class Worker(threading.Thread):
 
     def generate(self, job, on_tokens, on_progress):
         """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
-        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start."""
+        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start. A
+        JSON answer (job.constraint) is the last call's, one token at a time from the tokens its grammar allows; the
+        tokens it holds back (with tools, before a call) are not shown."""
+        last, answer, allowed = job.params, on_tokens, None
+        if job.constraint:
+            last, allowed = job.params | {"speculative": False, "long_copy": False}, job.constraint.allowed
+
+            def answer(tokens):
+                shown = []
+                for t in tokens:
+                    if not job.constraint.consume(t):
+                        raise RuntimeError(f"the engine drew token {t}, which the answer's grammar does not allow")
+                    if not job.constraint.held:
+                        shown.append(t)
+                return on_tokens(shown) if shown else job.gone
         if job.force is None:
-            return self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
+            return self.reply(job, job.ids, last, answer, on_progress, allowed)
         left = job.params["max_tokens"] - len(job.force)
         if not job.thinking:
             if left < 1:
@@ -257,17 +286,31 @@ class Worker(threading.Thread):
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call
             return status, stats, raised
         on_tokens(job.force)
-        status, after, raised = self.engine.generate(job.ids + thought + job.force, job.stable,
-                                                     job.params | {"max_tokens": left}, on_tokens, on_progress)
-        # one request's stats: the first call's prompt; reading the reasoning in again counts as decode time
-        windows = sum(s.generated_tokens / s.tokens_per_window for s in (stats, after) if s.tokens_per_window > 0)
-        generated = stats.generated_tokens + after.generated_tokens
-        after.tokens_per_window = generated / windows if windows else 0
-        after.generated_tokens = generated + len(job.force)
-        after.decode_seconds += stats.decode_seconds + after.prompt_seconds
-        for k in ("prompt_tokens", "cached_tokens", "prompt_seconds", "restored_tier", "restore_seconds"):
-            setattr(after, k, getattr(stats, k))
-        return status, after, raised
+        status, after, raised = self.reply(job, job.ids + thought + job.force, last | {"max_tokens": left}, answer,
+                                           on_progress, allowed)
+        return status, _joined(stats, after, len(job.force)), raised
+
+    def reply(self, job, ids, params, on_tokens, on_progress, allowed):
+        """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
+        generated again from its beginning, as the JSON."""
+        status, stats, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        if status != E.OK or raised or job.gone or not (job.constraint and job.constraint.again()):
+            return status, stats, raised
+        status, after, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        return status, _joined(stats, after), raised
+
+
+def _joined(first, after, written=0):
+    """One request's stats from two engine calls: the first call's prompt; reading tokens in again counts as decode
+    time. written: tokens the server wrote between the calls."""
+    windows = sum(s.generated_tokens / s.tokens_per_window for s in (first, after) if s.tokens_per_window > 0)
+    generated = first.generated_tokens + after.generated_tokens
+    after.tokens_per_window = generated / windows if windows else 0
+    after.generated_tokens = generated + written
+    after.decode_seconds += first.decode_seconds + after.prompt_seconds
+    for k in ("prompt_tokens", "cached_tokens", "prompt_seconds", "restored_tier", "restore_seconds"):
+        setattr(after, k, getattr(first, k))
+    return after
 
 
 class Server(ThreadingHTTPServer):
@@ -411,10 +454,7 @@ class Handler(BaseHTTPRequestHandler):
             schemas = None
         if _number(body, "n", 1, 128, 1, integer=True) != 1:
             raise RequestError(400, "Only n = 1 is supported.", "n")
-        fmt = body.get("response_format")
-        if fmt not in (None, {"type": "text"}):
-            raise RequestError(400, "Only text responses are supported (response_format type text).",
-                               "response_format")
+        json_format = _response_format(body.get("response_format"))
         if body.get("logprobs") or body.get("top_logprobs"):
             raise RequestError(400, "Log probabilities are not supported.", "logprobs")
         if body.get("logit_bias"):
@@ -520,10 +560,21 @@ class Handler(BaseHTTPRequestHandler):
         params["long_copy"] = long_copy and params["speculative"] and not (stream or stops or schemas or params["sample"])
         options = body.get("stream_options") or {}
         usage = stream and isinstance(options, dict) and options.get("include_usage") is True
+        constraint = None
+        if json_format and not forcing:  # a forced call is the answer: no JSON this turn
+            from .grammar import Constraint, GrammarError  # llguidance only when a JSON answer is asked for
+
+            try:
+                constraint = Constraint(s.chat.tokenizer_file, *json_format, calls=bool(schemas))
+            except GrammarError as e:
+                raise RequestError(400, f"response_format: {e}", "response_format") from None
+            if not thinking:  # all of it one token at a time; with thinking, the reasoning has drafts
+                params["speculative"] = params["long_copy"] = False
         output = Output(s.chat, thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
-        job = Job(self.connection, ids, stable, params, output)
+        job = Job(self.connection, ids, stable, params, output, constraint)
         job.ext, job.thinking, job.created = ext, thinking, int(time.time())
-        job.force = s.chat.call_start(name, thinking) if forcing else None
+        job.force = (s.chat.call_start(name, thinking) if forcing
+                     else s.chat.encode(s.chat.content_gap) if constraint and thinking else None)
         job.id = "chatcmpl-" + uuid.uuid4().hex
         return job, stream, usage
 

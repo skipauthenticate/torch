@@ -98,11 +98,13 @@ bool take_rows(torch_engine& e, size_t slot, int n) {
 
 // Each ABI's struct size differs from the next one's, padding included: the size tells them apart.
 static_assert(sizeof(torch_engine_options) != offsetof(torch_engine_options, kv_tokens));
+static_assert(sizeof(torch_engine_params) != offsetof(torch_engine_params, allowed));
 
 constexpr int kSpecDrafts = 5;
 constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
 constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
 constexpr size_t kAbi3Params = offsetof(torch_engine_params, images);
+constexpr size_t kAbi4Params = offsetof(torch_engine_params, allowed);
 constexpr size_t kOldStats = offsetof(torch_engine_stats, restored_tier);
 bool stats_size(uint32_t size) {
     return size == sizeof(torch_engine_stats) || size == kOldStats;
@@ -232,7 +234,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     if (!e)
         return TORCH_ENGINE_INVALID;
     fail(e, "");
-    const bool abi4 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi8 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi4 = abi8 || (p && p->struct_size == kAbi4Params);
     const bool extended = abi4 || (p && p->struct_size == kAbi3Params);
     if (!ids || n_ids < 1 || stable < 0 || stable > n_ids || !p || (!extended && p->struct_size != kOldParams) ||
         p->max_tokens < 1 || (stats && !stats_size(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
@@ -333,11 +336,12 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             for (int i = 0; i < p->n_checkpoints; ++i)
                 r.checkpoints.emplace_back(static_cast<size_t>(p->checkpoints[i]),
                                            static_cast<PrefixKind>(p->checkpoint_kinds[i]));
-        r.spec = p->speculative ? kSpecDrafts : 0;
-        r.copy_depth = p->speculative ? model::kMaxColumns - 1 : 0;
+        const torch_engine_on_allowed allowed = abi8 ? p->allowed : nullptr;  // one token at a time
+        r.spec = p->speculative && !allowed ? kSpecDrafts : 0;
+        r.copy_depth = r.spec ? model::kMaxColumns - 1 : 0;
         // Long copied passages, checked up to copy_window_limit() positions at once (the generator decides when), for
         // every speculative request of an ABI 3 caller: TORCH_ENGINE_SPECULATIVE_BUFFERED no longer differs.
-        if (extended && p->speculative)
+        if (extended && r.spec)
             r.copy_depth = std::max(r.copy_depth, model.copy_window_limit() - 1);
         r.draft_depth = r.spec;  // without speculation the draft layer only keeps its K/V rows
         r.swaps_after_prompt = e->swaps;
@@ -364,6 +368,10 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             return e->cancels.load() == cancels &&
                    !(on_progress && on_progress(user, static_cast<int32_t>(fed), static_cast<int32_t>(prompt)) != 0);
         };
+        if (allowed)
+            o.on_allowed = [&](std::span<uint32_t> bits, int32_t unmasked) {
+                return allowed(user, bits.data(), static_cast<int32_t>(bits.size()), unmasked) == 0;
+            };
         if (model.paged())
             o.on_rows = [&](int rows) {
                 if (rows <= model.rows())
