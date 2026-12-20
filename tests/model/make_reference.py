@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes a model-parity reference (parity.py's format) from the second implementation's HTTP server (its /tokenize
 and /completion endpoints, with n_probs): the prompts of an existing reference, each tokenized by the server, its
-greedy continuation and the top-5 log-probabilities at every step.
+greedy continuation and the top-5 log-probabilities at every step. The server's end-of-text token is banned
+(ignore_eos), so where the model would end, the continuation takes the next most likely token.
 
   make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json [--steps 32]
 
@@ -36,6 +37,10 @@ def main():
     ap.add_argument("--steps", type=int, default=32)
     a = ap.parse_args()
     out = []
+    with urllib.request.urlopen(a.server + "/props", timeout=60) as resp:
+        props = json.loads(resp.read())
+    banned = set(post(a.server, "/tokenize", {"content": props["eos_token"], "add_special": False,
+                                              "parse_special": True})["tokens"])
     for entry in json.load(open(a.prompts)):
         tokenize = lambda text: post(a.server, "/tokenize", {"content": text, "add_special": False,  # noqa: E731
                                                              "parse_special": True})["tokens"]
@@ -53,8 +58,7 @@ def main():
                 with (gzip.open if path.endswith(".gz") else open)(path, "rb") as f:
                     data.append(base64.b64encode(f.read()).decode())
             # the server's media marker is random unless its environment pins one; /props reports it
-            with urllib.request.urlopen(a.server + "/props", timeout=60) as resp:
-                marker = json.loads(resp.read()).get("media_marker", "<__media__>")
+            marker = props.get("media_marker", "<__media__>")
             prompt = {"prompt_string": entry["prompt"].replace(IMAGE, marker), "multimodal_data": data}
         else:
             tokens = prompt = tokenize(entry["prompt"])
@@ -65,9 +69,10 @@ def main():
                  for p in r["completion_probabilities"]]
         if len(steps) != a.steps:
             raise SystemExit(f"the server generated {len(steps)} tokens for {entry['prompt'][:40]!r}, not {a.steps}")
-        # greedy: the chosen token is the most likely one, or within 0.01 of it (a near-tie may be listed either way)
+        # greedy: no token the server may choose is more likely than its choice (a near-tie within 0.01 may be
+        # listed either way)
         for i, (s, p) in enumerate(zip(steps, r["completion_probabilities"])):
-            if s["id"] != s["top"][0][0] and s["top"][0][1] - p["logprob"] > 0.01:
+            if any(t not in banned and lp - p["logprob"] > 0.01 for t, lp in s["top"]):
                 raise SystemExit(f"the server did not decode greedily (step {i}: {s['id']} at {p['logprob']:.4f}, top "
                                  f"{s['top'][:2]}); start it with --temp 0")
         out.append({"prompt": entry["prompt"], "tokens": tokens, "steps": steps, "text": r["content"]} |
