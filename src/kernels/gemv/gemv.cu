@@ -2161,10 +2161,25 @@ bool gemv_q8_supports(Type type) {
 
 void gemv_q8(Type type, const uint8_t* w, int rows, int cols, const BlockQ8* x, float* y, cudaStream_t stream,
              int columns) {
-    if (columns <= 1)
-        launch_q8(type, {w, nullptr, nullptr, 1, rows, cols / 32, q8_row_bytes(type, cols), x, 0, y}, stream);
-    else
-        launch_q8_columns(type, {w, rows, cols / 32, q8_row_bytes(type, cols), x, y, columns}, stream);
+    // A window stages its columns' activations in shared memory, 48 bytes a unit and column besides a grid of at
+    // most 16 KB: rows of 19,968 values (Muse Glimmer's FFN down) hold 5 columns, so a wider window runs in launches
+    // of as many columns as fit, each column bitwise its own either way.
+    static const int optin = [] {
+        int bytes = 0;
+        TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+        return bytes;
+    }();
+    const int units = cols / 32;
+    const int fit = std::max(1, (optin - 16 * 1024) / static_cast<int>(sizeof(Act) * static_cast<size_t>(units)));
+    for (int g = 0; g < columns; g += fit) {
+        const int n = std::min(fit, columns - g);
+        const BlockQ8* xg = x + int64_t{g} * units;
+        float* yg = y + int64_t{g} * rows;
+        if (n <= 1)
+            launch_q8(type, {w, nullptr, nullptr, 1, rows, units, q8_row_bytes(type, cols), xg, 0, yg}, stream);
+        else
+            launch_q8_columns(type, {w, rows, units, q8_row_bytes(type, cols), xg, yg, n}, stream);
+    }
 }
 
 bool gemv_q8_groups(Type type) {

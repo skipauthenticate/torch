@@ -24,6 +24,10 @@ inline constexpr int kArgmaxBlocks = 64;
 // window's logits [T][n] in one launch: out[t] for column t, scratch [T][kArgmaxBlocks].
 void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cudaStream_t stream, int columns = 1);
 
+// The head's logit scale and tanh softcap, in place over n floats (a window's columns back to back): logits[i] =
+// tanhf((logits[i] * scale) * (1 / cap)) * cap, the reference's order of roundings (Muse Glimmer: scale 0.196, cap 20).
+void logit_softcap(float* logits, int64_t n, float scale, float cap, cudaStream_t stream);
+
 // prob = 1 / (sum over i < n of expf(x[i] - best->value)): the softmax probability of the largest of n logits, as
 // argmax found it. One block; a fixed-order sum, so the result never depends on timing.
 void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, cudaStream_t stream);

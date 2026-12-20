@@ -302,10 +302,42 @@ void bf16_experts_to_q8_0(uint8_t* data, ExpertTensor& t, int n_expert) {
     t.slice_bytes = static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols / 32) * 34;
 }
 
+// A Muse Glimmer block, named with prefix b.
+void bind_glimmer_layer(WeightLoader& w, const Config& c, const std::string& b, Layer& L) {
+    const int64_t E = c.n_embd, FF = c.n_ff, HD = int64_t{c.n_head} * c.head_dim,
+                  KV = int64_t{c.n_head_kv} * c.head_dim;
+    L.attn_norm = w.vector(b + "attn_norm.weight", {E});
+    L.wq = w.matrix(b + "attn_q.weight", E, HD);
+    L.wk = w.matrix(b + "attn_k.weight", E, KV);
+    L.wv = w.matrix(b + "attn_v.weight", E, KV);
+    L.wg = w.matrix(b + "attn_gate.weight", E, HD);
+    L.q_norm = w.vector(b + "attn_q_norm.weight", {c.head_dim});
+    L.k_norm = w.vector(b + "attn_k_norm.weight", {c.head_dim});
+    L.wo = w.matrix(b + "attn_output.weight", HD, E);
+    L.post_attn_norm = w.vector(b + "post_attention_norm.weight", {E});
+    L.ffn_norm = w.vector(b + "ffn_norm.weight", {E});
+    L.ffn_gate = w.matrix(b + "ffn_gate.weight", E, FF);
+    L.ffn_up = w.matrix(b + "ffn_up.weight", E, FF);
+    L.ffn_down = w.matrix(b + "ffn_down.weight", FF, E);
+    L.post_ffn_norm = w.vector(b + "post_ffw_norm.weight", {E});
+}
+
 }  // namespace
 
 void Weights::bind(WeightLoader& w, const Config& c) {
     const int64_t E = c.n_embd, HCD = int64_t{c.hc} * E, LR = c.hc_rank;
+    if (c.dense()) {
+        token_embd = w.matrix("token_embd.weight", E, c.n_vocab);
+        output_norm = w.vector("output_norm.weight", {E});
+        output = w.matrix("output.weight", E, c.n_vocab);
+        layers.resize(static_cast<size_t>(c.n_layer));
+        for (int il = 0; il < c.n_layer; ++il) {
+            Layer& L = layers[static_cast<size_t>(il)];
+            L.sliding = c.sliding[static_cast<size_t>(il)];
+            bind_glimmer_layer(w, c, "blk." + std::to_string(il) + ".", L);
+        }
+        return;
+    }
 
     token_embd = w.matrix("token_embd.weight", E, c.n_vocab);
     head_hc_norm = w.vector("output_hc_norm.weight", {HCD});

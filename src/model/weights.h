@@ -76,6 +76,15 @@ struct Layer {
     Matrix router, shared_gate_inp, shared_gate, shared_up, shared_down;
     ExpertTensor gate_exps, up_exps, down_exps;
 
+    // Muse Glimmer (Config::dense()): wq, wk, wv and wo above with the per-element gate wg of its own projection, the
+    // norms before and after each block, and the SwiGLU FFN.
+    bool sliding = false;
+    Matrix wg, ffn_gate, ffn_up, ffn_down;
+    const float* attn_norm = nullptr;
+    const float* post_attn_norm = nullptr;
+    const float* ffn_norm = nullptr;
+    const float* post_ffn_norm = nullptr;
+
     // Per-layer embedding block (the PLE layer only). Norm weights are hc x n_embd.
     Matrix ple_key, ple_value;
     const float* ple_norm_key = nullptr;
@@ -102,6 +111,7 @@ public:
     Matrix token_embd;  // rows are read by the CPU
     const float* head_hc_norm = nullptr;
     Matrix head_hc_down, head_hc_up, output;
+    const float* output_norm = nullptr;  // Muse Glimmer's head norm
 
     uint64_t arena_bytes() const noexcept { return arena_bytes_; }
 

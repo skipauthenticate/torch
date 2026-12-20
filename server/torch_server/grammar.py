@@ -6,6 +6,7 @@ request comes, and its view of the tokenizer is made then, once (2.2 s on the Or
 """
 import ctypes
 import functools
+import json
 
 import llguidance
 
@@ -25,8 +26,8 @@ class GrammarError(ValueError):
 
 
 @functools.cache
-def _tokenizer(path):
-    return llguidance.LLTokenizer(path.read_text(encoding="utf-8"), eos_token=list(END_IDS))
+def _tokenizer(path, end_ids):
+    return llguidance.LLTokenizer(path.read_text(encoding="utf-8"), eos_token=list(end_ids))
 
 
 class Constraint:
@@ -41,14 +42,19 @@ class Constraint:
     the request stops there, and again() makes the answer the JSON, to be generated again from its beginning."""
 
     def __init__(self, tokenizer_file, schema, strict, calls=False):
-        tokenizer = _tokenizer(tokenizer_file)
         grammar = llguidance.LLMatcher.grammar_from_json_schema(
             schema, defaults={"whitespace_pattern": WHITESPACE, "lenient": not strict})
+        self._start(tokenizer_file, END_IDS, grammar, TAGS)
+        self.calls = calls
+
+    def _start(self, tokenizer_file, end_ids, grammar, tags):
+        tokenizer = _tokenizer(tokenizer_file, tuple(end_ids))
         self.matcher = llguidance.LLMatcher(tokenizer, grammar, log_level=0)
         if self.matcher.is_error():
             raise GrammarError(self.matcher.get_error())
         self.bytes = (tokenizer.vocab_size + 31) // 32 * 4
-        self.calls, self.free, self.preface = calls, False, 0  # a call may still come; one came; tokens held back
+        self.tags = tags
+        self.calls, self.free, self.preface = False, False, 0  # a call may still come; one came; tokens held back
 
     @property
     def held(self):
@@ -71,7 +77,7 @@ class Constraint:
                 raise RuntimeError(
                     f"the answer's grammar failed: {self.matcher.get_error().splitlines()[0].split(':')[0]}")
             ctypes.memset(at + self.bytes, 0, words * 4 - self.bytes)
-            for t in TAGS:
+            for t in self.tags:
                 bits[t // 32] &= ~(1 << t % 32)
             if not self.calls or bits[unmasked // 32] >> unmasked % 32 & 1:  # the JSON (the model may start it)
                 self.calls = False
@@ -99,3 +105,26 @@ class Constraint:
             return False
         self.calls, self.preface = False, 0
         return True
+
+
+class MessagesConstraint(Constraint):
+    """Muse Glimmer's JSON answer: one grammar over its messages (chat.GlimmerOutput), so its reasoning, any commentary
+    and, with tools, its calls run in it: the answer to the user must be the JSON, and wherever else the grammar leaves
+    a choice the model's own tokens decide. Its structure is special tokens, which no text in a message can be."""
+
+    def __init__(self, tokenizer_file, end_ids, schema, strict, tools=()):
+        body = json.dumps(schema | {"x-guidance": {"whitespace_pattern": WHITESPACE, "lenient": not strict}})
+        rules = ["start: note* (answer | calls)" if tools else "start: note* answer",
+                 'note: " to=" ("self" | "commentary") <|message|> TEXT <|eom|> <|start|> "assistant"',
+                 'answer: " to=user" <|message|> body <|eot|>',
+                 f"body: %json {body}",
+                 "TEXT: /(?s:.*)/"]
+        if tools:  # calls end the turn, with commentary between them
+            rules += ['calls: (call <|eom|> <|start|> "assistant" note*)* call <|eot|>',
+                      'call: " to=" NAME <|message|> TEXT',
+                      "NAME: " + " | ".join(json.dumps(name) for name in tools)]
+        try:
+            grammar = llguidance.LLMatcher.grammar_from_lark("\n".join(rules))
+        except ValueError as e:
+            raise GrammarError(str(e)) from None
+        self._start(tokenizer_file, end_ids, grammar, ())

@@ -6,7 +6,8 @@
       Runs `torch run` on each reference prompt followed by the reference's own greedy continuation (teacher
       forcing, so one near-tie cannot derail the rest of the comparison); the ids go through a file, and a sequence
       longer than 2,048 tokens gets a context that holds it (sparse attention). --window W runs the prompt in windows
-      of W columns, each bitwise the one-column result. The gate:
+      of W columns, each bitwise the one-column result; --prefill N reads each prompt in prefill chunks of N tokens and
+      only the continuation in windows, bitwise the same (long prompts on a dense model). The gate:
         - top-1: at every generated position, Torch's most likely token is the reference's greedy token, or the
           reference itself ranks Torch's choice within --tie of its own (a near-tie);
         - KL: the mean over all positions of KL(reference || Torch), on the reference's top-5 tokens plus the rest of
@@ -110,11 +111,13 @@ def compare(args):
         if images:
             if not args.vision:
                 sys.exit("this reference has images: give --vision MMPROJ")
-            cmd += ["--vision", args.vision, "--prefill", "4096", "--window-last", str(len(case["steps"]))]
+            cmd += ["--vision", args.vision]
             for path in images:
                 cmd += ["--image", path]
                 w, h = ppm_size(path)
                 image_tokens += (w // 32) * (h // 32) - 1
+        if images or args.prefill:
+            cmd += ["--prefill", str(args.prefill or 4096), "--window-last", str(len(case["steps"]))]
         if len(forced) + image_tokens > 2048:
             cmd += ["--context", str(-(-(len(forced) + image_tokens) // 256) * 256)]
         if args.resident is not None:
@@ -213,6 +216,7 @@ c.add_argument("--out")
 c.add_argument("--tie", type=float, default=0.38)
 c.add_argument("--max-mean-kl", type=float, default=0.00328)
 c.add_argument("--window", type=int)
+c.add_argument("--prefill", type=int)
 c.add_argument("--placement")
 c.add_argument("--gaps", action="store_true")
 c.add_argument("--vision", help="the vision encoder (mmproj) for a reference with images")

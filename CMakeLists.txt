@@ -87,6 +87,7 @@ if(TORCH_CUDA)
     src/kernels/gemm/gemm.cu
     src/kernels/gemm/gemm_bf16_tc.cu
     src/kernels/attention/attention.cu
+    src/kernels/attention/attention128.cu
     src/kernels/deltanet/deltanet.cu
     src/kernels/hc/hc.cu
     src/kernels/indexer/indexer.cu

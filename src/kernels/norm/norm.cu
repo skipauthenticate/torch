@@ -53,7 +53,40 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// One block per vector: res += (x * scale) * w, then next = (res * scale') * next_w, with norm_kernel's sums and
+// roundings, so each is bitwise rms_norm (and the add) run on its own.
+__global__ void __launch_bounds__(kThreads) add_norm_kernel(float* res, const float* x, const float* w, float eps,
+                                                            const float* next_w, float next_eps, float* next, int n) {
+    const int64_t at = int64_t{blockIdx.x} * n;
+    res += at, x += at, next += at;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += kThreads)
+        sum += x[i] * x[i];
+    sum = block_sum(sum);
+    const float scale = rsqrtf(sum / static_cast<float>(n) + eps);
+    float total = 0.0f;
+    for (int i = threadIdx.x; i < n; i += kThreads) {  // each thread reads back only its own elements
+        float v = x[i] * scale;
+        v = v * w[i];
+        const float r = __fadd_rn(res[i], v);  // not fused with the product above: a plain add after the norm
+        res[i] = r;
+        total += r * r;
+    }
+    total = block_sum(total);
+    const float next_scale = rsqrtf(total / static_cast<float>(n) + next_eps);
+    for (int i = threadIdx.x; i < n; i += kThreads) {
+        float v = res[i] * next_scale;
+        v = v * next_w[i];
+        next[i] = v;
+    }
+}
+
 }  // namespace
+
+void add_rms_norm(float* res, const float* x, const float* w, float eps, const float* next_w, float next_eps,
+                  float* next, int n, int columns, cudaStream_t stream) {
+    add_norm_kernel<<<columns, kThreads, 0, stream>>>(res, x, w, eps, next_w, next_eps, next, n);
+}
 
 void rms_norm(const float* x, int64_t x_stride, const float* w, int64_t w_stride, const float* gate,
               int64_t gate_stride, float* out, int64_t out_stride, int n, int groups, float eps, cudaStream_t stream,

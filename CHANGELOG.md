@@ -3,6 +3,26 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Muse Glimmer 1.5 30B (`muse-glimmer`, its Q8_0 file), text only, in `torch run`, the C API and the server: a dense
+  forward pass beside the hybrid models' (its 39 sliding-window blocks and 13 full-attention blocks, the attention
+  gate, the norms after each block, the head's softcap), windows of 1 to 8 columns and prompt chunks, each bitwise the
+  one-column result. New kernels: attention for 128-dimension heads over the whole context or a window, a block's
+  closing norm with the residual add and the next norm in one launch, and the logit softcap. See
+  [docs/glimmer.md](docs/glimmer.md).
+- `torch inspect --export-tokenizer` writes the `inkling2` tokenizer (Muse Glimmer's).
+- The server reads Muse Glimmer's messages: reasoning, content and tool calls by recipient, its `reasoning_effort`
+  levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and
+  `response_format` gives a JSON answer (one grammar over its messages).
+
+### Changed
+
+- `gemv_q8` runs a window whose activations do not fit shared memory as several launches, each column bitwise its own
+  as before. No shape of the Qwen models is affected.
+
 ## [0.8.20] - 2026-12-20
 
 ### Changed

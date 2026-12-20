@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "kernels/common.cuh"
 #include "kernels/sampling/argmax.h"
 
@@ -76,10 +78,21 @@ __global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, con
         x[i] = -INFINITY;
 }
 
+// logits[i] = tanhf((logits[i] * scale) * inv_cap) * cap, the reference's order of roundings.
+__global__ void softcap_kernel(float* logits, int64_t n, float scale, float inv_cap, float cap) {
+    for (int64_t i = int64_t{blockIdx.x} * kThreads + threadIdx.x; i < n; i += int64_t{gridDim.x} * kThreads)
+        logits[i] = tanhf(logits[i] * scale * inv_cap) * cap;
+}
+
 }  // namespace
 
 void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream) {
     disallow_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, n, allowed);
+}
+
+void logit_softcap(float* logits, int64_t n, float scale, float cap, cudaStream_t stream) {
+    const int64_t blocks = std::min<int64_t>((n + kThreads - 1) / kThreads, 1024);
+    softcap_kernel<<<static_cast<int>(blocks), kThreads, 0, stream>>>(logits, n, scale, 1.0f / cap, cap);
 }
 
 void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, cudaStream_t stream) {

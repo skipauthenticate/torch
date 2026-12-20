@@ -20,11 +20,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import engine as E
-from .chat import END_IDS, END_THINK, NAME, ChatError, Output
+from .chat import END_THINK, NAME, ChatError
 
 log = logging.getLogger("torch_server")
 
-DEFAULTS = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}  # the model file's recommended sampling
 UNSUPPORTED = {
     "functions": "The legacy functions field is not supported; send tools.",
     "function_call": "The legacy function_call field is not supported; send tool_choice.",
@@ -448,6 +447,9 @@ class Handler(BaseHTTPRequestHandler):
             if not schemas:
                 raise RequestError(400, "tool_choice required needs tools.", "tool_choice")
             forcing, name = True, f["name"] if f else next(iter(schemas)) if len(schemas) == 1 else None
+            if s.chat.glimmer and name is None:
+                raise RequestError(400, "tool_choice required with several tools is not supported for this model: name "
+                                        "the function.", "tool_choice")
         elif choice not in (None, "auto", "none"):
             raise RequestError(400, "tool_choice must be auto, none, required or a named function.", "tool_choice")
         if choice == "none":  # the tools stay in the prompt (it keeps its cached prefix); calls stay text
@@ -497,7 +499,8 @@ class Handler(BaseHTTPRequestHandler):
             thinking = kwargs["enable_thinking"]
         template_effort = s.chat.effort(EFFORT[effort]) if thinking and effort else None
         try:
-            ids, stable = s.chat.prompt(rendered, thinking, template_effort, tools)
+            ids, stable = s.chat.prompt(rendered, thinking, template_effort, tools,
+                                        body.get("response_format") if json_format else None)
             # each image's one placeholder becomes its tokens (32 x 32 pixels each)
             ids, stable, starts = s.chat.expand_images(ids, stable, [(w // 32) * (h // 32) for _, w, h in images])
         except ChatError as e:
@@ -518,17 +521,18 @@ class Handler(BaseHTTPRequestHandler):
         max_tokens = asked if asked is not None else min(room, s.max_tokens_default or room)
 
         # sampling
-        temperature = _number(body, "temperature", 0.0, 2.0, DEFAULTS["temperature"])
+        defaults = s.chat.defaults  # the model card's sampling
+        temperature = _number(body, "temperature", 0.0, 2.0, defaults["temperature"])
         params = {
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "top_p": _number(body, "top_p", 0.0, 1.0, DEFAULTS["top_p"], low_open=True),
-            "top_k": _number(body, "top_k", 0, 1 << 20, DEFAULTS["top_k"], integer=True),
+            "top_p": _number(body, "top_p", 0.0, 1.0, defaults["top_p"], low_open=True),
+            "top_k": _number(body, "top_k", 0, 1 << 20, defaults["top_k"], integer=True),
             "min_p": _number(body, "min_p", 0.0, 1.0, 0.0),
             "presence_penalty": _number(body, "presence_penalty", -2.0, 2.0, 0.0),
             "frequency_penalty": _number(body, "frequency_penalty", -2.0, 2.0, 0.0),
             "repetition_penalty": _number(body, "repetition_penalty", 0.0, 10.0, 1.0, low_open=True),
-            "stop_ids": list(END_IDS),
+            "stop_ids": list(s.chat.end_ids),
             "images": [(rgb, w, h, start) for (rgb, w, h), start in zip(images, starts)],
         }
         penalties = (params["presence_penalty"] != 0 or params["frequency_penalty"] != 0
@@ -562,19 +566,24 @@ class Handler(BaseHTTPRequestHandler):
         usage = stream and isinstance(options, dict) and options.get("include_usage") is True
         constraint = None
         if json_format and not forcing:  # a forced call is the answer: no JSON this turn
-            from .grammar import Constraint, GrammarError  # llguidance only when a JSON answer is asked for
+            from .grammar import Constraint, GrammarError, MessagesConstraint  # llguidance only when asked for
 
             try:
-                constraint = Constraint(s.chat.tokenizer_file, *json_format, calls=bool(schemas))
+                if s.chat.glimmer:
+                    constraint = MessagesConstraint(s.chat.tokenizer_file, s.chat.end_ids, *json_format,
+                                                    tuple(schemas or ()))
+                else:
+                    constraint = Constraint(s.chat.tokenizer_file, *json_format, calls=bool(schemas))
             except GrammarError as e:
                 raise RequestError(400, f"response_format: {e}", "response_format") from None
             if not thinking:  # all of it one token at a time; with thinking, the reasoning has drafts
                 params["speculative"] = params["long_copy"] = False
-        output = Output(s.chat, thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
+        output = s.chat.output(thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
         job = Job(self.connection, ids, stable, params, output, constraint)
-        job.ext, job.thinking, job.created = ext, thinking, int(time.time())
+        # Muse Glimmer's forced call is its first message (Chat.call_start): no reasoning first
+        job.ext, job.thinking, job.created = ext, thinking and not (forcing and s.chat.glimmer), int(time.time())
         job.force = (s.chat.call_start(name, thinking) if forcing
-                     else s.chat.encode(s.chat.content_gap) if constraint and thinking else None)
+                     else s.chat.encode(s.chat.content_gap) if constraint and thinking and not s.chat.glimmer else None)
         job.id = "chatcmpl-" + uuid.uuid4().hex
         return job, stream, usage
 

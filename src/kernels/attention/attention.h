@@ -84,4 +84,31 @@ void attention_decode_cells(const float* q, const float* gate, int64_t q_stride,
                             int kv_heads, float scale, const IndexCells& cells, int columns, cudaStream_t stream,
                             const int32_t* pages = nullptr, int visible = 0);
 
+// Muse Glimmer's attention (attention128.cu): heads of 128 dimensions, 16 query heads per KV head, the caches
+// [max_ctx][kv_heads * 128] F16 as above (and paged the same way), a window of `columns` tokens (1 to kMaxColumns,
+// column t at position *pos + t), each column bitwise its one-token result.
+//
+// qk_norm_rope_store_128: for each column, RMS norm with weight (eps) of its query heads (q + (t * heads + h) * 128)
+// and key heads (k + (t * kv_heads + h) * 128); with rope, the rotation of the pairs (2i, 2i + 1) by theta = position *
+// powf(powf(base, -2 / 128), i) (the GGUF's "normal" layout); then the key and value rows of its position into the
+// caches, rounded to F16. q and k are updated in place. The norm sums as rms_norm does, so it is bitwise rms_norm.
+void qk_norm_rope_store_128(float* q, const float* q_weight, float* k, const float* k_weight, const float* v,
+                            uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, bool rope,
+                            const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
+                            const int32_t* pages = nullptr);
+
+// Floats of scratch attention_128 needs for a cache of max_ctx rows and a window of `columns` tokens.
+int64_t attention_128_scratch_floats(int heads, int max_ctx, int columns);
+
+// out + (t * heads + h) * 128 = softmax(q . k * scale) v * sigmoid(gate), the gate per element, query head h of column
+// t at q + (t * heads + h) * 128 (gate likewise), over cache rows lo .. *pos + t: lo = 0, or with a sliding window
+// (window > 0) max(0, *pos + t - window + 1). The rows must already be in the cache (qk_norm_rope_store_128).
+// Split-K over the cache's 128-row chunks in two launches: a block per (KV head, chunk) loads its rows once for all
+// columns and query heads, then pass 2 merges each (column, head)'s chunks in ascending order. Every step has a fixed
+// order and rounding (attention128.cu says which), depending only on the column's position, so a column's result is
+// bitwise the one-token result.
+void attention_128(const float* q, const float* gate, const uint16_t* k_cache, const uint16_t* v_cache, float* out,
+                   float* scratch, const int32_t* pos, int heads, int kv_heads, float scale, int window, int max_ctx,
+                   int columns, cudaStream_t stream, const int32_t* pages = nullptr);
+
 }  // namespace torch::kernels

@@ -1,6 +1,6 @@
-// Config::read on the metadata of both supported shapes, written as in-memory headers: Qwen3.8-Flash-Next (48 layers,
-// no multi-token-prediction block) and Qwen4-35B-A3B (40 layers and blk.40, 8 query heads per KV head), and the files
-// it must refuse.
+// Config::read on the metadata of the supported shapes, written as in-memory headers: Qwen3.8-Flash-Next (48 layers,
+// no multi-token-prediction block), Qwen4-35B-A3B (40 layers and blk.40, 8 query heads per KV head) and Muse Glimmer
+// 1.5 (dense, sliding-window blocks), and the files it must refuse.
 #include "model/config.h"
 
 #include <cstdint>
@@ -76,6 +76,35 @@ gguf::File header(const Shape& s) {
     return gguf::File::parse(std::move(w.bytes));
 }
 
+// Muse Glimmer 1.5's keys; `heads` query heads over 2 KV heads.
+gguf::File glimmer_header(int heads = 32) {
+    const auto u32 = [](test::Writer& w, const std::string& k, uint32_t v) { w.key_u32("muse-glimmer." + k, v); };
+    test::Writer w;
+    w.header(1, 17).key_string("general.architecture", "muse-glimmer");
+    u32(w, "block_count", 52);
+    u32(w, "context_length", 1048576);
+    u32(w, "embedding_length", 6656);
+    u32(w, "feed_forward_length", 19968);
+    u32(w, "attention.head_count", static_cast<uint32_t>(heads));
+    u32(w, "attention.head_count_kv", 2);
+    u32(w, "attention.key_length", 128);
+    u32(w, "attention.value_length", 128);
+    u32(w, "attention.sliding_window", 2048);
+    w.key_f32("muse-glimmer.rope.freq_base", 500000.0f);
+    w.key_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    w.key_f32("muse-glimmer.final_logit_softcapping", 20.0f);
+    w.key_f32("muse-glimmer.logit_scale", 0.19611613f);
+    std::vector<uint8_t> sliding;
+    for (int il = 0; il < 52; ++il)
+        sliding.push_back(il % 4 != 3);
+    w.key_array("muse-glimmer.attention.sliding_window_pattern", ValueType::Bool, sliding);
+    w.key_u32("tokenizer.ggml.eos_token_id", 200001);
+    w.key_array("tokenizer.ggml.token_type", ValueType::I32, std::vector<int32_t>(202048, 1));
+    // four dimensions, the unused ones 1, as the published file stores every tensor
+    w.tensor("token_embd.weight", {6656, 202048, 1, 1}, static_cast<uint32_t>(Type::Q8_0), 0);
+    return gguf::File::parse(std::move(w.bytes));
+}
+
 bool refused(const Shape& s) {
     try {
         model::Config::read(header(s));
@@ -97,6 +126,18 @@ int main() {
         CHECK(b.n_layer == 40 && b.n_nextn == 1 && b.n_embd == 2048 && b.n_head / b.n_head_kv == 8);
         CHECK(b.ssm_v_heads == 32 && b.n_expert == 256 && b.n_expert_used == 8 && b.ple_dim == 128);
         CHECK(b.hc_rank == 256 && b.recurrent(0) && !b.recurrent(3) && !b.recurrent(39));
+
+        const model::Config g = model::Config::read(glimmer_header());
+        CHECK(g.dense() && g.n_layer == 52 && g.n_ff == 19968 && g.n_head == 32 && g.head_dim == 128 && g.hc == 1);
+        CHECK(g.sliding_window == 2048 && g.sliding[0] && !g.sliding[3] && !g.sliding[51] && !g.recurrent(0));
+        CHECK(g.n_vocab == 202048 && g.eos_token == 200001 && g.softcap == 20.0f && g.post_eps == 1e-8f);
+        bool group8 = false;  // 8 query heads per KV head: attention128.cu takes 16
+        try {
+            model::Config::read(glimmer_header(16));
+        } catch (const Error&) {
+            group8 = true;
+        }
+        CHECK(group8);
 
         Shape two_blocks = kQwen4;
         two_blocks.nextn = 2;

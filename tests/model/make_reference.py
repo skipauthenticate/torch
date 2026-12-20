@@ -65,9 +65,11 @@ def main():
                  for p in r["completion_probabilities"]]
         if len(steps) != a.steps:
             raise SystemExit(f"the server generated {len(steps)} tokens for {entry['prompt'][:40]!r}, not {a.steps}")
-        for s in steps:  # greedy: the chosen token is the most likely one
-            if s["id"] != s["top"][0][0]:
-                raise SystemExit("the server did not decode greedily; start it with --temp 0")
+        # greedy: the chosen token is the most likely one, or within 0.01 of it (a near-tie may be listed either way)
+        for i, (s, p) in enumerate(zip(steps, r["completion_probabilities"])):
+            if s["id"] != s["top"][0][0] and s["top"][0][1] - p["logprob"] > 0.01:
+                raise SystemExit(f"the server did not decode greedily (step {i}: {s['id']} at {p['logprob']:.4f}, top "
+                                 f"{s['top'][:2]}); start it with --temp 0")
         out.append({"prompt": entry["prompt"], "tokens": tokens, "steps": steps, "text": r["content"]} |
                    ({"images": images} if images else {}))
         print(f"{len(tokens):4d} prompt tokens ({r.get('timings', {}).get('prompt_n')} with the images): "
