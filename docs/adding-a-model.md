@@ -143,22 +143,30 @@ python3 tests/model/parity.py compare --torch build/torch --model MODEL-00001-of
 Build the second implementation for the board's GPU only (compute capability 8.7, `CMAKE_CUDA_ARCHITECTURES=87`) and
 check that its GPU library holds native code for it: `cuobjdump --list-elf LIBRARY` lists `sm_87` images. Without them
 the driver compiles the PTX while the server loads, with nothing in the log. For a model whose weights take much of the
-board's memory, start the server with the option that reads the file instead of mapping it: a mapped file is read
-through the page cache, and the weights' copy on the GPU leaves the cache no room. From the first run, start it with its
-most verbose log and a monitor that records, every few seconds, its thread states (`ps -L`) and kernel wait
-(`/proc/PID/wchan`), CPU time (`/proc/PID/stat`), resident memory (`/proc/PID/status`), bytes read (`/proc/PID/io`) and
-the memory available, so a stall shows where it is.
+board's memory, start the server with the option that reads the file with direct I/O, or at least reads it instead of
+mapping it: a mapped file is read through the page cache, and the weights' copy on the GPU leaves the cache no room.
+From the first run, start it with its most verbose log and a monitor that records, every few seconds, its thread states
+(`ps -L`) and kernel wait (`/proc/PID/wchan`), CPU time (`/proc/PID/stat`), resident memory (`/proc/PID/status`), bytes
+read (`/proc/PID/io`) and the memory available, so a stall shows where it is.
 
 Glimmer (29.6 GB of weights on the 64 GB board): with the file mapped, the server was still loading after 6 minutes in
 two runs, its log silent after the vocabulary at 1.2 s (the loader's lines print only at the most verbose level). Its
 GPU library had 172 native `sm_87` images and the driver's cache of compiled PTX gained no file, so no time went to
 compiling. Reading the file instead, it loaded in about 2 minutes 20 seconds, about 60 of them with almost no progress
-(72 MB read, the threads waiting on the page cache in `folio_wait_bit_common`). Torch reads the same file with direct
-I/O in 9.0 s.
+(72 MB read, the threads waiting on the page cache in `folio_wait_bit_common`); with direct I/O, in 45 s. Torch reads
+the same file with direct I/O in 9.0 s.
 
 Set the thresholds from the reference's own spread ([development.md](development.md#model-parity)): run it again with
 different numerics (prompt batches of 8 instead of 512, flash attention off, a different offload), measure each pair
 with `parity.py spread`, and use twice the largest mean KL as `--max-mean-kl`.
+
+The reference's CUDA build compiles with fast math, so its rotary angles are approximate (about 1e-3 radians at
+position 16,384, more further on), while Torch keeps accurate math: on long prompts Torch can fall outside the
+thresholds with nothing wrong. To tell the two apart, build Torch with the same approximations, first in the rotary
+angles only (`__powf`, `__sinf`, `__cosf`), then in every kernel (`-use_fast_math`), and compare that build: if it
+passes, the gap is the reference's math. The shipped build keeps accurate math. Glimmer's 16,384-token prompt: Torch's
+mean KL was 0.00190 against a threshold of 0.00106; with fast rotary angles 0.00095, with fast math everywhere 0.00105
+(and 0.00033 on the short prompts), all inside.
 
 Acceptance: `parity.py compare` passes with those thresholds, and the reference, its options and the spread table go
 in [development.md](development.md#model-parity).
@@ -197,10 +205,17 @@ launches of 8 and reads the weights once per launch. Prompt chunks of 256 to 4,0
 with K = 6,656 or 19,968 reaches about 5.8 TOPS on `gemm_q8`, 7% of the int8 peak, where `attn_output` (K = 4,096)
 reaches 19 TOPS. Ranked, the gaps are the prompt chunks, then windows wider than 8, then the 4-column window.
 
-The whole forward pass at first light (`torch run`, greedy, the bring-up's first build): 173.7 ms a token one token at a
-time at a 2,048-token context (5.76 tok/s), about the matrices' own time, and 176.7 ms at 4,096; a 4,222-token prompt in
-43.0 s in chunks of 4,096 (98 tok/s) and in 169.4 s in windows of 8; loading took 9.0 s. The generated rows were bit for
-bit the same in windows of 1, 5 and 8 and in chunks of 9, 16 and 4,096.
+The whole forward pass at first light (the bring-up's first build, greedy): `torch run MODEL --tokens @PROMPT.tokens
+-n 16` on a 6-token prompt took 173.7 ms a token at the default 2,048-token context (5.76 tok/s), about the matrices'
+own time, and 176.7 ms at 4,096; with `--prefill 4096 --context 8192`, a 4,222-token prompt took 43.0 s (98 tok/s), and
+169.4 s in windows of 8; loading took 9.0 s. The generated rows were bit for bit the same in windows of 1, 5 and 8 and
+in chunks of 9, 16 and 4,096.
+
+The speed table at 0.8.19's kernels (context 262,144, 256 tokens a prompt): 5.70 tok/s decode, the median of review,
+prose and repetition, and 97 tok/s on the prompts (96 to 99). The stage tables: a one-column window takes 177.1 ms, of
+it the FFN's gate and up 84.3 ms (their floor at the bandwidth ceiling: 81.6), its down 47.9 (40.8), attention's
+matrices 28.5 (26.2), the head 8.6 (7.9), norms and small kernels 4.2 and attention itself 3.3; a 3,235-token prompt
+chunk takes 32.6 s of GPU time, 27.4 s of it in the matrices (5.9 TOPS) and 4.1 s in attention.
 
 ## 7. The tuning loop
 
