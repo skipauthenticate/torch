@@ -7,6 +7,7 @@ usage: python3 tests/tools/model_report_test.py
 """
 
 import argparse
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -16,7 +17,7 @@ sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tests" / "fixtures")]
 import gguf_writer as G  # noqa: E402
 import model_report as M  # noqa: E402
 
-Q4_0, Q8_0, F16, F32 = 2, 8, 1, 0
+Q4_0, Q8_0, F16, F32, BF16 = 2, 8, 1, 0, 30
 SIZE = {Q4_0: 18 / 32, Q8_0: 34 / 32, F16: 2, F32: 4}  # bytes a value
 
 
@@ -104,7 +105,7 @@ def main() -> None:
         # attention at position p: 2 x 4 heads x (16 + 16) x p in the full block, x min(p, 8) in the sliding one
         assert M.analyze(meta, tensors, table, context=100)["attention_flops"][100] == sum(
             256 * (p + min(p, 8)) for p in range(1, 101)) / 100
-        args = argparse.Namespace(memory=1, context=100, bandwidth=180)
+        args = argparse.Namespace(memory=1, context=100, bandwidth=180, values=False)
         text = M.report(shard1, args)
         for line in ("| Q4_0 | 1 | 4.5 KiB | **not supported** |", "**the engine does not read it yet**",
                      "| **Per token** | **0.00 GB** | |", "2 recurrent (0-1); 1 sliding (2); 1 full (3); 1 draft (4)"):
@@ -114,6 +115,29 @@ def main() -> None:
         # a draft file borrows its target's token tables: no embedding row, no head
         drafter = [t for t in tensors if not t[0].startswith(("token_embd", "output.", "blk.4."))]
         assert M.analyze(meta, drafter, table, context=100)["per_token"]["embedding row"] == 0
+
+        # --values: each role's 1-D tensors read from the data, F32, F16 and BF16
+        norms = [("output_norm.weight", [3], F32, struct.pack("<3f", -4.5, 0.5, 5.25))]
+        for b in range(2):
+            norms += [(f"blk.{b}.attn_q_norm.weight", [2], F32, struct.pack("<2f", 3.87, 3.87)),
+                      (f"blk.{b}.attn_k_norm.weight", [2], F16, struct.pack("<2e", 1, 1)),
+                      (f"blk.{b}.layer_scale.weight", [2], BF16, struct.pack("<2H", *[0x3F00 + b * 0x80] * 2)),
+                      (f"blk.{b}.attn_q.weight", [32, 2], Q8_0, bytes(68))]
+        full = Path(tmp) / "values.gguf"
+        G.write(full, [("general.architecture", G.STRING, "toy"), ("toy.block_count", G.U32, 2)],
+                [(n, shape, t, list(raw)) for n, shape, t, raw in norms])
+        lines = M.values(M.read_model(full, offsets=True)[1])
+        assert lines == ["- `output_norm.weight` (3, F32): -4.5 to 5.25, mean 0.4167",
+                         "- `attn_q_norm.weight` (2 x 2, F32): every value 3.87",
+                         "- `attn_k_norm.weight` (2 x 2, F16): every value 1",
+                         "- `layer_scale.weight` (2 x 2, BF16): one value a tensor, 0.5 to 1"], lines
+        at = dict((t[0], t[3][1]) for t in M.read_model(full, offsets=True)[1])["blk.1.attn_k_norm.weight"]
+        full.write_bytes(full.read_bytes()[:at + 2])  # a partly downloaded file
+        try:
+            M.values(M.read_model(full, offsets=True)[1])
+            raise AssertionError("read past the end")
+        except SystemExit as e:
+            assert "--values needs the whole file" in str(e)
     print("model_report_test: ok")
 
 

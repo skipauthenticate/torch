@@ -13,7 +13,10 @@ expert_count), the output head, one row of the token embedding and a few rows of
 indexer.top_k. Kept in memory: everything but the n-gram table (`per_layer_token_embd`, read from the SSD); KV and
 indexer keys F16; recurrent state F32 in two buffers, as src/model/model.cpp lays them out.
 
-usage: python3 tools/model_report.py SHARD1.gguf [--memory GIB] [--context TOKENS] [--bandwidth GB/S]
+--values also reads the values of every 1-D tensor (norm weights, mostly) from the whole file, by role: whether a norm
+is stored as a weight or as 1 + weight, or is one constant (a scale folded in, or ones that do nothing).
+
+usage: python3 tools/model_report.py SHARD1.gguf [--memory GIB] [--context TOKENS] [--bandwidth GB/S] [--values]
 """
 
 import argparse
@@ -27,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}  # value types
 STRING, ARRAY = 8, 9
+FLOATS = {0: "F32", 1: "F16", 30: "BF16"}  # the tensor types --values reads
 WIDTHS = range(1, 17)
 GB, GIB = 1e9, 1 << 30
 
@@ -47,8 +51,9 @@ def draft_window(root: Path = ROOT) -> int:
     return int(re.search(r"kDraftWindow = (\d+)", (root / "src/model/draft.h").read_text())[1])
 
 
-def read_header(path: Path) -> tuple[dict, list]:
-    """(metadata, [(name, type id, shape fastest first)]) from one file's header."""
+def read_header(path: Path, offsets: bool = False) -> tuple[dict, list]:
+    """(metadata, [(name, type id, shape fastest first)]) from one file's header; offsets: each tensor also gets
+    (path, the file offset of its data)."""
     with open(path, "rb") as f:
 
         def take(n: int) -> bytes:
@@ -88,24 +93,60 @@ def read_header(path: Path) -> tuple[dict, list]:
             shape = unpack("Q", unpack("I"))
             while len(shape) > 1 and shape[-1] == 1:  # some writers pad every shape to four dimensions
                 shape.pop()
-            tensors.append((name, unpack("I"), shape))
-            unpack("Q")  # data offset
-    return meta, tensors
+            tensors.append((name, unpack("I"), shape, unpack("Q")))
+        align = meta.get("general.alignment", 32)
+        start = -(-f.tell() // align) * align  # the data follows the header at the alignment
+    return meta, [(*t[:3], (path, start + t[3])) if offsets else t[:3] for t in tensors]
 
 
-def read_model(path: Path) -> tuple[dict, list, list]:
+def read_model(path: Path, offsets: bool = False) -> tuple[dict, list, list]:
     """Shard 1's metadata, the tensors of every shard (MODEL-0000k-of-0000N.gguf beside it) and the shards that are
     not there: the head of shard 1 alone shows a model before it is downloaded."""
-    meta, tensors = read_header(path)
+    meta, tensors = read_header(path, offsets)
     count, missing = meta.get("split.count", 1), []
     m = re.fullmatch(r"(.*-)00001-of-(\d{5})\.gguf", path.name)
     for i in range(2, count + 1):
         shard = path.with_name(f"{m[1]}{i:05d}-of-{m[2]}.gguf") if m else None
         if shard and shard.exists():
-            tensors += read_header(shard)[1]
+            tensors += read_header(shard, offsets)[1]
         else:
             missing.append(i)
     return meta, tensors, missing
+
+
+def vector(where: tuple, ttype: int, n: int) -> tuple:
+    """The n values of a 1-D F32, F16 or BF16 tensor at (path, offset)."""
+    path, offset = where
+    size = n * (4 if ttype == 0 else 2)
+    with open(path, "rb") as f:
+        f.seek(offset)
+        raw = f.read(size)
+    if len(raw) < size:
+        raise SystemExit(f"{path} ends before byte {offset + size:,}: --values needs the whole file")
+    if ttype == 30:  # BF16: the high half of an F32
+        raw = b"".join(b"\0\0" + raw[i:i + 2] for i in range(0, len(raw), 2))
+    return struct.unpack(f"<{n}{'e' if ttype == 1 else 'f'}", raw)
+
+
+def values(tensors: list) -> list:
+    """One line a role of 1-D F32, F16 or BF16 tensors (tensors with offsets): their values' range or constant."""
+    by_role = defaultdict(list)
+    for name, ttype, shape, where in tensors:
+        if len(shape) == 1 and ttype in FLOATS:
+            by_role[split_name(name)[1]].append((ttype, vector(where, ttype, shape[0])))
+    out = []
+    for role, found in by_role.items():
+        every = [v for _, each in found for v in each]
+        kind = f"{len(found)} x {len(found[0][1]):,}" if len(found) > 1 else f"{len(every):,}"
+        if len(set(every)) == 1:
+            says = f"every value {every[0]:.6g}"
+        elif all(len(set(each)) == 1 for _, each in found):
+            says = f"one value a tensor, {min(every):.6g} to {max(every):.6g}"
+        else:
+            says = f"{min(every):.4g} to {max(every):.4g}, mean {sum(every) / len(every):.4g}"
+        formats = "/".join(sorted({FLOATS[t] for t, _ in found}))
+        out.append(f"- `{role}` ({kind}, {formats}): {says}")
+    return out
 
 
 def split_name(name: str) -> tuple[int | None, str]:
@@ -299,7 +340,9 @@ def summary(v) -> str:
 
 
 def report(path: Path, args) -> str:
-    meta, tensors, missing = read_model(path)
+    meta, tensors, missing = read_model(path, args.values)
+    vectors = values(tensors) if args.values else []
+    tensors = [t[:3] for t in tensors]
     table, dequantized = engine_formats()
     a = analyze(meta, tensors, table, args.context)
     arch, groups, kinds = a["arch"], a["groups"], a["kinds"]
@@ -428,6 +471,8 @@ def report(path: Path, args) -> str:
         out.append(f"- Attention, the mean over a {n:,}-token prompt: {flops / 1e9:,.2f} GFLOP")
     if counted["recurrent"]:
         out.append("- Recurrent layers' state updates: not counted")
+    if vectors:
+        out += ["", "## Values of the 1-D tensors", ""] + vectors
     return "\n".join(out)
 
 
@@ -438,6 +483,7 @@ def main() -> None:
                    help="GiB the engine may use (default 51: the development Orin 64 GB with no engine running)")
     p.add_argument("--context", type=int, default=262144, help="tokens of context (default 262,144)")
     p.add_argument("--bandwidth", type=float, default=180, help="GB/s the GPU streams (default 180, measured)")
+    p.add_argument("--values", action="store_true", help="also read every 1-D tensor's values (needs the whole file)")
     args = p.parse_args()
     print(report(args.file, args))
 

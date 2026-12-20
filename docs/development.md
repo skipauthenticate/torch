@@ -479,7 +479,9 @@ engine: its architecture keys and tokenizer, its tensors by role, the formats th
 (from `src/formats/types.h`), the bytes a generated token reads, the KV bytes a token adds in full, sliding and
 recurrent blocks, whether weights and KV fit in `--memory` GiB at `--context` tokens, the decode roofline for windows
 of 1 to 16 tokens at `--bandwidth` GB/s and the prompt FLOPs a token. It reads the other shards when they are beside
-shard 1 and says which are not. For the supported files it gives the figures of
+shard 1 and says which are not. `--values` also reads every 1-D tensor of the whole file (the norm weights, mostly) and
+prints each role's range, or its one value: whether a norm is stored as a weight or as 1 + weight, or is a constant
+scale. For the supported files it gives the figures of
 [performance.md](performance.md#qwen4-35b-a3b) (2026-12-19):
 
 | File | Weights but the n-gram table | Read per token: dense and head, routed experts | KV a token |
