@@ -40,12 +40,16 @@ void bd_store_context(const float* k, const float* v, const float* k_weight, uin
 // pos0 - 1 and all the block's rows (kb, vb: [rows][kv_heads][128], normed and rotated), softmax(q . k / sqrt(128)) v
 // into out (same layout as q). heads = 4 * kv_heads.
 void bd_attention(const float* q, const float* kb, const float* vb, const uint16_t* k_ring, const uint16_t* v_ring,
-                  float* out, int heads, int kv_heads, int rows, int pos0, int ring_rows, int window,
+                  float* out, int heads, int kv_heads, int rows, int pos0, int ring_rows, int window, float* scratch,
                   cudaStream_t stream);
+// Floats of device scratch bd_attention needs.
+int64_t bd_attention_scratch_floats(int kv_heads);
 
 // The kBdTopK largest of each column's n values (x + t * n), in decreasing order (ties: the lower index first):
 // their indices into ids[t * 16 ..] and values into vals[t * 16 ..]. n <= 262,144.
-void bd_top16(const float* x, int n, int columns, int32_t* ids, float* vals, cudaStream_t stream);
+void bd_top16(const float* x, int n, int columns, int32_t* ids, float* vals, float* scratch, cudaStream_t stream);
+// Floats of device scratch bd_top16 needs.
+int64_t bd_top16_scratch_floats(int columns);
 
 // The selector's lattice for `rows` draft rows. Row i has candidates ids[i * 16 + c] with head logits vals[i * 16 + c]
 // and gate g_i = gate + i * 256; the predecessors of row 0 are all `anchor`, those of row i > 0 the candidates of row

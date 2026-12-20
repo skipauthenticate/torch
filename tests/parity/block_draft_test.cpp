@@ -129,10 +129,11 @@ void check_attention(int pos0, float q_scale) {
     const auto kb = test::random_floats(size_t{kRows} * kKv * kD, -1, 1, 11);
     const auto vb = test::random_floats(size_t{kRows} * kKv * kD, -1, 1, 12);
     const auto kr = random_halves(size_t{kRing} * kKv * kD, 13), vr = random_halves(size_t{kRing} * kKv * kD, 14);
-    DeviceBuffer<float> dq(q), dkb(kb), dvb(vb), out(q.size());
+    DeviceBuffer<float> dq(q), dkb(kb), dvb(vb), out(q.size()),
+        scratch(static_cast<size_t>(kernels::bd_attention_scratch_floats(kKv)));
     DeviceBuffer<uint16_t> dkr(kr), dvr(vr);
     kernels::bd_attention(dq.get(), dkb.get(), dvb.get(), dkr.get(), dvr.get(), out.get(), kHeads, kKv, kRows, pos0,
-                          kRing, kRing, nullptr);
+                          kRing, kRing, scratch.get(), nullptr);
     std::vector<double> want(q.size()), scale(q.size());
     for (int t = 0; t < kRows; ++t)
         for (int h = 0; h < kHeads; ++h) {
@@ -178,9 +179,10 @@ void check_top16() {
         col[n - 1] = col[7] = col[1000] = 11.0f;
         col[50] = col[n - 2] = 10.5f;
     }
-    DeviceBuffer<float> dx(x), vals(size_t{columns} * kernels::kBdTopK);
+    DeviceBuffer<float> dx(x), vals(size_t{columns} * kernels::kBdTopK),
+        scratch(static_cast<size_t>(kernels::bd_top16_scratch_floats(columns)));
     DeviceBuffer<int32_t> ids(size_t{columns} * kernels::kBdTopK);
-    kernels::bd_top16(dx.get(), n, columns, ids.get(), vals.get(), nullptr);
+    kernels::bd_top16(dx.get(), n, columns, ids.get(), vals.get(), scratch.get(), nullptr);
     const auto gi = ids.download();
     const auto gv = vals.download();
     bool same = true;

@@ -110,7 +110,7 @@ struct BlockDraft::Impl {
     uint8_t* device = nullptr;
     uint16_t *k_ring = nullptr, *v_ring = nullptr;  // [kLayers][kWindow][kKvHeads x kHeadDim] F16
     float *x, *u, *v, *coef, *q, *kb, *vb, *att, *o, *g, *up, *mo, *ctx, *ctxn, *kraw, *vraw, *hn, *logits, *vals,
-        *gate, *lattice;
+        *gate, *lattice, *scratch;
     int32_t* ids;
     BlockQ8* q8;
     void* q8c;    // the products' Q8Columns
@@ -200,6 +200,7 @@ struct BlockDraft::Impl {
         vals = floats(size_t{kDrafts} * kTop), gate = floats(size_t{kDrafts} * kRank);
         lattice = floats(size_t{kDrafts} * kTop * kTop);
         ids = reinterpret_cast<int32_t*>(take(sizeof(int32_t) * kDrafts * kTop));
+        scratch = floats(static_cast<size_t>(scratch_floats()));
         q8 = reinterpret_cast<BlockQ8*>(take(sizeof(BlockQ8) * size_t{kCommit} * kTaps * static_cast<size_t>(E) / 32));
         q8c = take(kernels::q8_columns_bytes(kTaps * E / 32, kCommit));
         if (static_cast<uint64_t>(d - device) > device_bytes(E, FF, n_vocab))
@@ -241,7 +242,12 @@ struct BlockDraft::Impl {
         n += aligned(sizeof(float) * kDrafts * kRank) + aligned(sizeof(float) * kDrafts * kTop * kTop);
         n += aligned(sizeof(int32_t) * kDrafts * kTop) + aligned(sizeof(BlockQ8) * kCommit * kTaps * e / 32);
         n += aligned(kernels::q8_columns_bytes(static_cast<int>(kTaps * e / 32), kCommit));
-        return n;
+        return n + aligned(sizeof(float) * static_cast<uint64_t>(scratch_floats()));
+    }
+
+    // The attention's and the top 16's scratch, used one after the other.
+    static int64_t scratch_floats() {
+        return std::max(kernels::bd_attention_scratch_floats(kKvHeads), kernels::bd_top16_scratch_floats(kDrafts));
     }
 
     void embed(int32_t id, float* out) const {
@@ -297,7 +303,7 @@ struct BlockDraft::Impl {
             kernels::bd_norm_rope(q, f32(L.q_norm), kHeads, kBlock, position, kEps, kTheta, stream);
             kernels::bd_norm_rope(kb, f32(L.k_norm), kKvHeads, kBlock, position, kEps, kTheta, stream);
             kernels::bd_attention(q, kb, vb, ring_k(l), ring_v(l), att, kHeads, kKvHeads, kBlock, position,
-                                  BlockDraft::kWindow, BlockDraft::kWindow, stream);
+                                  BlockDraft::kWindow, BlockDraft::kWindow, scratch, stream);
             product(L.o, att, kBlock, o);
             kernels::bd_conv(o, coef, f32(L.attn_base), 1, x, true, E, kBlock, stream);
             prepare(L.ffn_norm, L.ffn_proj, L.ffn_base);
@@ -310,7 +316,7 @@ struct BlockDraft::Impl {
         // Rows 1 .. 15: the final norm, the head's candidates, the selector's gate and its lattice.
         kernels::rms_norm(x + E, E, f32(out_norm), 0, nullptr, 0, hn, E, E, kDrafts, kEps, stream);
         product(Tensor{head.type, head.rows, head.cols, head.data}, hn, kDrafts, logits);
-        kernels::bd_top16(logits, n_vocab, kDrafts, ids, vals, stream);
+        kernels::bd_top16(logits, n_vocab, kDrafts, ids, vals, scratch, stream);
         product(sel_hidden, hn, kDrafts, gate);
         kernels::bd_lattice(ids, vals, gate, anchor, sel_pred.data, sel_succ.data, lattice, kDrafts, stream);
         float* h_score = host;
