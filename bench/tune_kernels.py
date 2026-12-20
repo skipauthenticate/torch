@@ -59,7 +59,8 @@ def report(new, old=None):
         cases, base = run["cases"], {key(c): c for c in old_runs.get(name, {}).get("cases", [])}
         ms = sum(c["count_per_token"] * c["us"] for c in cases) / 1000
         roof = sum(c["count_per_token"] * c["us"] * c["percent_of_roofline"] for c in cases) / 1e5
-        per = f"a chunk ({run['prefill'] * 1000 / ms:,.0f} tok/s)" if run["prefill"] else "a window"
+        per = (f"a chunk ({run['prefill'] * 1000 / ms:,.0f} tok/s)" if run["prefill"] else
+               f"a window ({run['columns'] * 1000 / ms:,.0f} tok/s at full acceptance)")
         line = f"{name}: {ms:.3f} ms {per}, {100 * roof / ms:.0f}% of the roofline"
         if name in old_runs:
             was = sum(c["count_per_token"] * c["us"] for c in old_runs[name]["cases"]) / 1000

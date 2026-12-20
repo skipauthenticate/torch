@@ -145,7 +145,8 @@ shape, is timed on the kernel the engine runs it with: `gemv_q8` or `gemv_bf16` 
 launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` cannot run). Each case shows GB/s, TOPS
 and its share of its roofline: its bytes at the 204.8 GB/s peak (streaming reaches about 180) or its operations at the
 85 TOPS int8 tensor-core peak, whichever takes longer. The bytes count the weights once, so a window or chunk split into
-launches of 8 shows what the split costs. `--baseline OLD.json` adds each case's change in time per launch against a
+launches of 8 shows what the split costs. Each width's total is the time of one window over every matrix, with the
+tokens a second it gives when the draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time per launch against a
 saved run, and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose kernel refuses a
 width is listed as failing. The harness only times: the bitwise checks stay in ctest.
 

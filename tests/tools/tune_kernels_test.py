@@ -22,7 +22,8 @@ case = {{"kernel": "gemv_q8", "case": "attn_q", "format": "Q8_0", "shape": "4096
          "weight_bytes": 0, "flops": 0, "us": us, "gbs": 1.8e6 / 1e3, "tops": 0.0, "percent_of_ceiling": 50.0,
          "percent_of_roofline": 50.0, "count_per_token": 2, "ms_per_token": 2 * us / 1000}}
 failed = ["ffn_down Q8_0 6656x19968: too much shared memory"] if n == 2 else []
-run = {{"prefill": 0 if "--columns" in a else n, "cases": [case], "failed": failed, "totals": {{}}}}
+run = {{"columns": n if "--columns" in a else 1, "prefill": 0 if "--columns" in a else n, "cases": [case],
+       "failed": failed, "totals": {{}}}}
 json.dump(run, open(a[a.index("--json") + 1], "w"))
 """
 
@@ -40,13 +41,15 @@ def main():
         first = subprocess.run(run + ["--save", str(tmp / "base.json")], check=True, capture_output=True, text=True)
         saved = json.loads((tmp / "base.json").read_text())
         assert saved["model"] == model.name and list(saved["runs"]) == ["columns 1", "columns 2", "prefill 64"]
-        assert first.stdout.splitlines()[0] == "columns 1: 0.002 ms a window, 50% of the roofline", first.stdout
+        assert first.stdout.splitlines()[0] == (
+            "columns 1: 0.002 ms a window (500,000 tok/s at full acceptance), 50% of the roofline"), first.stdout
         assert "  fails: ffn_down Q8_0 6656x19968: too much shared memory" in first.stdout.splitlines(), first.stdout
 
         env = dict(os.environ, TUNE_TEST_SCALE="1.25")
         again = subprocess.run(run + ["--baseline", str(tmp / "base.json"), "--save", str(tmp / "new.json")],
                                check=True, capture_output=True, text=True, env=env).stdout.splitlines()
-        assert again[0] == "columns 1: 0.003 ms a window, 50% of the roofline; baseline 0.002 ms, +25.0%", again
+        assert again[0] == ("columns 1: 0.003 ms a window (400,000 tok/s at full acceptance), 50% of the roofline; "
+                            "baseline 0.002 ms, +25.0%"), again
         assert again[1].endswith("+25.0%") and again[5] == (
             "prefill 64: 0.160 ms a chunk (400,000 tok/s), 50% of the roofline; baseline 0.128 ms, +25.0%"), again
 
