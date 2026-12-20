@@ -16,12 +16,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `torch inspect --export-tokenizer` writes the `inkling2` tokenizer (Muse Glimmer's).
 - The server reads Muse Glimmer's messages: reasoning, content and tool calls by recipient, its `reasoning_effort`
   levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and
-  `response_format` gives a JSON answer (one grammar over its messages).
+  `response_format` gives a JSON answer (one grammar over its messages). Tool results keep their `tool_call_id` and
+  `name`, and calls in the history their `id`, which its template needs to name each result's function.
 
 ### Changed
 
 - `gemv_q8` runs a window whose activations do not fit shared memory as several launches, each column bitwise its own
   as before. No shape of the Qwen models is affected.
+- `tests/model/make_reference.py` accepts a step where the server's end-of-text token, which `ignore_eos` bans, is
+  the most likely: the server then takes the next token. `parity.py compare --prefill N` reads each prompt in prefill
+  chunks of N tokens and only the continuation in windows (long prompts on a dense model).
 
 ## [0.8.20] - 2026-12-20
 

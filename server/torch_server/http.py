@@ -143,7 +143,7 @@ def _response_format(fmt):
 
 def _history_calls(calls, param):
     """An assistant message's tool_calls as the template takes them: arguments as a mapping (sent as a JSON string,
-    an object, or nothing)."""
+    an object, or nothing), and the call's id when it has one (a template may find a result's function by it)."""
     if not isinstance(calls, list):
         raise RequestError(400, "tool_calls must be a list.", param)
     out = []
@@ -163,7 +163,8 @@ def _history_calls(calls, param):
         if not isinstance(args, dict) or not all(_name(k) for k in args):
             raise RequestError(400, "A tool call's function.arguments must be a JSON object (or its JSON text) whose "
                                     "keys have no whitespace, <, > or =.", f"{param}[{j}]")
-        out.append({"type": "function", "function": {"name": f["name"], "arguments": args}})
+        out.append({"type": "function", "function": {"name": f["name"], "arguments": args}} |
+                   ({"id": c["id"]} if isinstance(c.get("id"), str) else {}))
     return out
 
 
@@ -479,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                 r["reasoning_content"] = m["reasoning_content"]
             if m["role"] == "assistant" and m.get("tool_calls"):
                 r["tool_calls"] = _history_calls(m["tool_calls"], f"messages[{i}].tool_calls")
+            if m["role"] == "tool":  # Glimmer's template names a result's function: given, or by the call's id
+                r |= {k: m[k] for k in ("tool_call_id", "name") if isinstance(m.get(k), str)}
             rendered.append(r)
 
         # thinking: chat_template_kwargs.enable_thinking, else reasoning_effort ("none" turns it off), else the same in

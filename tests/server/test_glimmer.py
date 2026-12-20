@@ -166,6 +166,12 @@ class Requests(unittest.TestCase):
         self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls")
         f = r["choices"][0]["message"]["tool_calls"][0]["function"]
         self.assertEqual((f["name"], json.loads(f["arguments"])), ("get_weather", {"city": "Paris", "days": 2}))
+        made = r["choices"][0]["message"]  # the result names no function: the template finds it by the call's id
+        follow = T.USER + [made, {"role": "tool", "tool_call_id": made["tool_calls"][0]["id"], "content": "Sunny"}]
+        status, r = self.chat({"tools": TOOLS, "messages": follow}, " to=user<|message|>Sunny.")
+        self.assertEqual(status, 200, r)
+        self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">',
+                      CHAT.tokenizer.decode(T.last_ids(), skip_special_tokens=False))
 
     def test_forced_call(self):
         forced = call("search", query="x")[len("<|start|>assistant"):]

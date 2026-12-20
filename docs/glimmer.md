@@ -58,6 +58,8 @@ by `<|eom|>` (another follows) or `<|eot|>` (the turn ends).
 
 - Messages to `self` are `reasoning_content`; to `commentary` or `user`, `content` (consecutive ones a blank line
   apart); to a tool, a call: one `<atem:function_calls>` block, returned as `tool_calls`.
+- The template heads each tool result with its function's name: the tool message's `name`, or the function of the
+  call whose `id` its `tool_call_id` gives. A result with neither is refused (400).
 - `reasoning_effort` low, medium, high and xhigh go to the template (its "Reasoning strength" 8, 32, 256 and 512);
   the default is xhigh, as the model card says. The model always reasons: `none` and `minimal` give low.
 - Sampling defaults to the card's: temperature 1.0, top_p 0.95, top_k 64. A turn ends at `<|eot|>` or
