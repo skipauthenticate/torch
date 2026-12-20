@@ -38,8 +38,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   ([development.md](docs/development.md#inspecting-a-model-file)).
 - The README's nine speed prompts as text (`bench/speed/prompts.json`) and `bench/speed/make_tokens.py`, which writes
   them for any model with its own chat template and tokenizer; `bench/speed_table.py --prompts DIR` runs them, and
-  `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte
-  ([benchmarking.md](docs/benchmarking.md#the-readmes-speed-table)).
+  `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte. A template that
+  writes today's date gets a fixed one ([benchmarking.md](docs/benchmarking.md#the-readmes-speed-table)).
 
 ### Changed
 

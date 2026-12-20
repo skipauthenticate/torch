@@ -7,11 +7,13 @@ rendered as the server renders a chat request with thinking off, with the model'
       DIR: tokenizer.json and chat_template.jinja from `torch inspect --header-only --export-tokenizer DIR SHARD1`.
       Writes OUT/<workload>-<n>.tokens (comma-separated ids) and OUT/manifest.json (the sha256 of the tokenizer, the
       template and each file). When DIR is the tokenizer of this folder's files (Qwen4-35B-A3B, by its sha256), it
-      also checks that the files it wrote are this folder's, byte for byte, and exits 1 if they are not.
+      also checks that the files it wrote are this folder's, byte for byte, and exits 1 if they are not. A template
+      that writes today's date (strftime_now) gets DATE instead, so the files are the same on any day.
 
 Needs the server's packages (tokenizers, jinja2: server/requirements.txt).
 """
 import argparse
+import datetime
 import hashlib
 import json
 import sys
@@ -20,6 +22,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "server"))
 from torch_server.chat import Chat  # noqa: E402
+
+DATE = datetime.date(2026, 12, 19)
 
 
 def sha256(path: Path) -> str:
@@ -32,11 +36,12 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     chat, shipped = Chat(a.tokenizer), json.loads((HERE / "manifest.json").read_text())
+    chat.template.globals["strftime_now"] = DATE.strftime
     a.out.mkdir(parents=True, exist_ok=True)
     manifest = {"tokenizer": f"from `torch inspect --export-tokenizer` ({a.tokenizer.name})",
                 "tokenizer_sha256": sha256(a.tokenizer / "tokenizer.json"),
                 "chat_template_sha256": sha256(a.tokenizer / "chat_template.jinja"),
-                "warmup": shipped["warmup"], "prompts": []}
+                "date": DATE.isoformat(), "warmup": shipped["warmup"], "prompts": []}
     for name, text in json.loads((HERE / "prompts.json").read_text()).items():
         ids, _ = chat.prompt([{"role": "user", "content": text}], False, None)  # http.py's thinking off
         out = a.out / f"{name}.tokens"

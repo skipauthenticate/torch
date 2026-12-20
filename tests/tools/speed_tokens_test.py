@@ -33,6 +33,17 @@ def main():
             assert entry["tokens"] == len(ids) == 4096, (name, len(ids))
             assert entry["sha256"] == hashlib.sha256(raw).hexdigest() and entry["workload"] == name.split("-")[0]
             assert text in chat.decode(ids), name
+
+        # a template that writes today's date gets make_tokens.py's fixed one
+        dated = Path(out) / "dated"
+        dated.mkdir()
+        (dated / "tokenizer.json").write_bytes((tokenizer / "tokenizer.json").read_bytes())
+        (dated / "chat_template.jinja").write_text("{{ strftime_now('%Y-%m-%d') }}\n" +
+                                                   (tokenizer / "chat_template.jinja").read_text())
+        subprocess.run([sys.executable, str(ROOT / "bench" / "speed" / "make_tokens.py"), "--tokenizer", str(dated),
+                        "--out", str(dated)], check=True, stdout=subprocess.DEVNULL)
+        ids = [int(i) for i in (dated / "review-1.tokens").read_text().split(",")]
+        assert chat.decode(ids).startswith(json.loads((dated / "manifest.json").read_text())["date"])
     print("speed_tokens_test: ok")
 
 

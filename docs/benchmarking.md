@@ -39,7 +39,8 @@ python3 bench/speed_table.py --torch build/torch --model MODEL-00001-of-00002.gg
 ```
 
 With Qwen4-35B-A3B's tokenizer it writes the files of `bench/speed/` byte for byte, and exits 1 if it does not. With
-Qwen3.8-Flash-Next's, each prompt is 4,096 tokens: the length the texts were cut to.
+Qwen3.8-Flash-Next's, each prompt is 4,096 tokens: the length the texts were cut to. A template that writes today's
+date gets 2026-12-19 instead, so a model's files are the same on any day.
 
 It runs the nine prompts in one `torch run` process after a warm-up request (`prose-3`), twice, with `--context 262144
 --prefill 4096 --quiet -n 256 --draft DRAFT --draft-variants stream:40960 --draft-vocab
