@@ -38,7 +38,10 @@ Glimmer: architecture `muse-glimmer`, which the engine did not read. 731 tensors
 token reads 28.17 GB, 1.43 GB (5.1%) of it the output head: at most 6.4 tok/s one token at a time, and 102.2 tok/s
 with windows of 16 that are fully accepted. Full attention keeps 13,312 bytes a position; the sliding blocks 39,936
 bytes a position for their last 2,048. At a 262,144-token context, weights and KV take 30.89 GiB of the 51 GiB
-budget. A prompt token costs 50.3 GFLOP in the trunk's matrices.
+budget. A prompt token costs 50.3 GFLOP in the trunk's matrices. Every tensor is stored with four dimensions, the
+unused ones 1 (`torch inspect --tensors` shows the output head as 6656 x 202048 x 1 x 1), where the Qwen files store
+only the dimensions they use: the first build that knew the architecture refused the file at `token_embd.weight`,
+because its config reader asked for two.
 
 ## 2. Architecture spec
 
@@ -77,6 +80,13 @@ sliding window are new kernels.
 
 A kernel's parity test checks it against a CPU reference, and checks each column of a window bitwise against the
 one-column result ([architecture.md](architecture.md#2-columns-1-to-8-each-bitwise-the-one-column-result)).
+Measure the error against the size of the terms a kernel adds, not the size of its result: where terms cancel (a
+residual plus a small update, attention's weighted sum of values) the result is small, and the float rounding of the
+inputs alone breaks an elementwise relative bound. Glimmer's fused residual add and norm (the residual plus the normed
+update, then the next block's norm) was off by 2.7e-4 elementwise against a bound of 2e-6; a float32 emulation of the
+same math was off by 3.9e-4 elementwise, and by 2.5e-7 relative to (|residual| + |update|) times the norm's scale and
+|weight|, which is what the test bounds now.
+
 `torch_bench_kernels` and `bench/tune_kernels.py` read any model's tensor table, so the matrices of a new model can
 be timed before its forward pass exists (step 6).
 
@@ -86,6 +96,16 @@ Acceptance: `ctest` passes, and each existing model's logits hash as before on t
 build/torch run MODEL-00001-of-0000N.gguf --tokens @bench/speed/review-1.tokens -n 16 --prefill 4096 \
     --context 262144 --logits logits.bin && sha256sum logits.bin
 ```
+
+Before the new model's first run on the GPU, the engine reads its file without the GPU:
+
+```sh
+build/torch inspect --check MODEL-00001-of-0000N.gguf
+```
+
+It reads the config and binds every weight by name and shape as loading does, in under a second, so a layout the
+loader refuses fails here and not at the start of a run on the board. Glimmer's first runs on the board each ended in
+about a second with "token_embd.weight is not one this engine supports" (its four-dimension shapes, step 1).
 
 ## 4. Tokenizer and chat template
 
@@ -119,6 +139,15 @@ Make a reference from the second implementation's server running the same file, 
 python3 tests/model/make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json
 python3 tests/model/parity.py compare --torch build/torch --model MODEL-00001-of-0000N.gguf --ref REF.json
 ```
+
+Build the second implementation for the board's GPU only (compute capability 8.7, `CMAKE_CUDA_ARCHITECTURES=87`) and
+check that its GPU library holds native code for it: `cuobjdump --list-elf LIBRARY` lists `sm_87` images. Without them
+the driver compiles the PTX while the server loads, with nothing in the log. From the first run, start the server with
+its most verbose log and a monitor that records, every few seconds, its thread states (`ps -L`), CPU time
+(`/proc/PID/stat`), resident memory (`/proc/PID/status`) and bytes read (`/proc/PID/io`), so a stall shows where it is.
+Glimmer: in its first two reference runs the server stayed in loading through the whole 360-second wait, its log silent
+after the vocabulary (at 1.2 s); its GPU library had 172 native `sm_87` images and the driver's cache of compiled PTX
+gained no file, so the time did not go to compiling.
 
 Set the thresholds from the reference's own spread ([development.md](development.md#model-parity)): run it again with
 different numerics (prompt batches of 8 instead of 512, flash attention off, a different offload), measure each pair
