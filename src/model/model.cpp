@@ -522,6 +522,12 @@ struct Model::Impl {
     int initial_columns = 0;             // ordinary prompt positions or the distinct text tokens
     std::future<double> chunk_ple_read;  // the chunk's PLE rows into chunk_ple (ms), joined by ple_rows_in
     int32_t* chunk_pos = nullptr;        // [chunk_cap]
+    // Options::taps: [tap_cap][tap_layers.size()][n_embd] F32 on the GPU, the copied residuals (Model::taps).
+    std::vector<int> tap_layers;
+    float* tap_rows = nullptr;
+    int tap_cap = 0, tap_from = 0;    // rows held; a chunk copies its columns at position tap_from and later
+    int tap_first = 0;                // the column the running window or chunk copies from
+    int tap_pos0 = 0, tap_count = 0;  // the rows the last window or chunk copied
     // The routed experts of a chunk's layer: their route counts, and each pass's experts and matrix table on the host,
     // a ring of kTableRing (a pass's copies to the GPU read them after the host has moved on).
     static constexpr int kTableRing = 4;
@@ -820,6 +826,16 @@ struct Model::Impl {
             if (!o.logits && !o.fast_prefill && !cfg.dense())  // the requests that check copied passages
                 reservations.push_back({"a checked copy's layer inputs", lay_out_kept(nullptr)});
         }
+        tap_layers = o.taps;
+        for (const int il : tap_layers)
+            if (il < 0 || il >= cfg.n_layer || !cfg.dense() || n_slots > 1)
+                throw Error("Taps are the residual entering one of a dense model's " + std::to_string(cfg.n_layer) +
+                            " layers, with one slot.");
+        tap_cap = tap_layers.empty() ? 0 : std::max(kMaxColumns, std::min(chunk_cap, kTapRows));
+        const uint64_t tap_bytes =
+            sizeof(float) * static_cast<uint64_t>(tap_cap) * tap_layers.size() * static_cast<uint64_t>(cfg.n_embd);
+        if (tap_bytes > 0)
+            reservations.push_back({"block drafter taps (" + std::to_string(tap_cap) + " positions)", tap_bytes});
         for (const Reservation& r : o.reserve) {
             reservations.push_back(r);
             reserved_later += r.bytes;
@@ -906,6 +922,11 @@ struct Model::Impl {
                 s.mrope_host.sections[2] = cfg.rope_sections[2];
                 TORCH_CUDA_CHECK(cudaMemcpy(s.mrope, &s.mrope_host, sizeof(kernels::Mrope), cudaMemcpyHostToDevice));
             }
+        }
+        if (tap_cap > 0) {
+            TORCH_CUDA_CHECK(cudaMalloc(&d, sizeof(float) * static_cast<size_t>(tap_cap) * tap_layers.size() *
+                                                static_cast<size_t>(cfg.n_embd)));
+            tap_rows = static_cast<float*>(d);
         }
         if (chunk_cap > 0) {
             DeviceLayout chunk_dry(nullptr, 0, chunk_cap);
@@ -1290,6 +1311,8 @@ struct Model::Impl {
                 cudaEventDestroy(e);
         if (chunk_device)
             cudaFree(chunk_device);
+        if (tap_rows)
+            cudaFree(tap_rows);
         if (chunk_host)
             cudaFreeHost(chunk_host);
         if (kept)
@@ -2038,6 +2061,19 @@ struct Model::Impl {
     // Muse Glimmer (Config::dense(), docs/glimmer.md) over the columns of *ops: the embedding's RMS norm starts the
     // residual; each block is attention and a SwiGLU FFN, each between two RMS norms, the norm after a block, its
     // residual add and the next norm in one launch (add_rms_norm). Leaves each column's output norm in mixed.
+    // Options::taps: columns tap_first .. columns - 1 of the residual entering layer il, when il is a tap layer, into
+    // tap rows 0 .. columns - tap_first - 1 (Model::taps).
+    void copy_taps(int il, int columns) {
+        const auto it = std::find(tap_layers.begin(), tap_layers.end(), il);
+        if (it == tap_layers.end() || columns <= tap_first)
+            return;
+        const size_t E = static_cast<size_t>(cfg.n_embd), T = tap_layers.size();
+        const size_t k = static_cast<size_t>(it - tap_layers.begin());
+        TORCH_CUDA_CHECK(cudaMemcpy2DAsync(
+            tap_rows + k * E, sizeof(float) * T * E, ops->res + static_cast<size_t>(tap_first) * E, sizeof(float) * E,
+            sizeof(float) * E, static_cast<size_t>(columns - tap_first), cudaMemcpyDeviceToDevice, stream));
+    }
+
     void dense_layers(int columns) {
         const int E = cfg.n_embd;
         const Buffers& c = *ops;
@@ -2049,6 +2085,7 @@ struct Model::Impl {
         for (int il = 0; il < cfg.n_layer; ++il) {
             const Layer& L = weights->layers[static_cast<size_t>(il)];
             layer_ = il;
+            copy_taps(il, columns);
             dense_attention(L, il, columns);
             kernels::add_rms_norm(c.res, c.out, L.post_attn_norm, cfg.post_eps, L.ffn_norm, cfg.eps, c.mixed, E,
                                   columns, stream);
@@ -2133,6 +2170,7 @@ struct Model::Impl {
 
     void enqueue_dense(int columns) {
         const Buffers& c0 = cols[0];
+        tap_first = 0;  // a window copies every column
         const size_t n = static_cast<size_t>(columns);
         mark(dOther);  // the timeline's start
         TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.pos, hb.pos, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
@@ -2151,6 +2189,9 @@ struct Model::Impl {
     // A dense model's prefill chunk: enqueue_chunk_work's results, from the layers' output norms.
     void enqueue_dense_chunk(Slot& s, int n, std::span<kernels::ArgmaxResult> scores) {
         const size_t N = static_cast<size_t>(n), V = static_cast<size_t>(cfg.n_vocab);
+        // taps from tap_from on, the chunk's last kTapRows at most
+        tap_first = std::min(n, std::max({0, tap_from - chunk_pos[0], n - kTapRows}));
+        tap_pos0 = chunk_pos[0] + tap_first, tap_count = tap_layers.empty() ? 0 : n - tap_first;
         TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.pos, chunk_pos, sizeof(int32_t) * N, cudaMemcpyHostToDevice, stream));
         TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.embd, chunk_embd, sizeof(float) * N * static_cast<size_t>(cfg.n_embd),
                                          cudaMemcpyHostToDevice, stream));
@@ -2699,6 +2740,7 @@ struct Model::Impl {
             }
         }
         const Slot& lead = *segs[0].slot;  // swaps and KV lending follow one sequence (Options::slots 1)
+        tap_pos0 = static_cast<int>(lead.window_start), tap_count = tap_layers.empty() ? 0 : columns;
         if (pass_stamp)
             *pass_stamp = static_cast<int32_t>(pass_count++);
         window_stamp.store(pass_stamp ? pass_count : static_cast<uint32_t>(lead.window_start) + 1,
@@ -3633,6 +3675,22 @@ const Weights& Model::weights() const noexcept {
 
 CUstream_st* Model::stream() const noexcept {
     return impl_->stream;
+}
+
+const float* Model::taps() const noexcept {
+    return impl_->tap_rows;
+}
+
+int Model::taps_position() const noexcept {
+    return impl_->tap_pos0;
+}
+
+int Model::taps_count() const noexcept {
+    return impl_->tap_count;
+}
+
+void Model::set_taps_from(int position) noexcept {
+    impl_->tap_from = position;
 }
 
 const float* Model::residual(int column) const noexcept {

@@ -35,6 +35,8 @@ class DraftWeights;
 
 // The widest verify window: tokens run through the model in one pass (architecture decision 2).
 inline constexpr int kMaxColumns = 8;
+// The most positions of one prefill chunk whose taps (Options::taps) it keeps: the block drafter's window.
+inline constexpr int kTapRows = 2048;
 // The widest prefill chunk (Options::prefill_columns).
 inline constexpr int kMaxPrefillColumns = 4096;
 
@@ -52,6 +54,10 @@ struct Options {
     // Memory the caller allocates once the model is built (the draft layer, draft.h): budget lines, and room the
     // top-up after loading leaves free.
     std::vector<Reservation> reserve;
+    // The block drafter's inputs (model/block_draft.h), on a dense model with one slot: every window and prefill
+    // chunk copies the residual entering these layers, 0-based and in this order, into taps(). Empty: none.
+    // Copies only; the output does not change.
+    std::vector<int> taps;
     // After each window, up to this many of the experts it read from the SSD take the slots of the least recently
     // routed resident experts of their layers (core/swaps.h); 0: residency stays as placed. Output does not change.
     int swaps_per_window = 0;
@@ -242,6 +248,14 @@ public:
     const Weights& weights() const noexcept;
     CUstream_st* stream() const noexcept;
     const float* residual(int column = 0) const noexcept;
+    // Options::taps on the GPU: what the last window or prefill chunk copied. Row r (of taps_count()) is position
+    // taps_position() + r, Options::taps.size() x n_embd floats, the layers side by side. A window copies all its
+    // columns; a chunk only those at set_taps_from()'s position and later, the last kTapRows of them. Valid until
+    // the next window or chunk.
+    const float* taps() const noexcept;
+    int taps_position() const noexcept;
+    int taps_count() const noexcept;
+    void set_taps_from(int position) noexcept;
 
     // Starts a new, empty sequence; with Options::lend_from, the KV cache's tail holds experts again from there.
     void reset();
