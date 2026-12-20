@@ -18,6 +18,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
   scales) bounds every row's score, and only the rows that could still win are read in full. On review-1 the head
   takes 1.68 ms a token instead of 2.54 one token at a time, and 2.42 ms instead of 3.98 in windows of six columns.
   The tokens are the same.
+- Prompts of the GSQ-RCO IQ3_XXS file and of Qwen3.8 IQ3_S run faster. The file's K-quant and IQ4_XS rows of 2,048
+  and 4,096 values (its attention and DeltaNet matrices) take the wide prompt kernel that Qwen3.8's rows of 2,560 and
+  6,144 values took, and Q4_K and Q5_K rows keep each scale's product with `d` and each minimum's with `dmin`, which
+  are exact in F32, so a unit's formula takes 4 F32 operations instead of 7. On review-1 (4,107 tokens) the file's
+  dense matrices take 1,363 ms instead of 1,728 and the prompt 4.50 s instead of 4.88; its prompts in the README
+  command run at 877 tok/s instead of 814, and 911 instead of 843 with `--fast-prefill`. Qwen3.8's dense matrices
+  take 2,273 ms instead of 2,448. The outputs are the same, bit for bit.
 
 ## [0.8.19] - 2026-12-18
 

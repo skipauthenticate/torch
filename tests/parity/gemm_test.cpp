@@ -559,6 +559,13 @@ int main() {
         }
         check_shape(Type::Q6_K, 1088, 2560, 520, 743u);
         check_shape(Type::Q4_K, 1056, 6144, 300, 744u);
+        // ... and of 2,048 and 4,096 values (the GSQ-RCO Qwen4 file's dense matrices): 64-row items of 32 resident
+        // units, 32-row items of 64
+        for (const Type t : {Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::IQ4_XS}) {
+            check_shape(t, 200, 2048, 300, 745u);
+            check_shape(t, 100, 4096, 260, 746u);
+        }
+        check_shape(Type::Q5_K, 1100, 2048, 520, 747u);
         // K <= 512 in whole 128-row items (gemm_short_kernel): Qwen4's shared expert down and mixer up, and K-quants
         check_shape(Type::Q8_0, 2048, 512, 131, 721u);
         check_shape(Type::Q8_0, 8192, 256, 70, 722u);

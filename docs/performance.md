@@ -355,7 +355,11 @@ Both draft layers gave the same tokens; the installer passes the Q8_0 file. On r
 - **Prompts** take 5.1 s against 3.8 s: the prompt kernels of the IQ formats and the K-quants are slower than those of
   Q8_0 and Q6_K. Per stage (`TORCH_PREFILL_STAGES=1`, review-1, 2026-12-19): the dense matrices take 1,727 ms against
   1,067, the experts 1,592 against 1,145 and the BF16 matrices 271 against 166; attention, DeltaNet and the rest take
-  the same.
+  the same. The file's K-quant and IQ4_XS rows of 2,048 and 4,096 values now take the wide prompt kernel, with Q4_K's
+  and Q5_K's scale products made as the rows are decoded (one session on 2026-12-20, the same tokens): the dense
+  matrices take 1,363 ms instead of 1,728 and the prompt 4.50 s instead of 4.88, and the README command's prompts run
+  at 877 tok/s instead of 814 (911 instead of 843 with `--fast-prefill`). Qwen3.8 IQ3_S's Q4_K and Q5_K rows of 2,560
+  and 6,144 values gain the same formula: on a 4,096-token prompt its dense matrices take 2,273 ms instead of 2,448.
 - **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
   107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
 - **Fused expert launches**: the experts now run in `moe_gate_up` and `moe_down` as Q6_K's do
