@@ -111,6 +111,9 @@ def main() -> None:
             assert line in text, line
         (Path(tmp) / "toy-00002-of-00002.gguf").unlink()  # shard 1 alone still gives a report, without the n-gram table
         assert M.read_model(shard1)[2] == [2] and "(shards [2] not found" in M.report(shard1, args)
+        # a draft file borrows its target's token tables: no embedding row, no head
+        drafter = [t for t in tensors if not t[0].startswith(("token_embd", "output.", "blk.4."))]
+        assert M.analyze(meta, drafter, table, context=100)["per_token"]["embedding row"] == 0
     print("model_report_test: ok")
 
 

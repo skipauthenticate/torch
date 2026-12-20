@@ -172,14 +172,15 @@ def analyze(meta: dict, tensors: list, table: dict, context: int) -> dict:
 
     shape_of = {name: shape for name, _, _, _, shape, _, _ in rows}
     head = groups["embedding"] if tied else groups["head"]
-    n_vocab = shape_of["token_embd.weight"][1]
+    # a draft file can have neither table: it borrows its target's
+    n_vocab = next((shape_of[t][1] for t in ("token_embd.weight", "output.weight") if t in shape_of), 0)
     expert_count, expert_used = key("expert_count", 0), key("expert_used_count", 0)
     share = expert_used / expert_count if expert_count else 0
     per_token = {
         "dense": groups["dense"],
         "experts": groups["experts"] * share,
         "head": head,
-        "embedding row": groups["embedding"] / n_vocab,
+        "embedding row": groups["embedding"] / n_vocab if n_vocab else 0,
         "n-gram rows": groups["ngram"] / shape_of["per_layer_token_embd.weight"][1] * len(key("ple.head_offsets", []))
         if groups["ngram"]
         else 0,
