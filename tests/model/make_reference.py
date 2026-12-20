@@ -5,6 +5,11 @@ greedy continuation and the top-5 log-probabilities at every step. The server's 
 (ignore_eos), so where the model would end, the continuation takes the next most likely token.
 
   make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json [--steps 32]
+  make_reference.py --server ... --prompts REF.json --out FORCED.json --forced
+
+--forced scores the server on REF.json's own tokens and continuation (teacher forcing, as parity.py feeds Torch):
+step j is the server's top-5 after the prompt and the continuation's first j tokens, one new token a request, so
+`parity.py spread --a REF.json --b FORCED.json` compares every position. Text prompts only.
 
 The server must run the same model file Torch is compared on, with one slot and greedy decoding (temperature 0);
 docs/development.md lists the options each committed reference was made with. An entry with "images" (PPM files,
@@ -35,8 +40,26 @@ def main():
     ap.add_argument("--prompts", required=True, help="a reference file whose prompts to use")
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", type=int, default=32)
+    ap.add_argument("--forced", action="store_true", help="score each step on the prompts file's own continuation")
     a = ap.parse_args()
     out = []
+    if a.forced:
+        for entry in json.load(open(a.prompts)):
+            if entry.get("images"):
+                raise SystemExit("--forced takes text prompts only")
+            ids = [s["id"] for s in entry["steps"]]
+            steps = []
+            for j in range(len(ids)):  # the first request reads the whole prompt afresh, as the greedy run did
+                r = post(a.server, "/completion", {"prompt": entry["tokens"] + ids[:j], "n_predict": 1,
+                                                   "temperature": 0.0, "top_k": 1, "n_probs": 5, "cache_prompt": j > 0,
+                                                   "ignore_eos": True, "post_sampling_probs": False})
+                top = r["completion_probabilities"][0]["top_logprobs"]
+                steps.append({"id": ids[j], "top": [[t["id"], t["logprob"]] for t in top]})
+            out.append(entry | {"steps": steps})
+            print(f"{len(entry['tokens']):5d} prompt tokens: {len(steps)} forced steps", flush=True)
+        with open(a.out, "w") as f:
+            json.dump(out, f, indent=1)
+        return
     with urllib.request.urlopen(a.server + "/props", timeout=60) as resp:
         props = json.loads(resp.read())
     banned = set(post(a.server, "/tokenize", {"content": props["eos_token"], "add_special": False,

@@ -273,6 +273,33 @@ close to all-GPU as memory allows and adds two spreads that stay on the GPU. **T
 against the old references were known**: short prompts 0.00196 (IQ3_S) and 0.00272 (UD-IQ3_XXS), long prompts 0.00192
 and 0.00345, both above the thresholds the old rule gives long prompts (0.00172 and 0.00196).
 
+**Muse Glimmer 1.5.** `tests/model/reference-glimmer-q8_0.json` holds the five prompts, each after
+`<|begin_of_text|>`, from the second implementation (commit `cd2112da`) on the Q8_0 file: `make_reference.py` against
+its server with every layer on the GPU, flash attention on, a context of 66,560 and the file read with direct I/O
+(`-lm dio`). Its server is built with fast math. Measured on the Orin on 2026-12-20:
+
+| Pair | Greedy tokens agreeing | Mean KL | Largest top-5 gap |
+| --- | ---: | ---: | ---: |
+| Reference, prompt batches of 512 vs 8 | 140 positions compared | 0.00013 | 0.19 |
+| Reference, flash attention on vs off | 160 positions compared | 0.00013 | 0.71 |
+| Torch vs the reference | 156 of 160 (4 near-ties) | 0.00020 | 0.67 |
+
+```sh
+python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --ref tests/model/reference-glimmer-q8_0.json --max-mean-kl 0.00026
+```
+
+Its threshold is 0.00026.
+
+Long prompts are checked the same way, outside the repository: a 4,222-token prompt (Torch's model source and a
+question) beside the five, and a 16,226-token one. The reference's runs part more there: flash attention off gives
+0.00030 over the six prompts and 0.00053 over the long one, so the thresholds are 0.00060 and 0.00106. Torch gives
+0.00073 and 0.00190. The difference is the reference's fast math: its sine, cosine and power functions are
+approximations, so its rotation angles drift as positions grow. Torch built with `-use_fast_math` for Glimmer's kernel
+files (attention128, norm, argmax, gemv, moe, gemm) gives 0.00033 and 0.00105, inside both; with fast math in the
+rotation alone, 0.00095 on the long prompt. The engine keeps exact math, and a long-prompt check compares a fast-math
+build with the reference.
+
 ### Model parity with images
 
 `tests/model/reference-qwen4-ud-q6_k_xl-images.json` holds three prompts with images, from

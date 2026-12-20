@@ -76,3 +76,48 @@ Not supported yet, and why:
   several needs the recipient constrained to the tools' names.
 - Speculative decoding: the engine's draft layer is the Qwen models'. The file's DFlash-2 drafter is a separate model.
 - Images: the engine reads Glimmer's text model only.
+
+## Checked
+
+- **Windows and chunks.** On the 93-token review prompt, `--window` 1, 5 and 8 write the same logits for every
+  position, byte for byte, and prompt chunks of 9, 16 and 4,096 tokens the same last 8 rows. On a 4,222-token prompt,
+  chunks of 4,096 and windows of 8 write the same last 16 rows.
+- **Model parity** against a second implementation on the same file
+  ([development.md](development.md#model-parity)): on the five reference prompts, Torch's greedy token is the
+  reference's at 156 of 160 positions and a near-tie at the other 4, mean KL 0.00020 against a threshold of 0.00026.
+- **The other models** keep their outputs: the gate hashes of Qwen4 UD-Q6_K_XL and Qwen3.8 IQ3_S are unchanged, and
+  so are Qwen4's speculative race ids.
+
+## Measured
+
+Jetson AGX Orin 64 GB, 2026-12-20, the Q8_0 file, one token at a time (Glimmer has no draft layer in Torch).
+
+The README's way (`bench/speed_table.py`'s prompts made with Glimmer's tokenizer and template: a warm-up, then the
+nine prompts of 3,235 to 4,151 tokens, 256 greedy tokens each, `--context 262144 --prefill 4096`):
+
+| Decode, review | Decode, prose | Decode, repetition | Prompt |
+| ---: | ---: | ---: | ---: |
+| 5.70 tok/s | 5.70 tok/s | 5.70 tok/s | 97 tok/s |
+
+Loading takes 10.8 s: 27.57 GiB of weights, and the KV cache 53,248 bytes a token (13.0 GiB at 262,144 tokens).
+
+Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens, GPU time per token). The products read
+each weight once a token; at the board's measured 180 GB/s their bytes take the time in the last column:
+
+| Stage | ms | Share | Bytes read | At 180 GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| FFN gate and up | 84.26 | 47.6% | 14.69 GB | 81.6 ms |
+| FFN down | 47.94 | 27.1% | 7.34 GB | 40.8 ms |
+| Attention products (q, k, v, gate, output) | 28.48 | 16.1% | 4.71 GB | 26.2 ms |
+| Head (norm, products, softcap) | 8.61 | 4.9% | 1.43 GB | 7.9 ms |
+| Norms | 4.18 | 2.4% | | |
+| Attention | 3.25 | 1.8% | | |
+| Copies | 0.36 | 0.2% | | |
+| Total | 177.1 | | 28.17 GB | 156.5 ms |
+
+With `--context 8192` instead of 262,144 the same token takes 177.0 ms (attention 2.98 ms): the attention grid sized
+for the whole context costs 0.27 ms.
+
+A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk): 32.55 s of GPU time, 27.37 s (84%) in the
+products on the tensor cores, 4.13 s (13%) in attention as windows of 8 columns, 1.05 s in the rest. The products do
+50.3 GFLOP a token, so they run at 5.9 TOPS.

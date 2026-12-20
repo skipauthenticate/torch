@@ -25,7 +25,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   as before. No shape of the Qwen models is affected.
 - `tests/model/make_reference.py` accepts a step where the server's end-of-text token, which `ignore_eos` bans, is
   the most likely: the server then takes the next token. `parity.py compare --prefill N` reads each prompt in prefill
-  chunks of N tokens and only the continuation in windows (long prompts on a dense model).
+  chunks of N tokens and only the continuation in windows (long prompts on a dense model). `make_reference.py --forced`
+  scores the server on an existing reference's own continuation, one token a request, so two runs of the reference
+  compare at every position.
 
 ## [0.8.20] - 2026-12-20
 
