@@ -48,7 +48,9 @@ def write(folder: Path) -> Path:
         ("toy.ssm.conv_kernel", G.U32, 4),
         ("toy.ple.head_offsets", G.ARRAY, (G.U32, [0, 500])),
         ("toy.ple.layers", G.ARRAY, (G.U32, [1])),
-        ("tokenizer.ggml.tokens", G.ARRAY, (G.STRING, [f"t{i}" for i in range(128)])),
+        ("tokenizer.ggml.tokens", G.ARRAY, (G.STRING, [f"t{i}" for i in range(126)] + ["<|end|>", "<|reserved_0|>"])),
+        ("tokenizer.ggml.token_type", G.ARRAY, (G.I32, [1] * 126 + [3, 3])),
+        ("tokenizer.chat_template", G.STRING, "{{ bos_token }}{{ messages[0].content }}"),
         ("tokenizer.ggml.eos_token_id", G.U32, 1),
         ("split.count", G.U16, 2),
     ]
@@ -105,11 +107,15 @@ def main() -> None:
         # attention at position p: 2 x 4 heads x (16 + 16) x p in the full block, x min(p, 8) in the sliding one
         assert M.analyze(meta, tensors, table, context=100)["attention_flops"][100] == sum(
             256 * (p + min(p, 8)) for p in range(1, 101)) / 100
-        args = argparse.Namespace(memory=1, context=100, bandwidth=180, values=False)
+        args = argparse.Namespace(memory=1, context=100, bandwidth=180, values=False, template=Path(tmp) / "t.jinja")
         text = M.report(shard1, args)
         for line in ("| Q4_0 | 1 | 4.5 KiB | **not supported** |", "**the engine does not read it yet**",
-                     "| **Per token** | **0.00 GB** | |", "2 recurrent (0-1); 1 sliding (2); 1 full (3); 1 draft (4)"):
+                     "| **Per token** | **0.00 GB** | |", "2 recurrent (0-1); 1 sliding (2); 1 full (3); 1 draft (4)",
+                     "- token types: 126 normal, 2 control",
+                     "- control and user-defined tokens, the reserved ones left out: 126 `<|end|>`"):
             assert line in text, line
+        assert args.template.read_text() == "{{ bos_token }}{{ messages[0].content }}"
+        args.template = None
         (Path(tmp) / "toy-00002-of-00002.gguf").unlink()  # shard 1 alone still gives a report, without the n-gram table
         assert M.read_model(shard1)[2] == [2] and "(shards [2] not found" in M.report(shard1, args)
         # a draft file borrows its target's token tables: no embedding row, no head

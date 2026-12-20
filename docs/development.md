@@ -483,7 +483,8 @@ recurrent blocks, whether weights and KV fit in `--memory` GiB at `--context` to
 of 1 to 16 tokens at `--bandwidth` GB/s and the prompt FLOPs a token. It reads the other shards when they are beside
 shard 1 and says which are not. `--values` also reads every 1-D tensor of the whole file (the norm weights, mostly) and
 prints each role's range, or its one value: whether a norm is stored as a weight or as 1 + weight, or is a constant
-scale. For the supported files it gives the figures of
+scale. It lists the control and user-defined tokens with their ids (the reserved ones left out), and `--template FILE`
+writes the chat template, for a tokenizer the export does not take yet. For the supported files it gives the figures of
 [performance.md](performance.md#qwen4-35b-a3b) (2026-12-19):
 
 | File | Weights but the n-gram table | Read per token: dense and head, routed experts | KV a token |

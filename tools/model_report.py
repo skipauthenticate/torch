@@ -14,9 +14,11 @@ indexer.top_k. Kept in memory: everything but the n-gram table (`per_layer_token
 indexer keys F16; recurrent state F32 in two buffers, as src/model/model.cpp lays them out.
 
 --values also reads the values of every 1-D tensor (norm weights, mostly) from the whole file, by role: whether a norm
-is stored as a weight or as 1 + weight, or is one constant (a scale folded in, or ones that do nothing).
+is stored as a weight or as 1 + weight, or is one constant (a scale folded in, or ones that do nothing). --template FILE
+writes the chat template there, for a tokenizer the export does not take yet.
 
 usage: python3 tools/model_report.py SHARD1.gguf [--memory GIB] [--context TOKENS] [--bandwidth GB/S] [--values]
+                                     [--template FILE]
 """
 
 import argparse
@@ -31,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}  # value types
 STRING, ARRAY = 8, 9
 FLOATS = {0: "F32", 1: "F16", 30: "BF16"}  # the tensor types --values reads
+TOKEN_TYPES = {1: "normal", 2: "unknown", 3: "control", 4: "user-defined", 5: "unused", 6: "byte"}
 WIDTHS = range(1, 17)
 GB, GIB = 1e9, 1 << 30
 
@@ -364,6 +367,17 @@ def report(path: Path, args) -> str:
         if k.startswith("tokenizer.") and k.endswith("_token_id"):
             out.append(f"- {k.split('.')[-1][:-9]}: {v} `{vocab[v] if 0 <= v < len(vocab) else '?'}`")
     out += [f"- {k[15:]}: {v}" for k, v in meta.items() if k.startswith("tokenizer.ggml.add_")]
+    types = meta.get("tokenizer.ggml.token_type", [])
+    if types:
+        counts = sorted(Counter(types).items())
+        out.append("- token types: " + ", ".join(f"{n:,} {TOKEN_TYPES.get(t, t)}" for t, n in counts))
+        named = [i for i, t in enumerate(types) if t in (3, 4) and "reserved" not in vocab[i]]
+        more = f" and {len(named) - 64:,} more" if named[64:] else ""
+        out.append("- control and user-defined tokens, the reserved ones left out: "
+                   + ", ".join(f"{i} `{vocab[i]}`" for i in named[:64]) + more)
+    if args.template:
+        args.template.write_text(meta.get("tokenizer.chat_template", ""))
+        out.append(f"- chat template written to {args.template}")
     counted = Counter(kinds.values())
     out += ["", "Blocks: " + "; ".join(f"{n} {k} ({runs([b for b in sorted(kinds) if kinds[b] == k])})"
                                        for k, n in counted.items())]
@@ -484,6 +498,7 @@ def main() -> None:
     p.add_argument("--context", type=int, default=262144, help="tokens of context (default 262,144)")
     p.add_argument("--bandwidth", type=float, default=180, help="GB/s the GPU streams (default 180, measured)")
     p.add_argument("--values", action="store_true", help="also read every 1-D tensor's values (needs the whole file)")
+    p.add_argument("--template", type=Path, help="write the chat template to this file")
     args = p.parse_args()
     print(report(args.file, args))
 

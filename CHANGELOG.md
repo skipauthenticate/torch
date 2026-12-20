@@ -34,9 +34,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   31.9 tok/s. See [docs/glimmer.md](docs/glimmer.md).
 - `tools/model_report.py`: what a GGUF model asks of the engine, from its header alone: its tensors by role, the
   formats the engine does not dequantize, the bytes a generated token reads, KV bytes by block kind, the memory fit at
-  a context, the decode roofline for windows of 1 to 16 tokens and the prompt FLOPs a token; with `--values`, the
-  range of every 1-D tensor by role, read from the whole file
-  ([development.md](docs/development.md#inspecting-a-model-file)).
+  a context, the decode roofline for windows of 1 to 16 tokens, the prompt FLOPs a token and the named control tokens;
+  with `--values`, the range of every 1-D tensor by role, read from the whole file; `--template FILE` writes the chat
+  template ([development.md](docs/development.md#inspecting-a-model-file)).
 - The README's nine speed prompts as text (`bench/speed/prompts.json`) and `bench/speed/make_tokens.py`, which writes
   them for any model with its own chat template and tokenizer; `bench/speed_table.py --prompts DIR` runs them, and
   `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte. A template that
