@@ -7,12 +7,13 @@
     python3 bench/tune_kernels.py --compare OLD.json NEW.json
 
 Each width runs `torch_bench_kernels MODEL --matrices --columns W` and each chunk `--matrices --prefill N`
-(bench/kernels.cu): every 2-D weight the model multiplies, deduplicated by format and shape, on the kernel the engine
-runs it with, in GB/s and TOPS and as a share of its roofline (its bytes at the board's 204.8 GB/s peak, where streaming
-reaches about 180, or its FLOPs at the int8 tensor-core peak, whichever takes longer). A matrix whose kernel refuses a
-width or chunk is listed as failing. --save writes every run's JSON in one file; with --baseline (or --compare) each
-case also shows its change in time per launch against the same case of the same run there. It times the GPU: run it
-where nothing else uses the GPU. Correctness is not its job: the bitwise checks are in ctest.
+(bench/kernels.cu): every 2-D weight the model multiplies, deduplicated by format and shape, each alone on the kernel
+its format takes (the forward pass groups some of them into one launch), in GB/s and TOPS and as a share of its roofline
+(its bytes at the board's 204.8 GB/s peak, where streaming reaches about 180, or its FLOPs at the int8 tensor-core peak,
+whichever takes longer). A matrix whose kernel refuses a width or chunk is listed as failing. --save writes every run's
+JSON in one file; with --baseline (or --compare) each case also shows its change in time per launch against the same
+case of the same run there. It times the GPU: run it where nothing else uses the GPU. Correctness is not its job: the
+bitwise checks are in ctest.
 """
 
 import argparse

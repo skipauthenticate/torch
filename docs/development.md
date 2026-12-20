@@ -141,14 +141,17 @@ against the decode gates.
 `bench/tune_kernels.py MODEL --save RUN.json` is the tuning harness for any model the engine can read the tensor table
 of. It runs `torch_bench_kernels MODEL --matrices` at verify-window widths 1 to 16, 24, 32, 48 and 64 (`--widths`) and
 on prompt chunks of 256 to 4,096 columns (`--chunks`). Every 2-D weight a token multiplies, deduplicated by format and
-shape, is timed on the kernel the engine runs it with: `gemv_q8` or `gemv_bf16` in windows (more than 8 columns in
-launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` cannot run). Each case shows GB/s, TOPS
-and its share of its roofline: its bytes at the 204.8 GB/s peak (streaming reaches about 180) or its operations at the
-85 TOPS int8 tensor-core peak, whichever takes longer. The bytes count the weights once, so a window or chunk split into
-launches of 8 shows what the split costs. Each width's total is the time of one window over every matrix, with the
-tokens a second it gives when the draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time
-per launch against a saved run, and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose
-kernel refuses a width is listed as failing. The harness only times: the bitwise checks stay in ctest.
+shape, is timed alone on the kernel its format takes: `gemv_q8` or `gemv_bf16` in windows (more than 8 columns in
+launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` cannot run). The forward pass runs some of
+them otherwise (matrices that read one input in one grouped launch, a mixer's own kernels), so a case is the matrix's
+own cost, not its launch in the model; for the Qwen files, `torch_bench_kernels MODEL` without `--matrices` times the
+forward pass's own launches at 1 to 8 columns. Each case shows GB/s, TOPS and its share of its roofline: its bytes at
+the 204.8 GB/s peak (streaming reaches about 180) or its operations at the 85 TOPS int8 tensor-core peak, whichever
+takes longer. The bytes count the weights once, so a window or chunk split into launches of 8 shows what the split
+costs. Each width's total is the time of one window over every matrix, with the tokens a second it gives when the
+draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time per launch against a saved run,
+and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose kernel refuses a width is listed
+as failing. The harness only times: the bitwise checks stay in ctest.
 
 ### Model parity
 

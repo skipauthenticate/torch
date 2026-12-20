@@ -170,9 +170,9 @@ Then see where the time goes, with nothing else on the GPU:
 - `TORCH_DECODE_STAGES=1`: the GPU time of each stage of a window, by window width;
 - `TORCH_PREFILL_STAGES=1`: the same for prompt chunks;
 - `TORCH_HOST_STAGES=1` and `torch run --profile`: the host's share and the gaps between launches;
-- `bench/tune_kernels.py MODEL-00001-of-0000N.gguf --save base.json`: every matrix of the file on its kernel, at
-  window widths 1 to 64 and prompt chunks of 256 to 4,096, as GB/s or TOPS and as a share of its roofline
-  ([development.md](development.md#benchmarks)).
+- `bench/tune_kernels.py MODEL-00001-of-0000N.gguf --save base.json`: every matrix of the file alone on the kernel
+  its format takes, at window widths 1 to 64 and prompt chunks of 256 to 4,096, as GB/s or TOPS and as a share of its
+  roofline ([development.md](development.md#benchmarks)).
 
 Acceptance: the speed table, the stage tables and `base.json` are saved with the commit they measure, and the gaps to
 the roofline are ranked: the largest first.
@@ -181,14 +181,14 @@ Glimmer: the speed prompts render with thinking off, which for Glimmer is reason
 thinking-off). With its tokenizer they come to 3,235 tokens for review, 4,145 to 4,148 for prose and 4,148 to 4,151
 for repetition.
 
-The harness on Glimmer's file, with the kernels of the release it was brought up on (0.8.19): its 417 matrices take
-175.4 ms a token at width 1, 78% of the roofline (161 GB/s), 167.5 ms at width 2 and 173.0 ms at width 3, so two or
-three columns cost what one does, but 214.6 ms at width 4, more than the 187.4 ms of width 5. `ffn_down` (K = 19,968)
-fails above 5 columns: its staged activations outgrow shared memory, so the bring-up made `gemv_q8` split such a window
-into launches that fit (5 and 3 columns at 8). Wider than 8 columns, a window runs in launches of 8 and reads the
-weights once per launch. Prompt chunks of 256 to 4,096 run at 118 to 120 tok/s: every matrix with K = 6,656 or 19,968
-reaches about 5.8 TOPS on `gemm_q8`, 7% of the int8 peak, where `attn_output` (K = 4,096) reaches 19 TOPS. Ranked, the
-gaps are the prompt chunks, then windows wider than 8, then the 4-column window.
+The harness on Glimmer's file, with the kernels of the release it was brought up on (0.8.19): its 417 matrices, each
+launched alone, take 175.4 ms a token at width 1, 78% of the roofline (161 GB/s), 167.5 ms at width 2 and 173.0 ms at
+width 3, so two or three columns cost what one does, but 214.6 ms at width 4, more than the 187.4 ms of width 5.
+`ffn_down` (K = 19,968) fails above 5 columns: its staged activations outgrow shared memory, so the bring-up made
+`gemv_q8` split such a window into launches that fit (5 and 3 columns at 8). Wider than 8 columns, a window runs in
+launches of 8 and reads the weights once per launch. Prompt chunks of 256 to 4,096 run at 118 to 120 tok/s: every matrix
+with K = 6,656 or 19,968 reaches about 5.8 TOPS on `gemm_q8`, 7% of the int8 peak, where `attn_output` (K = 4,096)
+reaches 19 TOPS. Ranked, the gaps are the prompt chunks, then windows wider than 8, then the 4-column window.
 
 ## 7. The tuning loop
 
