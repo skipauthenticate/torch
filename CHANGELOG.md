@@ -32,6 +32,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   31 likeliest drafts in one checked chunk and keeps the path the model's own predictions accept. The output is
   unchanged, greedy and sampled; on the UD-Q4_K_XL file and review-1 of the speed prompts, 4.18 tokens a window and
   31.9 tok/s. See [docs/glimmer.md](docs/glimmer.md).
+- `tools/model_report.py`: what a GGUF model asks of the engine, from its header alone: its tensors by role, the
+  formats the engine does not dequantize, the bytes a generated token reads, KV bytes by block kind, the memory fit at
+  a context, the decode roofline for windows of 1 to 16 tokens and the prompt FLOPs a token
+  ([development.md](docs/development.md#inspecting-a-model-file)).
 
 ### Changed
 

@@ -474,6 +474,22 @@ The format table it prints matches [model-files.md](model-files.md) (checked on 
     total       1,223     54,806,499,840    51.043
 ```
 
+`tools/model_report.py SHARD1` (Python 3 alone) reads the same header and works out what the model asks of the
+engine: its architecture keys and tokenizer, its tensors by role, the formats the engine does and does not dequantize
+(from `src/formats/types.h`), the bytes a generated token reads, the KV bytes a token adds in full, sliding and
+recurrent blocks, whether weights and KV fit in `--memory` GiB at `--context` tokens, the decode roofline for windows
+of 1 to 16 tokens at `--bandwidth` GB/s and the prompt FLOPs a token. It reads the other shards when they are beside
+shard 1 and says which are not. For the supported files it gives the figures of
+[performance.md](performance.md#qwen4-35b-a3b) (2026-12-19):
+
+| File | Weights but the n-gram table | Read per token: dense and head, routed experts | KV a token |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next IQ3_S | 51.04 GiB | 5.12 GB: 4.14, 0.98 | 24,576 + 768 indexer bytes |
+| Qwen4 UD-Q6_K_XL | 28.35 GiB | 3.36 GB: 2.53, 0.83 | 20,480 + 640 |
+| Qwen4 GSQ-RCO IQ3_XXS | 14.46 GiB | 2.27 GB: 1.89, 0.38 | 20,480 + 640 |
+
+`tests/tools/model_report_test.py` checks it on a made-up header.
+
 ## Where things are
 
 See [architecture.md](architecture.md#source-layout) for the source layout. What exists so far:
