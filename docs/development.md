@@ -384,11 +384,12 @@ The development board is shared with other work, a server among it. Each kind of
   lock. While it waits for the quiet lock it holds the build locks, so new builds queue behind it instead of keeping the
   quiet lock busy, and once it has the locks it checks again that the server is idle before stopping it. A long run that
   times nothing, such as training, keeps every build out the same way for its whole length.
-- A kernel microbenchmark on synthetic weights (`torch_bench_kernels`, `bench/tune_kernels.py`: they read only the
-  GGUF header) needs no model, so it runs beside the server without stopping it: once the server is listening (its
-  model loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running or due. It
-  holds the quiet lock, stays under about 6 GiB and 300 s, never takes the GPU lock the server holds, and is killed
-  the moment a request arrives; then it runs again.
+- A kernel microbenchmark on synthetic weights (`torch_bench_kernels`, `bench/tune_kernels.py`: they read only the GGUF
+  header) needs no model, so it runs beside the server without stopping it: once the server is listening (its model
+  loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running. A stop still waiting
+  for the server to go idle lets such runs go first for its first 10 minutes of waiting, then goes first itself. It
+  holds the quiet lock, stays under about 6 GiB and 300 s, never takes the GPU lock the server holds, and is killed the
+  moment a request arrives; then it runs again.
 
 Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source machine's
 modification times, and the build on the board can then skip files that changed.
