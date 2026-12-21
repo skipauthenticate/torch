@@ -3178,9 +3178,14 @@ struct Model::Impl {
                 std::copy_n(in + kMaxColumns + 1, count, predictions.begin() + g);
             }
             TORCH_CUDA_CHECK(cudaGetLastError());
-            // The copied tokens that are right: the columns before the first wrong one stay (keep_columns).
-            const int right = static_cast<int>(
-                std::mismatch(tokens.begin() + 1, tokens.end(), predictions.begin()).first - tokens.begin() - 1);
+            // The checked tokens that are right stay (keep_columns): those before the first wrong one, and none after a
+            // predicted end of sequence (the generator accepts no draft after one).
+            const auto right_of = [eos = static_cast<int32_t>(cfg.eos_token)](int32_t token, int32_t predicted) {
+                return token == predicted && predicted != eos;
+            };
+            const int right =
+                static_cast<int>(std::mismatch(tokens.begin() + 1, tokens.end(), predictions.begin(), right_of).first -
+                                 tokens.begin() - 1);
             const bool match = right == n - 1;
             if (!match) {
                 restore_state(s, undo, window_start);

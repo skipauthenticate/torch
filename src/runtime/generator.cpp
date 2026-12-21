@@ -496,6 +496,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     policy.more(static_cast<int>(j) + 1, d[j].prob);  // records the probabilities
                 use = policy.width();
             }
+            if (counting && !used_copy)  // penalties count one window's columns: no wide window (a chunk draws without)
+                use = std::min(use, model::kMaxColumns - 1);
             win.assign(1, sequence.back());
             if (used_copy)
                 win.insert(win.end(), copy.begin(), copy.end());
