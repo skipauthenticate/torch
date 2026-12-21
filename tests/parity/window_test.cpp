@@ -40,7 +40,7 @@ std::vector<uint8_t> random_q8_0(int rows, int cols, uint32_t seed) {
     std::mt19937 rng(seed);
     std::vector<uint8_t> m(static_cast<size_t>(rows) * cols / 32 * 34);
     for (size_t b = 0; b < m.size(); b += 34) {
-        const uint32_t r = rng();
+        const uint32_t r = static_cast<uint32_t>(rng());
         const auto d = static_cast<uint16_t>((r & 1) << 15 | ((r >> 1) % 20 + 1) << 10 | ((r >> 6) & 0x3ff));
         std::memcpy(&m[b], &d, 2);
         for (int k = 0; k < 32; ++k)
@@ -244,7 +244,7 @@ std::vector<uint8_t> random_q4_k(int rows, int cols, uint32_t seed) {
     std::vector<uint8_t> m(static_cast<size_t>(rows) * cols / 256 * 144);
     for (size_t b = 0; b < m.size(); b += 144) {
         for (int h = 0; h < 2; ++h) {
-            const uint32_t r = rng();
+            const uint32_t r = static_cast<uint32_t>(rng());
             const auto v = static_cast<uint16_t>((r & 1) << 15 | ((r >> 1) % 20 + 1) << 10 | ((r >> 6) & 0x3ff));
             std::memcpy(&m[b + 2 * static_cast<size_t>(h)], &v, 2);
         }

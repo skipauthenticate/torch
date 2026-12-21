@@ -31,9 +31,6 @@ constexpr float kBase = 500000.0f, kEps = 1e-5f;
 uint16_t to_f16(float x) {
     return std::bit_cast<uint16_t>(static_cast<__fp16>(x));
 }
-double from_f16(uint16_t bits) {
-    return static_cast<double>(std::bit_cast<__fp16>(bits));
-}
 
 std::vector<uint16_t> random_cache(uint32_t seed) {
     const std::vector<float> x = test::random_floats(static_cast<size_t>(kMaxCtx) * kRowLen, -1, 1, seed);
