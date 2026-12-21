@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <queue>
 #include <string>
 #include <utility>
 
@@ -105,6 +106,46 @@ std::vector<Drafted> BlockDraft::Lattice::greedy() const {
         out.push_back({cand[static_cast<size_t>(i * kTop + a)], 1.0f / sum});
     }
     return out;
+}
+
+void BlockDraft::Lattice::tree(int nodes, int depth, std::vector<Drafted>& out, std::vector<int32_t>& parent) const {
+    if (nodes < 1 || depth < 1 || depth > kDrafts)
+        throw Error("A block drafter's tree has 1 or more nodes in 1 to 15 rows.");
+    std::array<float, kDrafts * kTop * kTop> step;  // log softmax of each row's candidates after each predecessor
+    for (int r = 0; r < depth * kTop; ++r) {
+        const float* s = score.data() + r * kTop;
+        const float m = *std::max_element(s, s + kTop);
+        float sum = 0.0f;
+        for (int c = 0; c < kTop; ++c)
+            sum += std::exp((s[c] - m) / kTreeTemperature);
+        for (int c = 0; c < kTop; ++c)
+            step[static_cast<size_t>(r * kTop + c)] = (s[c] - m) / kTreeTemperature - std::log(sum);
+    }
+    struct Node {
+        float logp, step;          // the path's log probability and its last step's
+        int order, row, pick, up;  // push order, its row and candidate, its parent's index in out (-1: none)
+    };
+    const auto worse = [](const Node& a, const Node& b) {
+        return a.logp < b.logp || (a.logp == b.logp && a.order > b.order);
+    };
+    std::priority_queue<Node, std::vector<Node>, decltype(worse)> heap(worse);
+    int order = 0;
+    const auto push = [&](float logp, int row, int pred, int up) {
+        for (int c = 0; c < kTop; ++c) {
+            const float st = step[static_cast<size_t>((row * kTop + pred) * kTop + c)];
+            heap.push({logp + st, st, order++, row, c, up});
+        }
+    };
+    out.clear(), parent.clear();
+    push(0.0f, 0, 0, -1);
+    while (static_cast<int>(out.size()) < nodes && !heap.empty()) {
+        const Node n = heap.top();
+        heap.pop();
+        out.push_back({cand[static_cast<size_t>(n.row * kTop + n.pick)], std::exp(n.step)});
+        parent.push_back(n.up);
+        if (n.row + 1 < depth)
+            push(n.logp, n.row + 1, n.pick, static_cast<int>(out.size()) - 1);
+    }
 }
 
 struct BlockDraft::Impl {

@@ -86,8 +86,11 @@ public:
     // more(drafted, prob), when given, is called after each draft (drafted counts from 1) and ends the drafting by
     // returning false: fewer drafts are returned, and the K/V rows of the positions not reached keep their old
     // contents (a later call at those positions rewrites them).
+    // A block drafter given `parent` drafts a tree instead (BlockDraft::Lattice::tree): out holds up to
+    // BlockDraft::kTreeColumns - 1 drafts within D positions, and parent[i] the index in out of the draft before draft
+    // i, or -1 for the first position's.
     void run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
-             const std::function<bool(int, float)>& more = nullptr);
+             const std::function<bool(int, float)>& more = nullptr, std::vector<int32_t>* parent = nullptr);
 
     // A single slot, text only, before the model lends its chunk. Write the draft K/V of the
     // positions whose next token is in this chunk. Return the number written, zero for the

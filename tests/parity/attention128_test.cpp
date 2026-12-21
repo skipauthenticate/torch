@@ -1,11 +1,13 @@
 // Parity of Muse Glimmer's attention-block kernel (src/kernels/attention/attention128.cu) with a scalar double
 // reference: qk_norm_rope_store_128 (the norm, the rotation of the pairs (2i, 2i + 1), the F16 rows); windows of 1 to
-// 64 columns bit for bit against one column at a time, and a paged cache bit for bit against a contiguous one. Then
+// 64 columns bit for bit against one column at a time, and a paged cache bit for bit against a contiguous one; a tree
+// of candidates bit for bit against each column alone at its own position, and kv_keep_path against host copies. Then
 // the dense forward pass's other new kernels: add_rms_norm and logit_softcap. Its attention is kernels/window's
 // (window_test.cpp).
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <memory>
 #include <numeric>
 #include <string>
 
@@ -14,6 +16,7 @@
 #include "kernels/attention/attention.h"
 #include "kernels/norm/norm.h"
 #include "kernels/sampling/argmax.h"
+#include "kernels/window/window.h"
 #include "reference.h"
 
 using namespace torch;
@@ -144,6 +147,90 @@ void check_window(int first, int columns, bool rope, bool paged) {
                                         .c_str());
 }
 
+// A tree of candidates (kernels/window: column c at first + its depth, its rows in cache row first + c): each column's
+// q, k and K/V rows bit for bit what the column alone at its own position gives, the other cache rows untouched.
+void check_tree(int first, bool rope) {
+    constexpr int kColumns = 32;
+    const size_t n = kColumns;
+    std::vector<int32_t> parent(n), pos(n);
+    std::vector<uint64_t> anc(n);
+    for (int c = 0; c < kColumns; ++c)  // a fixed shape with several branches at most depths
+        parent[static_cast<size_t>(c)] = c == 0 ? -1 : (c * 7 + 3) % c;
+    kernels::window_tree(parent.data(), kColumns, first, pos.data(), anc.data());
+    const uint32_t seed = 300u + static_cast<uint32_t>(first) + (rope ? 1u : 0u);
+    const std::vector<float> q = test::random_floats(n * kHeads * kD, -2, 2, seed),
+                             k = test::random_floats(n * kRowLen, -2, 2, seed + 2),
+                             v = test::random_floats(n * kRowLen, -2, 2, seed + 3);
+    const std::vector<float> wq = test::random_floats(kD, 0.5f, 4.0f, 13), wk = test::random_floats(kD, 0.5f, 1.5f, 14);
+    const std::vector<uint16_t> kc0 = random_cache(seed + 4), vc0 = random_cache(seed + 5);
+    DeviceBuffer<float> dwq(wq), dwk(wk), qw(q), kw(k), vw(v);
+    DeviceBuffer<uint16_t> kcw(kc0), vcw(vc0);
+    DeviceBuffer<int32_t> dpos(pos);
+    kernels::qk_norm_rope_store_128(qw.get(), dwq.get(), kw.get(), dwk.get(), vw.get(), kcw.get(), vcw.get(), kHeads,
+                                    kKvHeads, rope, dpos.get(), kBase, kEps, kColumns, nullptr);
+    const std::vector<float> qs = qw.download(), ks = kw.download();
+    std::vector<uint16_t> want_k = kc0, want_v = vc0;
+    bool same = true;
+    for (size_t c = 0; c < n; ++c) {  // the column alone, its rows then copied to row first + c
+        const size_t qn = static_cast<size_t>(kHeads) * kD, kn = kRowLen;
+        DeviceBuffer<float> q1(std::vector<float>(q.begin() + c * qn, q.begin() + (c + 1) * qn)),
+            k1(std::vector<float>(k.begin() + c * kn, k.begin() + (c + 1) * kn)),
+            v1(std::vector<float>(v.begin() + c * kn, v.begin() + (c + 1) * kn));
+        DeviceBuffer<uint16_t> kc1(kc0), vc1(vc0);
+        DeviceBuffer<int32_t> p1(std::vector<int32_t>{pos[c]});
+        kernels::qk_norm_rope_store_128(q1.get(), dwq.get(), k1.get(), dwk.get(), v1.get(), kc1.get(), vc1.get(),
+                                        kHeads, kKvHeads, rope, p1.get(), kBase, kEps, 1, nullptr);
+        same = same && q1.download() == std::vector<float>(qs.begin() + c * qn, qs.begin() + (c + 1) * qn) &&
+               k1.download() == std::vector<float>(ks.begin() + c * kn, ks.begin() + (c + 1) * kn);
+        const std::vector<uint16_t> kr = kc1.download(), vr = vc1.download();
+        const size_t from = static_cast<size_t>(pos[c]) * kn, to = (static_cast<size_t>(first) + c) * kn;
+        std::copy_n(kr.begin() + static_cast<std::ptrdiff_t>(from), kn,
+                    want_k.begin() + static_cast<std::ptrdiff_t>(to));
+        std::copy_n(vr.begin() + static_cast<std::ptrdiff_t>(from), kn,
+                    want_v.begin() + static_cast<std::ptrdiff_t>(to));
+    }
+    same = same && kcw.download() == want_k && vcw.download() == want_v;
+    CHECK(same);
+    if (!same)
+        std::printf("%-40s FAIL\n", ("tree at " + std::to_string(first) + (rope ? " rope" : "")).c_str());
+}
+
+// kv_keep_path on three caches, contiguous or paged (pages in reverse order): each cache bit for bit the host's copies
+// of rows p + path[i] to p + i in order, rows 2 and 3 each a source of an earlier step and a destination of a later
+// one.
+void check_keep_path(bool paged) {
+    const std::vector<int32_t> path{0, 2, 3, 7, 8, 30, 31};
+    const int p = 2040, n = static_cast<int>(path.size());
+    constexpr int kPages = kMaxCtx / kernels::kKvPageRows;
+    std::vector<int32_t> pages(kPages);
+    for (int j = 0; j < kPages; ++j)
+        pages[static_cast<size_t>(j)] = kPages - 1 - j;
+    const auto row = [&](int x) {
+        return paged ? pages[static_cast<size_t>(x / kernels::kKvPageRows)] * kernels::kKvPageRows +
+                           x % kernels::kKvPageRows
+                     : x;
+    };
+    std::vector<std::vector<uint16_t>> want;
+    std::vector<std::unique_ptr<DeviceBuffer<uint16_t>>> caches;
+    std::vector<uint16_t*> pointers;
+    for (uint32_t c = 0; c < 3; ++c) {
+        want.push_back(random_cache(400 + c));
+        caches.push_back(std::make_unique<DeviceBuffer<uint16_t>>(want.back()));
+        pointers.push_back(caches.back()->get());
+        for (int i = 1; i < n; ++i)
+            std::copy_n(
+                want.back().begin() + static_cast<std::ptrdiff_t>(row(p + path[static_cast<size_t>(i)])) * kRowLen,
+                kRowLen, want.back().begin() + static_cast<std::ptrdiff_t>(row(p + i)) * kRowLen);
+    }
+    DeviceBuffer<int32_t> dpages(pages);
+    kernels::kv_keep_path(pointers.data(), 3, paged ? dpages.get() : nullptr, p, path.data(), n, kKvHeads, nullptr);
+    bool same = true;
+    for (size_t c = 0; c < 3; ++c)
+        same = same && caches[c]->download() == want[c];
+    CHECK(same);
+    std::printf("%-40s %s\n", paged ? "kv_keep_path, paged" : "kv_keep_path", same ? "ok" : "FAIL");
+}
+
 // res += rms(x, eps) * w, then next = rms(res, next_eps) * next_w, in double; and each column bitwise its own. Errors
 // are relative to the terms' magnitudes: where res and the add cancel, the add's rounding dominates the small sum.
 void check_add_rms_norm() {
@@ -214,6 +301,13 @@ int main() {
                     for (const bool paged : {false, true})
                         check_window(first, columns, rope, paged);
         std::printf("%-40s %s\n", "windows of 1-64 columns, paged, bitwise", test::failures == failed ? "ok" : "FAIL");
+        const int before_trees = test::failures;
+        for (const bool rope : {false, true})
+            for (const int first : {0, 2040, kMaxCtx - 32})
+                check_tree(first, rope);
+        std::printf("%-40s %s\n", "a tree of 32 columns, bitwise", test::failures == before_trees ? "ok" : "FAIL");
+        check_keep_path(false);
+        check_keep_path(true);
         check_add_rms_norm();
         check_softcap();
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());

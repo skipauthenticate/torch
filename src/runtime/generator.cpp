@@ -215,6 +215,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
     };
     const auto prompt_start = prefix_ ? request_start : Clock::now();
     const bool block = draft_ && draft_->block();
+    // A block drafter's windows are trees of candidates (Draft::run), but narrow chains with penalties.
+    const bool trees = block && !counting && r.spec > 0;
+    std::vector<int32_t> tree;  // the drafts' parents when they are a tree
     if (block) {  // the positions a block drafter reads: the last kWindow before each checkpoint and the prompt's end
         size_t first = prompt.size();
         for (const auto& mark : boundaries)
@@ -340,7 +343,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     std::vector<int32_t> after(sequence.begin() + static_cast<std::ptrdiff_t>(at + 1),
                                                sequence.begin() + static_cast<std::ptrdiff_t>(at + count));
                     after.push_back(next);
-                    draft_->run(static_cast<int>(v), position, after, first_depth, st.drafts.emplace_back());
+                    draft_->run(static_cast<int>(v), position, after, first_depth, st.drafts.emplace_back(), {},
+                                trees ? &tree : nullptr);
                     out.extended = position + static_cast<int>(count) - 1;
                 }
                 (kv_only ? st.kv_ms : st.draft_ms) += ms_since(draft_start);
@@ -498,20 +502,31 @@ Result Generator::generate(const Request& r, const Observer& o) {
             }
             if (counting && !used_copy)  // penalties count one window's columns: no wide window (a chunk draws without)
                 use = std::min(use, model::kMaxColumns - 1);
+            if (trees && !used_copy && use != static_cast<int>(tree.size()))  // one run made both
+                throw Error("A block drafter's drafts and their tree disagree; this is a bug.");
+            const bool is_tree = !tree.empty() && !used_copy;  // its columns' parents: -1, then each draft's
+            std::vector<int32_t> parents;
             win.assign(1, sequence.back());
             if (used_copy)
                 win.insert(win.end(), copy.begin(), copy.end());
             else
                 for (int j = 0; j < use; ++j)
                     win.push_back(d[static_cast<size_t>(j)].token);
+            if (is_tree) {
+                parents.assign(1, -1);
+                for (const int32_t up : tree)
+                    parents.push_back(up + 1);
+            }
             copy.clear();
-            const bool wide = use >= model::kMaxColumns;
+            const bool wide = use >= model::kMaxColumns || is_tree;
+            if (a.size() < win.size())
+                a.resize(win.size());
             if (o.on_rows && !o.on_rows(p + static_cast<int>(win.size()))) {
                 total = sequence.size();  // no pages for the window: the request ends as at max_tokens
                 break;
             }
             const auto verify_start = Clock::now();
-            if (!(wide ? m_.prefill(win, std::span(a).first(win.size()), {}, r.sample ? &params : nullptr)
+            if (!(wide ? m_.prefill(win, std::span(a).first(win.size()), {}, r.sample ? &params : nullptr, parents)
                        : m_.verify(win, gains))) {
                 if (!m_.cancelled())
                     throw Error(m_.error());
@@ -522,7 +537,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 use = m_.window_columns() - 1;  // the drafts the pass took
             int n = 1;
             // accept_drafts: the drafts equal to the drawn tokens, then the first that differs
-            if (r.sample && !wide) {
+            if (is_tree) {  // the window kept the path its predictions accept, and a holds those predictions
+                n = m_.position() - p;
+            } else if (r.sample && !wide) {
                 const std::vector<int32_t> drawn = m_.sample(params, 0, use + 1);
                 n = static_cast<int>(drawn.size());
                 std::copy(drawn.begin(), drawn.end(), a.begin());
@@ -534,7 +551,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                        a[static_cast<size_t>(n - 1)] != static_cast<int32_t>(m_.config().eos_token))
                     ++n;
             }
-            for (int j = 0; j < std::min(use, n); ++j)  // draft j was verified with every earlier one accepted
+            for (int j = 0; j < std::min({use, n, limit}); ++j)  // draft j verified with every earlier one accepted
                 ++out.depth_tried[static_cast<size_t>(j)], out.depth_accepted[static_cast<size_t>(j)] += j < n - 1;
             if (!wide && !m_.accept(n))  // a whole window too: its commit then runs beside the drafting
                 throw Error(m_.error());
@@ -544,9 +561,9 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 m_.cancel();
             progress();
             out.verified_drafts += use;
-            if (wide) {  // the chunk kept its first n tokens
-                if (m_.position() != p + n)
-                    throw Error("A checked chunk kept other tokens than the generator accepts; this is a bug.");
+            if (wide && m_.position() != p + n)  // the chunk kept its first n tokens
+                throw Error("A checked chunk kept other tokens than the generator accepts; this is a bug.");
+            if (wide && used_copy) {
                 if (n <= use && 2 * n <= use)
                     gate *= 2;
                 reach = n <= use ? kCopyFirst : std::min(2 * reach + 1, limit);
@@ -580,6 +597,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 copy.assign(next.begin(), next.end());
                 if (!copy.empty())
                     from = static_cast<size_t>(next.data() - sequence.data());
+                if (block && copy.size() < static_cast<size_t>(kCopyFirst))
+                    copy.clear();  // a block drafter's window beats a short copy; the passage still counts its tokens
             }
             const int extend = wide ? static_cast<int>(std::min<size_t>(n, total - before)) : n;
             const int group = block ? extend : model::kMaxColumns;  // a block drafter's commit reads its fc once
@@ -598,7 +617,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
                             !depth                 ? std::function<bool(int, float)>()
                             : !alone               ? likely
                             : stop_early && !block ? more
-                                                   : std::function<bool(int, float)>());
+                                                   : std::function<bool(int, float)>(),
+                            trees && continuing && last ? &tree : nullptr);
             }
             if (continuing)
                 out.extended = p + n - 1;

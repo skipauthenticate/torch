@@ -187,15 +187,20 @@ public:
     // keeps them all; every token's state is bitwise what feeding them in windows gives. Afterwards argmax(0) and
     // logits(0) are the last token's. Errors as decode().
     // A nonempty predictions span (up to copy_window_limit() tokens) checks each position: token t + 1 against
-    // prediction t. The chunk keeps its tokens up to the first wrong one (all of them when none is), bitwise the
-    // state a chunk of just those leaves. The preceding prompt checkpoint stays.
-    // With draws, a prediction is the request's own draw at its position (sample()'s, without penalties: their
+    // prediction t. The chunk keeps its tokens up to the first wrong one (all of them when none is; none after a
+    // predicted end of sequence), bitwise the state a chunk of just those leaves. The preceding prompt checkpoint
+    // stays. With draws, a prediction is the request's own draw at its position (sample()'s, without penalties: their
     // history counts follow one window's columns), otherwise the argmax.
     // With Options::images, a nonempty rows span (one pointer per token) marks image tokens: column t with rows[t] set
     // takes the n_embd floats there (the vision encoder's, host memory) instead of the token embedding, and the
     // n-gram embedding reads Config::image_token at its position, whatever tokens[t] holds.
+    // A dense model's checked chunk may be a tree of candidates (parent, one per token, as kernels::window_tree takes
+    // it: up to 64 tokens, each after its parent, token 0 the root): token t runs at the position after its parent's,
+    // and the chunk keeps the path from token 0 whose every token is its parent's prediction, as consecutive positions
+    // (its K/V rows and taps moved there); predictions[i] becomes the path's i-th token's prediction.
     bool prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions = {},
-                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr) noexcept;
+                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr,
+                 std::span<const int32_t> parent = {}) noexcept;
     // Options::images: the images of the sequence from now on, in sequence order (an empty span: none). Their tokens
     // take M-RoPE positions in every later window, chunk and draft pass, and the text after them is shifted by their
     // delta (kernels/attention/mrope.h). A request sets it before feeding; tokens already fed keep their positions.

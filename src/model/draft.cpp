@@ -936,13 +936,15 @@ int Draft::prefill(int variant, int position, int columns) {
 }
 
 void Draft::run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
-                const std::function<bool(int, float)>& more) {
+                const std::function<bool(int, float)>& more, std::vector<int32_t>* parent) {
     if (block_) {
         if (variant != 0 || next.empty() || depth < 0 || depth > BlockDraft::kDrafts)
             throw Error("A block drafter has one variant and drafts 0 to 15 tokens after one or more positions.");
         const int n = static_cast<int>(next.size());
         commit(position, n);
         out.clear();
+        if (parent)
+            parent->clear();
         if (depth == 0)
             return;
         BlockDraft::Lattice lattice;
@@ -950,6 +952,8 @@ void Draft::run(int variant, int position, std::span<const int32_t> next, int de
             const auto on = trunk_->draft_lock();
             block_->draft(next.back(), position + n, lattice);
         }
+        if (parent)
+            return lattice.tree(BlockDraft::kTreeColumns - 1, depth, out, *parent);
         for (const Drafted& d : lattice.greedy()) {
             out.push_back(d);
             if (static_cast<int>(out.size()) == depth || (more && !more(static_cast<int>(out.size()), d.prob)))

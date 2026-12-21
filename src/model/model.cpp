@@ -529,8 +529,10 @@ struct Model::Impl {
     int initial_columns = 0;             // ordinary prompt positions or the distinct text tokens
     std::future<double> chunk_ple_read;  // the chunk's PLE rows into chunk_ple (ms), joined by ple_rows_in
     int32_t* chunk_pos = nullptr;        // [chunk_cap]
-    // A dense model's window_attention ancestors for a chain of kWindowMaxColumns columns (device).
+    // A dense model's window_attention ancestors for a chain of kWindowMaxColumns columns, then those of the current
+    // tree chunk (prefill with parent; device).
     uint64_t* chain = nullptr;
+    bool tree_chunk = false;  // the chunk being enqueued is a tree: its attention reads the tree's ancestors
     // Options::taps: [tap_cap][tap_layers.size()][n_embd] F32 on the GPU, the copied residuals (Model::taps).
     std::vector<int> tap_layers;
     float* tap_rows = nullptr;
@@ -990,7 +992,7 @@ struct Model::Impl {
             uint64_t bits[kernels::kWindowMaxColumns];  // a chain: column t sees columns 0 .. t
             for (int t = 0; t < kernels::kWindowMaxColumns; ++t)
                 bits[t] = (uint64_t{2} << t) - 1;
-            TORCH_CUDA_CHECK(cudaMalloc(&d, sizeof bits));
+            TORCH_CUDA_CHECK(cudaMalloc(&d, 2 * sizeof bits));
             chain = static_cast<uint64_t*>(d);
             TORCH_CUDA_CHECK(cudaMemcpy(chain, bits, sizeof bits, cudaMemcpyHostToDevice));
         }
@@ -2238,10 +2240,11 @@ struct Model::Impl {
                                                 cfg.rope_base, cfg.eps, seg.width, stream, st.pages);
                 groups(
                     seg.width,
-                    [&](int at, int n) {  // each group a chain: column t sees the group's columns up to t
+                    [&](int at, int n) {  // each group a chain (column t sees the group's columns up to t), or a tree
                         const int g = f + at;
                         kernels::window_attention(c.q + g * HD, gate + g * HD, st.k_cache[l], st.v_cache[l], st.pages,
-                                                  c.pos + g, chain, n, window, context, c.attn_scratch, c.attn + g * HD,
+                                                  c.pos + g, tree_chunk ? chain + kernels::kWindowMaxColumns : chain, n,
+                                                  window, context, c.attn_scratch, c.attn + g * HD,
                                                   o8.q ? column_slice(o8, g, n) : o8, stream);
                     },
                     kernels::kWindowMaxColumns);
@@ -3034,7 +3037,8 @@ struct Model::Impl {
     // kMaxColumns gives. The chunk is kept whole: each DeltaNet layer commits its convolution history right after it,
     // the PLE ring at the end. Prompt processing scores the last column. A copied passage needs scores at every column.
     void prefill(Slot& s, std::span<const int32_t> tokens, std::span<int32_t> predictions,
-                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr) {
+                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr,
+                 std::span<const int32_t> parent = {}) {
         const auto start = Clock::now();
         if (dstage_times && std::any_of(dstage_windows.begin(), dstage_windows.end(), [](int w) { return w > 0; }))
             report_windows();  // the windows of the previous request
@@ -3053,9 +3057,11 @@ struct Model::Impl {
                 throw Error("Token id " + std::to_string(tokens[t]) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
         full_check(s, tokens.size());
-        const bool checking = !predictions.empty();
+        const bool checking = !predictions.empty(), tree = !parent.empty();
         if (checking && (predictions.size() != tokens.size() || n > copy_window_limit()))
             throw Error("The copy window exceeds the prompt workspace.");
+        if (tree && (!checking || !rows.empty() || !cfg.dense() || parent.size() != tokens.size()))
+            throw Error("A tree of candidates is a checked chunk of a dense model's text tokens, one parent each.");
         if (draws && (!checking || draws->repetition_penalty != 1.0f || draws->presence_penalty != 0.0f ||
                       draws->frequency_penalty != 0.0f))
             throw Error("A chunk draws only checked positions, without penalties.");
@@ -3071,6 +3077,13 @@ struct Model::Impl {
         std::vector<int32_t>& history = s.history;
         const Matrix& te = weights->token_embd;
         initial_columns = rows.empty() && !checking ? pack_initial(tokens) : n;
+        int32_t tree_pos[kernels::kWindowMaxColumns];  // a tree's: each token at the position after its parent's
+        uint64_t anc[kernels::kWindowMaxColumns];
+        if (tree) {
+            kernels::window_tree(parent.data(), n, static_cast<int>(window_start), tree_pos, anc);
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(chain + kernels::kWindowMaxColumns, anc, sizeof(uint64_t) * tokens.size(),
+                                             cudaMemcpyHostToDevice, stream));
+        }
         for (int t = 0; t < n; ++t) {
             const size_t ts = static_cast<size_t>(t);
             float* row = chunk_embd + ts * static_cast<size_t>(E);
@@ -3083,7 +3096,7 @@ struct Model::Impl {
                 if (initial_columns == n)
                     dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E, row);
             }
-            chunk_pos[t] = static_cast<int32_t>(window_start) + t;
+            chunk_pos[t] = tree ? tree_pos[t] : static_cast<int32_t>(window_start) + t;
         }
         // The PLE rows (each distinct row once) are read while the GPU runs the layers before the PLE layer;
         // ple_rows_in() waits for them there.
@@ -3126,18 +3139,18 @@ struct Model::Impl {
             chunk.win_alpha[l] = keeping && kept_alpha[l] ? kept_alpha[l] : shared_inputs[1];
             chunk.win_beta[l] = keeping && kept_beta[l] ? kept_beta[l] : shared_inputs[2];
         }
-        prefilling = true;
+        prefilling = true, tree_chunk = tree;
         try {
             enqueue_chunk(s, n, scores);
         } catch (...) {
-            keeping = false;
+            keeping = false, tree_chunk = false;
             prefilling = false, ops = &cols[0], b = cols[0];
             if (chunk_ple_read.valid())
                 chunk_ple_read.wait();  // its thread writes chunk_ple
             throw;
         }
         prefilling = false, ops = &cols[0], b = cols[0];
-        keeping = false;
+        keeping = false, tree_chunk = false;
         const auto gpu_start = Clock::now();
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
@@ -3165,31 +3178,46 @@ struct Model::Impl {
             std::transform(scores.begin(), scores.end(), predictions.begin(),
                            [](const auto& best) { return best.index; });
             // A sampled request: each column's own draw, at the position after its token (sample()'s), from the
-            // chunk's logits, kMaxColumns at a time through the windows' scratch and mapped ints.
+            // chunk's logits, kMaxColumns at a time through the windows' scratch and mapped ints (the group's later
+            // inputs, read but not counted, its positions, its draws).
             int32_t *in = s.sampling_host + cfg.n_vocab, *dev = s.sampling_device + cfg.n_vocab;
             for (int g = 0; draws && g < n; g += kMaxColumns) {
                 const int count = std::min(kMaxColumns, n - g);
-                std::copy_n(tokens.begin() + g + 1, count - 1, in);  // the group's later inputs (read, not counted)
-                in[kMaxColumns] = static_cast<int32_t>(window_start) + g + 1;
+                std::copy_n(tokens.begin() + g + 1, count - 1, in);
+                for (int j = 0; j < count; ++j)
+                    in[kMaxColumns + j] = chunk_pos[g + j] + 1;
                 kernels::sample_columns(chunk.xn + static_cast<size_t>(g) * cfg.n_vocab, cfg.n_vocab, count, nullptr,
-                                        dev, *draws, dev + kMaxColumns, cols[0].sample_scratch, dev + kMaxColumns + 1,
-                                        stream);
+                                        dev, *draws, dev + kMaxColumns, cols[0].sample_scratch, dev + 2 * kMaxColumns,
+                                        stream, true);
                 TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));  // the next group rewrites the mapped ints
-                std::copy_n(in + kMaxColumns + 1, count, predictions.begin() + g);
+                std::copy_n(in + 2 * kMaxColumns, count, predictions.begin() + g);
             }
             TORCH_CUDA_CHECK(cudaGetLastError());
-            // The checked tokens that are right stay (keep_columns): those before the first wrong one, and none after a
-            // predicted end of sequence (the generator accepts no draft after one).
-            const auto right_of = [eos = static_cast<int32_t>(cfg.eos_token)](int32_t token, int32_t predicted) {
-                return token == predicted && predicted != eos;
+            // The checked tokens that are right stay (keep_columns): from token 0 on, each one's child (a chain: the
+            // next token) that is its prediction, none after a predicted end of sequence (the generator accepts no
+            // draft after one).
+            const auto child = [&, eos = static_cast<int32_t>(cfg.eos_token)](int at) {
+                const int32_t next = predictions[static_cast<size_t>(at)];
+                for (int c = at + 1; next != eos && c < (tree ? n : std::min(n, at + 2)); ++c)
+                    if ((!tree || parent[static_cast<size_t>(c)] == at) && tokens[static_cast<size_t>(c)] == next)
+                        return c;
+                return 0;
             };
-            const int right =
-                static_cast<int>(std::mismatch(tokens.begin() + 1, tokens.end(), predictions.begin(), right_of).first -
-                                 tokens.begin() - 1);
+            std::vector<int32_t> path{0};
+            while (const int c = child(path.back()))
+                path.push_back(c);
+            const int right = static_cast<int>(path.size()) - 1;
             const bool match = right == n - 1;
             if (!match) {
                 restore_state(s, undo, window_start);
-                keep_columns(s, tokens.first(static_cast<size_t>(right) + 1));
+                std::vector<int32_t> path_tokens(path.size());
+                for (size_t i = 0; i < path.size(); ++i) {  // path[i] >= i: each read comes before its overwrite
+                    path_tokens[i] = tokens[static_cast<size_t>(path[i])];
+                    predictions[i] = predictions[static_cast<size_t>(path[i])];
+                }
+                if (tree)
+                    keep_path(s, path, static_cast<int>(window_start));
+                keep_columns(s, path_tokens);
             }
             if (dstage_times)
                 std::fprintf(stderr, "Copied passage of %d positions at %zu: %d right, %.0f ms\n", n, window_start,
@@ -3280,6 +3308,26 @@ struct Model::Impl {
         if (s.snapshot_at < 0)
             throw Error("There is no prefill to go back to; start a new sequence.");
         restore_state(s, s.snapshot, static_cast<size_t>(s.snapshot_at));
+    }
+
+    // A tree chunk's kept path (prefill with parent): the K/V rows and taps of tokens path[i] move to position p + i.
+    void keep_path(const Slot& s, const std::vector<int32_t>& path, int p) {
+        std::vector<uint16_t*> caches;
+        for (size_t l = 0; l < s.st.k_cache.size(); ++l)
+            if (s.st.k_cache[l])
+                caches.push_back(s.st.k_cache[l]), caches.push_back(s.st.v_cache[l]);
+        const int n = static_cast<int>(path.size());
+        for (size_t at = 0; at < caches.size(); at += kernels::kKeepCaches)
+            kernels::kv_keep_path(caches.data() + at,
+                                  static_cast<int>(std::min<size_t>(kernels::kKeepCaches, caches.size() - at)),
+                                  s.st.pages, p, path.data(), n, cfg.n_head_kv, stream);
+        const size_t row = tap_layers.size() * static_cast<size_t>(cfg.n_embd);  // a tap row's floats
+        for (int i = std::max(1, tap_first); tap_rows && i < n; ++i)             // in order, as kv_keep_path
+            if (path[static_cast<size_t>(i)] != i)
+                TORCH_CUDA_CHECK(
+                    cudaMemcpyAsync(tap_rows + static_cast<size_t>(i - tap_first) * row,
+                                    tap_rows + static_cast<size_t>(path[static_cast<size_t>(i)] - tap_first) * row,
+                                    sizeof(float) * row, cudaMemcpyDeviceToDevice, stream));
     }
 
     // After restore_state() took a checked chunk back: the state after its first columns only. Every DeltaNet layer's
@@ -3673,13 +3721,13 @@ int Model::window_columns() const noexcept {
 }
 
 bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions, std::span<const float* const> rows,
-                    const kernels::SamplingParams* draws) noexcept {
+                    const kernels::SamplingParams* draws, std::span<const int32_t> parent) noexcept {
     auto& s = impl_->at(slot_);
     return no_throw(s, true, [&] {
         const bool contended = impl_->own_chunk(s);
         std::unique_lock on(impl_->gpu);
         const auto start = std::chrono::steady_clock::now();
-        impl_->prefill(s, tokens, predictions, rows, draws);
+        impl_->prefill(s, tokens, predictions, rows, draws, parent);
         const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         on.unlock();
         impl_->chunk_done(contended, took);

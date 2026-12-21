@@ -372,7 +372,8 @@ __device__ int draw_few(Shared& sh, const float* probs, int vocab, const Boundar
 // One block per column.
 __global__ void __launch_bounds__(kThreads)
     sample_column_kernel(const float* logits, int vocab, const int32_t* counts, const int32_t* drafts,
-                         SamplingParams params, const int32_t* position, float* probs_all, int32_t* sampled) {
+                         SamplingParams params, const int32_t* position, bool each_position, float* probs_all,
+                         int32_t* sampled) {
     __shared__ Shared sh;
     const int column = blockIdx.x, tid = threadIdx.x;
     const float* x_in = logits + int64_t{column} * vocab;
@@ -477,8 +478,8 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncthreads();
     const float p_max = 1.0f / sum;
-    const double u =
-        static_cast<double>(uniform(params.seed, static_cast<uint32_t>(*position + column), kPurposeSample));
+    const double u = static_cast<double>(uniform(
+        params.seed, static_cast<uint32_t>(each_position ? position[column] : *position + column), kPurposeSample));
     if (const int limit = sh.limit; limit > 0) {
         unsigned long long mine = 0;
         for (int v4 = tid; v4 < vocab / 4; v4 += kThreads) {
@@ -584,11 +585,11 @@ int64_t sampling_scratch_floats(int vocab, int columns) {
 
 void sample_columns(const float* logits, int vocab, int columns, const int32_t* counts, const int32_t* drafts,
                     const SamplingParams& params, const int32_t* position, float* scratch, int32_t* sampled,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool each_position) {
     if (vocab % 4 != 0 || vocab > kStripe * kStripes)
         throw Error("sample_columns needs a vocabulary that is a multiple of 4 and at most 262,144.");
-    sample_column_kernel<<<columns, kThreads, 0, stream>>>(logits, vocab, counts, drafts, params, position, scratch,
-                                                           sampled);
+    sample_column_kernel<<<columns, kThreads, 0, stream>>>(logits, vocab, counts, drafts, params, position,
+                                                           each_position, scratch, sampled);
 }
 
 void accept_drafts(const int32_t* sampled, const int32_t* drafts, int columns, int32_t* accepted, int32_t* tokens,

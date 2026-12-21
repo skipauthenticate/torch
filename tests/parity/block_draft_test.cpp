@@ -10,11 +10,13 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "../unit/check.h"
 #include "device.h"
 #include "formats/dequant.h"
+#include "model/block_draft.h"
 
 using namespace torch;
 using test::DeviceBuffer;
@@ -247,6 +249,62 @@ void check_lattice() {
 
 }  // namespace
 
+// BlockDraft::Lattice::tree against a frontier scan in double: the most probable node whose parent is taken, in turn,
+// in rows 0 .. depth - 1 (all 16 + 256 nodes of two rows when asked for more).
+void check_tree(int nodes, int depth, size_t want) {
+    constexpr int K = model::BlockDraft::kTop;
+    const double temp = model::BlockDraft::kTreeTemperature;
+    model::BlockDraft::Lattice lat;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    for (float& s : lat.score)
+        s = normal(rng);
+    for (int i = 0; i < model::BlockDraft::kDrafts * K; ++i)
+        lat.cand[static_cast<size_t>(i)] = 1000 + i;  // the token says its row and candidate
+    std::vector<model::Drafted> got;
+    std::vector<int32_t> parent;
+    lat.tree(nodes, depth, got, parent);
+    const auto step = [&](int row, int pred, int c) {
+        const float* s = lat.score.data() + (row * K + pred) * K;
+        double sum = 0;
+        for (int j = 0; j < K; ++j)
+            sum += std::exp((double(s[j]) - s[c]) / temp);
+        return -std::log(sum);
+    };
+    struct Taken {
+        int row, pick;
+        double logp;
+    };
+    std::vector<Taken> taken;
+    std::vector<char> mark(static_cast<size_t>((want + 1) * K), 0);  // (parent + 1, pick) taken
+    bool same = got.size() == want;
+    for (size_t n = 0; same && n < got.size(); ++n) {
+        double best = -1e300;
+        int best_row = 0, best_pick = 0, best_up = -1;
+        for (int up = -1; up < static_cast<int>(taken.size()); ++up) {  // children of the root, then of each taken
+            const int row = up < 0 ? 0 : taken[size_t(up)].row + 1;
+            if (row == depth)
+                continue;
+            for (int c = 0; c < K; ++c) {
+                const bool in = mark[static_cast<size_t>((up + 1) * K + c)];
+                const double lp =
+                    (up < 0 ? 0.0 : taken[size_t(up)].logp) + step(row, up < 0 ? 0 : taken[size_t(up)].pick, c);
+                if (!in && lp > best)
+                    best = lp, best_row = row, best_pick = c, best_up = up;
+            }
+        }
+        same &= got[n].token == 1000 + best_row * K + best_pick && parent[n] == best_up &&
+                std::abs(std::log(double(got[n].prob)) -
+                         step(best_row, best_up < 0 ? 0 : taken[size_t(best_up)].pick, best_pick)) < 1e-5;
+        taken.push_back({best_row, best_pick, best});
+        mark[static_cast<size_t>((best_up + 1) * K + best_pick)] = 1;
+    }
+    std::printf("%-40s %s\n",
+                ("tree of " + std::to_string(want) + " nodes in " + std::to_string(depth) + " rows").c_str(),
+                same ? "ok" : "FAIL");
+    CHECK(same);
+}
+
 int main() {
     try {
         check_conv();
@@ -257,6 +315,8 @@ int main() {
                 check_attention(pos0, q_scale);
         check_top16();
         check_lattice();
+        check_tree(63, model::BlockDraft::kDrafts, 63);
+        check_tree(300, 2, 16 + 16 * 16);
         TORCH_CUDA_CHECK(cudaDeviceSynchronize());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "block_draft_test: %s\n", e.what());

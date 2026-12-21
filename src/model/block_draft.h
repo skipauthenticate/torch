@@ -36,6 +36,9 @@ public:
     static constexpr int kDrafts = kBlock - 1;
     static constexpr int kTop = kernels::kBdTopK;
     static constexpr int kWindow = 2048;  // positions the drafter's attention reads at most (its sliding window)
+    // A tree window's columns, the last token and its drafts: on the Orin, 32 columns of UD-Q4_K_XL's products took
+    // 85.1 ms against 85.7 at 16, and the attention 8.1 ms against 5.9.
+    static constexpr int kTreeColumns = 32;
 
     // One block's selector lattice: cand[i * kTop + c] is candidate c of draft row i (the token at position p + 1 + i),
     // score[(i * kTop + a) * kTop + c] the score of that candidate after candidate a of row i - 1 (for row 0, after the
@@ -46,7 +49,17 @@ public:
         // The reference implementation's walk: row by row, the best-scoring candidate after the previous pick, with its
         // probability among the row's candidates after that pick (softmax of their scores).
         std::vector<Drafted> greedy() const;
+        // A tree of up to `nodes` drafts in rows 0 .. depth - 1: the most probable paths through the lattice, best
+        // first, a path's probability the product of its steps' (each a softmax of the row's scores after the previous
+        // pick, as greedy()'s, but at temperature kTreeTemperature). out[i] is node i and parent[i] the index of its
+        // parent in out, or -1 for a node of row 0 (after the anchor); parents come before their children, and of two
+        // equally probable nodes the one found first.
+        void tree(int nodes, int depth, std::vector<Drafted>& out, std::vector<int32_t>& parent) const;
     };
+    // Lattice::tree's temperature. On Muse Glimmer 1.5's six reference prompts, 32-column trees kept more drafts at 1.4
+    // than at 1: +1.6% (Q8_0, greedy) and +4.5% (UD-Q4_K_XL, sampled) where it was chosen, +3.6% on a later greedy run
+    // of UD-Q4_K_XL.
+    static constexpr float kTreeTemperature = 1.4f;
 
     // The target blocks whose input the drafter reads, in the order its fc takes them (the file's target_layers).
     // Throws Error when the file is not a drafter Torch runs.

@@ -86,15 +86,23 @@ void attention_decode_cells(const float* q, const float* gate, int64_t q_stride,
 
 // Muse Glimmer's attention blocks (attention128.cu; the attention itself is kernels/window's): heads of 128
 // dimensions, the caches [max_ctx][kv_heads * 128] F16 as above (and paged the same way), `columns` tokens, column t at
-// position *pos + t.
+// position pos[t].
 //
-// qk_norm_rope_store_128: for each column, RMS norm with weight (eps) of its query heads (q + (t * heads + h) * 128)
-// and key heads (k + (t * kv_heads + h) * 128); with rope, the rotation of the pairs (2i, 2i + 1) by theta = position *
-// powf(powf(base, -2 / 128), i) (the GGUF's "normal" layout); then the key and value rows of its position into the
-// caches, rounded to F16. q and k are updated in place. The norm sums as rms_norm does, so it is bitwise rms_norm.
+// qk_norm_rope_store_128: for each column t, RMS norm with weight (eps) of its query heads (q + (t * heads + h) * 128)
+// and key heads (k + (t * kv_heads + h) * 128); with rope, the rotation of the pairs (2i, 2i + 1) by theta = pos[t] *
+// powf(powf(base, -2 / 128), i) (the GGUF's "normal" layout); then its key and value rows into cache row pos[0] + t
+// (pos[t] itself for consecutive positions; a tree of candidates as kernels/window has it), rounded to F16. q and k are
+// updated in place. The norm sums as rms_norm does, so it is bitwise rms_norm.
 void qk_norm_rope_store_128(float* q, const float* q_weight, float* k, const float* k_weight, const float* v,
                             uint16_t* k_cache, uint16_t* v_cache, int heads, int kv_heads, bool rope,
                             const int32_t* pos, float base, float eps, int columns, cudaStream_t stream,
                             const int32_t* pages = nullptr);
+
+// After a tree window (qk_norm_rope_store_128), the path it keeps: for i = 1 .. n - 1 in order, cache row p + path[i]
+// copied to row p + i (path[0] = 0, increasing, n at most 64), in each of `count` caches (at most kKeepCaches, rows of
+// kv_heads x 128 F16, pages as above), so that the rows hold the path at consecutive positions.
+inline constexpr int kKeepCaches = 256;
+void kv_keep_path(uint16_t* const* caches, int count, const int32_t* pages, int p, const int32_t* path, int n,
+                  int kv_heads, cudaStream_t stream);
 
 }  // namespace torch::kernels
