@@ -1,7 +1,7 @@
 <h1 align="center">Torch</h1>
 
 <h3 align="center">A fast, exact local LLM engine for the NVIDIA Jetson.</h3>
-<p align="center">Qwen4-35B-A3B and Qwen3.8-Flash-Next on the Jetson AGX Orin 64 GB, offline, with an OpenAI-compatible API.</p>
+<p align="center">Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 on the Jetson AGX Orin 64 GB, offline, with an OpenAI-compatible API.</p>
 
 <p align="center">
   <a href="#speed">Speed</a> · <a href="#install"><b>Install</b></a> · <a href="#use-it">Use it</a> ·
@@ -15,11 +15,11 @@
 </p>
 
 **Free, open source, and built for one board.** Torch runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, mixture-of-experts
-LLMs, locally on an NVIDIA Jetson AGX Orin 64 GB with up to 262,144 tokens of context (all of Qwen3.8-Flash-Next's
-window; Qwen4-35B-A3B's goes to 1M), and Qwen4-35B-A3B reads images too. It serves the model over an OpenAI-compatible
-chat API, so your apps, agents and coding tools get a private, offline LLM at the edge. Every CUDA kernel and default is
-tuned for this one device, and the output is exactly what the GGUF model file computes: speculative decoding changes the
-speed, never the tokens.
+LLMs, and the dense Muse Glimmer 1.5 30B locally on an NVIDIA Jetson AGX Orin 64 GB with up to 262,144 tokens of
+context (all of Qwen3.8-Flash-Next's window; Qwen4-35B-A3B's and Muse Glimmer's go to 1M), and Qwen4-35B-A3B reads
+images too. It serves the model over an OpenAI-compatible chat API, so your apps, agents and coding tools get a private,
+offline LLM at the edge. Every CUDA kernel and default is tuned for this one device, and the output is exactly what the
+GGUF model file computes: speculative decoding changes the speed, never the tokens.
 
 <p align="center">
   <img src="docs/images/demo.gif" width="760" alt="A Python answer streaming from Torch on a Jetson AGX Orin: 767 tokens at 83.5 tokens per second, 9.6 seconds from request to last token">
@@ -37,6 +37,7 @@ Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-to
 | Qwen4-35B-A3B<br><sub>GSQ-RCO IQ3_XXS</sub> | 89.6 | 79.3 | 240.2 | 876 | 911 |
 | Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
 | Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
+| Muse Glimmer 1.5 30B<br><sub>UD-Q4_K_XL</sub> | 34.0 | 28.8 | 37.9 | 727 | – |
 
 <sub>Generated tokens per second for three kinds of answer, then prompt tokens per second: 4,096-token prompts and
 256-token greedy answers, three requests per workload. The rates are medians. Code review and prose are what most
@@ -49,7 +50,12 @@ We measured Qwen4-35B-A3B with Torch 0.8.20 on the command line, two runs per re
 file, the shipped 40,960-row draft vocabulary and `--spec 5 --spec-policy adaptive-stop`; `bench/speed_table.py` runs
 it. The GSQ-RCO IQ3_XXS file was measured the same way in the same session
 ([the GSQ-RCO file](docs/performance.md#the-gsq-rco-iq3_xxs-file)). We measured Qwen3.8-Flash-Next IQ3_S with Torch
-0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0.
+0.8.13 through the server with its defaults, its `--fast-prefill` column and UD-IQ3_XXS with Torch 0.5.0. We measured
+Muse Glimmer 1.5 30B with Torch 0.9.0 on the command line, one run: the nine prompts written for its chat template and
+tokenizer by `bench/speed/make_tokens.py` (3,235 to 4,151 tokens), with its block drafter (`--draft
+dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --spec 15`). It reasons before it repeats a passage, so little of its 256
+repetition tokens is the copy, and its files have no BF16 products for `--fast-prefill` to round
+([Muse Glimmer 1.5](docs/glimmer.md#speculative-decoding-the-block-drafter)).
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -69,7 +75,9 @@ time: it resumes where it stopped. Read the script first; don't pipe it from the
 For Qwen4-35B-A3B, run `scripts/install.sh --quant Qwen4-UD-Q6_K_XL` (55.1 GB with its vision encoder and its draft
 layer, nothing to build), or `--quant Qwen4-IQ3_XXS` for its smaller GSQ-RCO file (40.2 GB): faster on code review
 and prose, slower on prompts and repetition. For Qwen3.8-Flash-Next's UD-IQ3_XXS file instead of the default, run
-`scripts/install.sh --quant UD-IQ3_XXS` ([model files](docs/model-files.md)).
+`scripts/install.sh --quant UD-IQ3_XXS`. For Muse Glimmer 1.5 30B, run `scripts/install.sh --quant Glimmer-UD-Q4_K_XL`
+(18.6 GB with its block drafter), or `--quant Glimmer-Q8_0` for its Q8_0 file (32.6 GB)
+([model files](docs/model-files.md), [Muse Glimmer 1.5](docs/glimmer.md)).
 
 [Install guide](docs/install.md) · [Model files and checksums](docs/model-files.md) · [Uninstall](docs/install.md#uninstalling)
 
@@ -125,7 +133,7 @@ For scripts and C programs there is also `torch run` and a small C API (`include
 
 | Supported hardware | Needs |
 | --- | --- |
-| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), about 85 GB of free NVMe space (55 GB for Qwen4-35B-A3B) |
+| **NVIDIA Jetson AGX Orin 64 GB** (developer kit or module) | JetPack 7 (CUDA 13), about 85 GB of free NVMe space (55 GB for Qwen4-35B-A3B, 18.6 GB for Muse Glimmer 1.5) |
 
 That is the only device. Supporting one board is what lets every kernel, memory decision and default fit the Orin's
 unified memory, small L2 cache and 16 streaming multiprocessors.
@@ -134,10 +142,10 @@ unified memory, small L2 cache and 16 streaming multiprocessors.
 
 - **The whole model, mostly in memory.** The model's experts that are used most stay resident; the rest are read from
   the NVMe in 128 KiB pieces when they are needed, and the set adapts while it runs.
-- **Speculative decoding with the model's own draft layer.** It proposes up to 5 tokens and one pass checks them, so
-  each pass usually yields more than one token. Checking is exact.
-- **Long context.** Up to 262,144 tokens, with the models' own sparse attention, and prompts are read in chunks of
-  4,096 tokens on the Orin's tensor cores.
+- **Speculative decoding with the model's own draft layer.** It proposes up to 5 tokens (Muse Glimmer's block drafter
+  15) and one pass checks them, so each pass usually yields more than one token. Checking is exact.
+- **Long context.** Up to 262,144 tokens, with the models' own sparse or sliding-window attention, and prompts are read
+  in chunks of 4,096 tokens on the Orin's tensor cores.
 - **Images.** Qwen4-35B-A3B's vision encoder turns each image into tokens on the GPU, and the model reads them with
   the 2-D positions it was trained with. A later turn that sends the same image again reuses the work done on it.
 - **Exact by design.** Weights as stored, 8-bit activations in the dot products, F16 KV cache, F32 accumulators. Output

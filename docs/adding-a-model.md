@@ -240,7 +240,10 @@ changes a bit (`kernels/window`, [glimmer.md](glimmer.md#how-torch-runs-it)). On
 262,144-token context, the 3,235-token prompt chunk went from 32.6 to 11.87 s of GPU time (its products from 5.9 to
 14.9 TOPS) and a one-column window from 177.1 to 173.2 ms. The user then chose the UD-Q4_K_XL file (step 10), whose
 Q4_K matrices take the same tiles in about half the bytes: a token takes 94.8 ms of GPU time, against the 77.1 ms its
-13.88 GB take at 180 GB/s (the products at 80 to 96% of that), and the prompt chunk 5.83 s (33.8 TOPS).
+13.88 GB take at 180 GB/s (the products at 80 to 96% of that), and the prompt chunk 5.83 s (33.8 TOPS). Then a
+chunk's products in one launch for any number of columns (`chunk_q4`, `chunk_q8`) and its attention in one launch
+(`chunk_attention`), each bitwise the windows': the chunk takes 4.30 s of GPU time with the UD-Q4_K_XL file (its
+products at 47.5 TOPS) and 7.11 s with Q8_0 (26.0 TOPS), and the prompt 4.41 and 7.18 s, 734 and 451 tok/s.
 
 ## 8. Drafts
 
@@ -255,10 +258,11 @@ prompts (`--window T` gives every position bit for bit as `--window 1`), and the
 
 Glimmer: its draft file is a separate block drafter (architecture `dflash`, 5 layers, 2.96 GB). From the residual
 entering blocks 2, 14, 26, 38 and 50 it proposes the 15 tokens after a window's last one in one pass, scored by the
-model's own output head (it has no embedding or head of its own), so it needs windows of 16 columns, past the 8 of
-the engine's window graphs. On review-1 with the Q8_0 file, greedy, the tokens are those without drafts at 5.71
-tok/s; `--spec 15 --spec-policy fixed` gives 4.18 tokens a window and 7.07 tok/s, `--spec 7 --spec-policy fixed`
-3.81 and 11.69 ([glimmer.md](glimmer.md#speculative-decoding-the-block-drafter)).
+model's own output head (it has no embedding or head of its own), so its windows are wider than the 8 columns of the
+engine's window graphs: each verifies a tree of the lattice's 31 likeliest drafts as one checked prompt chunk of 32
+columns. On the UD-Q4_K_XL file the generated tokens are those without drafts, greedy and sampled; on review-1, 4.18
+tokens a window and 31.9 tok/s against 10.8 without drafts
+([glimmer.md](glimmer.md#speculative-decoding-the-block-drafter)).
 
 ## 9. Server features
 
@@ -282,6 +286,14 @@ Add the file to `scripts/install.sh --quant` ([install.md](install.md)): its rep
 Acceptance: the CI install-script job passes, and a fresh install on the board downloads, verifies and passes the
 smoke test.
 
+Glimmer: the user chose the UD-Q4_K_XL file (15.7 GB) for speed and kept Q8_0 as the choice for quality:
+`scripts/install.sh --quant Glimmer-UD-Q4_K_XL` or `--quant Glimmer-Q8_0`. Both come from
+`unsloth/Muse-Glimmer-1.5-30B-GGUF` at one pinned revision, with the block drafter from that revision's `dflash/`
+folder (`DRAFT_FILE`, `DRAFT_DIR`), which the launcher passes as `--draft`. The smoke prompt is a one-question chat in
+the file's template with reasoning effort low; both files give the same 16 ids, the start of the model's reasoning.
+The Q8_0 file and its drafter fit beside the server's default context (16,384 tokens), not beside 262,144
+([install.md](install.md#what-was-tested)).
+
 ## 11. Release checks
 
 Run the board checks with the new model's file and reference:
@@ -295,6 +307,15 @@ docs.
 
 Acceptance: every check passes, and the existing models pass their own release checks unchanged.
 
+Glimmer: one committed reference per file, `reference-glimmer-q8_0.json` within 0.00026 and
+`reference-glimmer-ud-q4_k_xl.json` within 0.00080; Torch gives 0.00017 and 0.00039. The UD-Q4_K_XL file's reference
+runs on the GPU barely part (0.000093), while its CPU and GPU paths differ by 0.00040, as much as Torch differs from
+either, so its threshold is twice that spread, set after Torch's numbers were known
+([development.md](development.md#model-parity)). The release gate adds Glimmer's own checks: the installer's smoke
+step for both files; on each file, windows 1 to 8 and one prompt chunk writing the same logits, and chunks of 4,096
+against windows of 8 on a 4,222-token prompt; parity on the long prompts; and the server on UD-Q4_K_XL with the
+drafter (chat, streaming, tool calls, JSON answers) giving the same answers as without it.
+
 ## 12. README row
 
 Run `bench/speed_table.py` on the release build (step 6) and add the row to the README's speed table, with the
@@ -302,3 +323,9 @@ model's file in the row and the release in the footnote.
 
 Acceptance: the row's numbers are the speed table's output for that release, and
 [benchmarking.md](benchmarking.md#the-readmes-speed-table) says how they were measured.
+
+Glimmer: `bench/speed/make_tokens.py` with its tokenizer and chat template wrote the nine prompts (3,235 to 4,151
+tokens, reasoning effort low; the token files are not committed). With the block drafter (`--draft
+dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --spec 15`) on UD-Q4_K_XL: code review 34.0, prose 28.8, repetition 37.9 and
+prompts 727 tok/s (medians, 2026-12-21). Asked to repeat a passage, the model reasons first, so in 256 tokens only
+part of a repetition answer is the copy. Its files have no BF16 products, so the `--fast-prefill` column is empty.

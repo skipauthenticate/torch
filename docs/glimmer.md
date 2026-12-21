@@ -71,7 +71,8 @@ file and are not built.
 The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes
 candidates for the 15 tokens after a window's last one in one pass; every window verifies them, so the output is the
 same with or without it. `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one
-slot).
+slot). With the Q8_0 file it fits beside a context of 196,608 tokens (the server's default is 16,384) but not
+262,144: `torch run` then asks for 52.42 GiB of free memory, and the Orin had 51.24 GiB (2026-12-21).
 
 - **Context.** For every position the model keeps, the residual entering blocks 2, 14, 26, 38 and 50 (`Options::taps`,
   copied by the windows and by the last 2,048 positions of each prompt chunk) is fused into one row, whose keys and
@@ -96,6 +97,9 @@ slot).
   two repetitive texts) 5.43 tokens a window, 41.4 tok/s against 11.1 without drafts, sampled (temperature 1, top-p
   0.95, top-k 64) 4.83 and 36.4 tok/s. The Q8_0 file on two of them, 128 tokens: 5.82 tokens a window, 26.5 tok/s
   against 5.9 without drafts. Chains of the lattice's greedy walk gave 2.87 tokens a window and 23.0 tok/s on review-1.
+  The README's nine prompts, measured its way (medians): code review 34.0 tok/s, prose 28.8, repetition 37.9. Asked
+  to repeat a passage, the model reasons first (100 to over 250 tokens here), so in 256 tokens only part of an answer
+  is the copied passage: the three repetition answers ran at 52.8, 37.9 and 26.1 tok/s.
 
 ## Tokenizer and chat
 
@@ -143,12 +147,12 @@ Not supported yet, and why:
 
 ## Measured
 
-Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (no drafter).
+Jetson AGX Orin 64 GB, 2026-12-20 and 21, one token at a time (no drafter).
 
 | | Q8_0 | UD-Q4_K_XL |
 | --- | ---: | ---: |
 | Decode (the 93-token review prompt, 8 tokens) | 167.2 ms a token, 5.98 tok/s | 88.3 ms, 11.33 tok/s |
-| Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 7.28 s, 445 tok/s | 4.54 s, 712 tok/s |
+| Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 7.18 s, 451 tok/s | 4.41 s, 734 tok/s |
 | Loading, the file not in the page cache (the tiles are laid out in it) | 10.1 s | 5.4 s |
 
 Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens at `--context 262144`, GPU time a token).
@@ -169,6 +173,7 @@ them:
 The UD-Q4_K_XL file's tiles take 2,144 bytes for 16 rows of 256 weights. The stage timer waits after each stage;
 without it a token takes the 167.2 and 88.3 ms above.
 
-A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk, GPU time): with the Q8_0 file 7.20 s, of
-which 6.25 s in the products (26.1 TOPS at 50.3 GFLOP a token), 0.51 s in attention and 0.45 s in the rest; with the
-UD-Q4_K_XL file 4.44 s, of which 3.43 s in the products (47.5 TOPS), 0.49 s in attention and 0.52 s in the rest.
+A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk, GPU time, 2026-12-21): with the Q8_0 file
+7.11 s, of which 6.27 s in the products (26.0 TOPS at 50.3 GFLOP a token), 0.40 s in attention and 0.45 s in the rest;
+with the UD-Q4_K_XL file 4.30 s, of which 3.42 s in the products (47.5 TOPS), 0.35 s in attention and 0.52 s in the
+rest.
