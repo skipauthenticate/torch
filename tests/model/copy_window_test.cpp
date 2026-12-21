@@ -56,7 +56,11 @@ int main(int argc, char** argv) try {
         if (draws)
             expect(gold != greedy, "The draws equal the argmax everywhere: the test compares nothing sampled.");
         greedy = gold;
-        // A chunk of copied tokens keeps the ones before the first wrong token (all without one), as windows would.
+        // A chunk of copied tokens keeps the ones before the first wrong token (all without one), as windows would,
+        // and none after a predicted end of sequence (the generator accepts no draft after one).
+        const auto eos =
+            std::find(gold.begin() + 8, gold.begin() + 8 + width, static_cast<int32_t>(model.config().eos_token));
+        const int before_eos = static_cast<int>(eos - gold.begin()) - 7;  // the columns up to the one predicting it
         for (const int bad : {-1, 1, 79, width - 1}) {
             model.rewind();
             expect(model.verify(std::span(gold).first(7)), model.error());
@@ -66,7 +70,7 @@ int main(int argc, char** argv) try {
                 proposal[static_cast<size_t>(bad)] = (proposal[static_cast<size_t>(bad)] + 1) % 10000;
             expect(model.prefill(proposal, predictions, {}, draws), model.error());
             expect(model.prefill_end() == prefix, "Checking copied tokens replaced the prompt checkpoint.");
-            const int kept = bad < 0 ? width : bad, fed = 7 + kept;
+            const int kept = std::min(bad < 0 ? width : bad, before_eos), fed = 7 + kept;
             expect(std::equal(predictions.begin(), predictions.begin() + kept, gold.begin() + 8),
                    "A target prediction differs from single-token generation.");
             expect(model.position() == prefix + fed, "The chunk did not keep the tokens before the wrong one.");
