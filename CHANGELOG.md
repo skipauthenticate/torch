@@ -70,6 +70,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
   one unit of a row, and one launch for gate, up and SwiGLU. On review-1 (4,107 tokens) the experts take 1,080 ms
   instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s instead of 876,
   and 1,034 instead of 911 with `--fast-prefill` (0.8.20's release gate). The outputs are the same, bit for bit.
+- Faster verify windows on Qwen4-35B-A3B. Q8_0 matrices whose rows hold a multiple of 1,024 values (Qwen4's 2,048
+  and 4,096) use one kernel at every window of 2 to 8 tokens: the eight-column kernel, run in only the blocks that
+  stay resident, each looping over the rows. It replaces a kernel of two rows a warp that slowed at 3, 4, 7 and 8
+  tokens. `ssm_out` and `attn_output` (2048x4096, 41 launches a window) take 56.7 us at 4 tokens instead of 72.7, and
+  59.4 instead of 82.4 at 7; the output head takes 3,058 us at 4 tokens instead of 3,477. A window's kernel time
+  falls 1.07 ms at 4 tokens (3.0%) and 1.32 ms at 7. At 6 tokens the two matrices take 58.5 us instead of 57.3
+  (0.05 ms a window) and the head saves 0.11 ms. Every column is still bitwise its one-column product. With the
+  README command, two runs of each build against 0.8.19's, review decodes 77.4 tok/s instead of 76.6, prose 73.6
+  instead of 72.2 and repetition 402.3 instead of 398.2, and four slots together 103.7 instead of 102.3. The tokens
+  are the same.
 
 ## [0.8.20] - 2026-12-20
 

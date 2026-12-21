@@ -1148,10 +1148,29 @@ cover separate ranges. Neither method requires a previous request.
 
 ### Matrix reads for Qwen4
 
-In a short check, a group of 32 threads can handle two adjacent
-weight rows. The two rows use the same group of input values. Each
-row retains the original arithmetic order. Torch uses this calculation
-for selected eight-bit matrices with 2,048 or 4,096 inputs per row.
+In a short check, a group of 32 threads handles two adjacent weight
+rows. The two rows use the same group of input values. Each row retains
+the original arithmetic order. Eight-bit matrices with 2,048 or 4,096
+inputs per row (any multiple of 1,024) use one calculation for groups
+of two to eight tokens. Only the blocks that fit on the GPU at once
+run. Each block copies the token inputs once, then works through its
+share of the rows. An earlier calculation for these matrices slowed
+down at three, four, seven and eight tokens.
+
+I timed each launch alone with `torch_bench_kernels` on synthetic
+weights in pinned memory, as the engine holds them. I ran two passes
+in opposite orders on the Jetson AGX Orin. The table gives the mean
+times in microseconds and the change in a group's kernel time. The
+outputs matched the one-token calculation byte for byte.
+
+| Tokens in the group | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ssm_out`, `attn_output` (41 a group), before | 61.5 | 65.7 | 72.7 | 57.6 | 57.3 | 82.4 | 80.9 |
+| After | 55.5 | 56.2 | 56.7 | 57.7 | 58.5 | 59.4 | 67.5 |
+| Output head, before | 3,082 | 3,123 | 3,477 | 3,101 | 3,178 | 3,464 | 3,665 |
+| After | 3,065 | 3,061 | 3,058 | 3,060 | 3,068 | 3,090 | 3,103 |
+| Kernel time of a group, ms | -0.26 | -0.45 | -1.07 | -0.04 | -0.06 | -1.32 | -1.11 |
+
 For the prompt mixer with 8,192 inputs, each group can read its inputs
 directly. No other group needs the temporary copy.
 
