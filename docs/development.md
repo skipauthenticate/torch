@@ -293,7 +293,7 @@ and 0.00345, both above the thresholds the old rule gives long prompts (0.00172 
 **Muse Glimmer 1.5.** `tests/model/reference-glimmer-q8_0.json` holds the five prompts, each after
 `<|begin_of_text|>`, from the second implementation (commit `cd2112da`) on the Q8_0 file: `make_reference.py` against
 its server with every layer on the GPU, flash attention on, a context of 66,560 and the file read with direct I/O
-(`-lm dio`). Its server is built with fast math. Measured on the Orin on 2026-12-20:
+(`-lm dio`). Its server is built with fast math. Measured on the Orin on 2026-12-20 (Torch's row on 2026-12-21):
 
 | Pair | Greedy tokens agreeing | Mean KL | Largest top-5 gap |
 | --- | ---: | ---: | ---: |
@@ -316,6 +316,31 @@ the 4,222-token one) and 0.00053 over the long one, prompt batches of 8 give 0.0
 twice the larger: 0.00174 and 0.00250. Torch gives 0.00046 and 0.00046 (2026-12-21). This rule was set after Torch's
 numbers with exact attention were known (0.00073 and 0.00190); its attention now rounds as a flash attention kernel
 does ([architecture.md](architecture.md)).
+
+`tests/model/reference-glimmer-ud-q4_k_xl.json` holds the same five prompts from the same server and options on the
+UD-Q4_K_XL file. There the reference's GPU runs barely part (teacher-forced: flash attention off 0.000085, prompt
+batches of 8 0.000093), and Torch is further off: 0.00039, its greedy token the reference's at 156 of 160 positions
+and a near-tie at the other 4. Torch takes a Q4_K product's input in blocks of 256 values, as the reference's CPU
+path does, and its GPU path in blocks of 32; yet the reference's two paths differ from each other as much as Torch
+differs from either. Measured on 2026-12-21, the CPU path with every layer on the CPU (`--device none -ngl 0`),
+teacher-forced on the GPU run's tokens:
+
+| Pair | Five prompts (160 positions) | 4,222-token prompt (32 positions) |
+| --- | ---: | ---: |
+| Reference, CPU vs GPU | 0.00040 | 0.00198 |
+| Torch vs the reference's GPU path | 0.00039 | 0.00131 |
+| Torch vs the reference's CPU path | 0.00049 | 0.00203 |
+
+So this file's thresholds are twice the reference's CPU-vs-GPU spread: 0.00080 on the five and 0.00133 on the six
+prompts (0.00066 over their 192 positions), against the GPU reference. They were set after Torch's numbers were known;
+Torch gives 0.00039 and 0.00054. For scale, Torch on this file against Torch on the Q8_0 file: mean KL 0.0217 over the
+six prompts, the same greedy token at 178 of 192 positions. The 16,226-token prompt is checked on the Q8_0 file only:
+the CPU path takes more than 15 minutes for it, so it has no spread here.
+
+```sh
+python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --ref tests/model/reference-glimmer-ud-q4_k_xl.json --max-mean-kl 0.0008
+```
 
 ### Model parity with images
 

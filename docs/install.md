@@ -116,6 +116,12 @@ environment, both shards and the draft file verified in place (links to the boar
 downloaded and verified, then the draft and smoke steps (the recorded ids, with and without the image). The
 repository's headers gave the pinned sizes and sha256s of its three files, shard 2's `ngram/` path included.
 
+`--quant Glimmer-UD-Q4_K_XL` and `--quant Glimmer-Q8_0` on the same board, 2026-12-20 and 21: the server, models and
+draft steps into an empty prefix (each file verified in place, links to the board's copies; 42 s for the 18.6 GB of
+the UD-Q4_K_XL choice, hashing included), then the smoke step (both files give the recorded ids). The Glimmer-Q8_0
+choice's `torch-server`, with its drafter and the server's default context, answered a chat request. The
+repository's headers gave the pinned sizes and sha256s of the three files.
+
 On a shared board the smoke test can find too little memory when another job has just released the GPU (the engine
 says so in `smoke.log`); `--steps smoke` runs it again. Not verified on a newly flashed board.
 

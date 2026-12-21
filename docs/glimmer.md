@@ -136,6 +136,9 @@ Not supported yet, and why:
 - **Model parity** against a second implementation on the same file
   ([development.md](development.md#model-parity)): on the five reference prompts, Torch's greedy token is the
   reference's at 157 of 160 positions and a near-tie at the other 3, mean KL 0.00017 against a threshold of 0.00026.
+  On the UD-Q4_K_XL file, 156 and 4, mean KL 0.00039 against 0.00080: twice the spread between the reference's own
+  CPU and GPU paths, which differ as much as Torch differs from either. Torch on the UD-Q4_K_XL file against Torch on
+  the Q8_0 file: mean KL 0.0217 over six prompts, the same greedy token at 178 of 192 positions.
 - **The other models** keep their outputs: the gate hashes of Qwen4 UD-Q6_K_XL and Qwen3.8 IQ3_S are unchanged.
 
 ## Measured
@@ -146,7 +149,7 @@ Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (no drafter).
 | --- | ---: | ---: |
 | Decode (the 93-token review prompt, 8 tokens) | 167.2 ms a token, 5.98 tok/s | 88.3 ms, 11.33 tok/s |
 | Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 7.28 s, 445 tok/s | 4.54 s, 712 tok/s |
-| Loading (the tiles are laid out in it) | 10.1 s | 5.3 s |
+| Loading, the file not in the page cache (the tiles are laid out in it) | 10.1 s | 5.4 s |
 
 Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens at `--context 262144`, GPU time a token).
 The products read each weight once a token; at the board's measured 180 GB/s their bytes take the time given after
