@@ -195,71 +195,77 @@ __global__ void bd_attention_join_kernel(const float* part, float* out, int kv_h
     out[(static_cast<int64_t>(t) * kv_heads * 4 + h) * kD + d] = o / l;
 }
 
-constexpr int kTopThreads = 256, kTopSlices = 128;  // a column's slices, each a block's top 16
-constexpr int kTopSlice = 262144 / kTopSlices;      // the most values a slice holds
+constexpr int kTopThreads = 1024;
 
-// kBdTopK rounds over n (value, index) pairs in shared memory, each taking the largest not yet taken (ties: the lower
-// index; a taken pair's index becomes -1), written by thread 0 to vals[r] and ids[r].
-__device__ void top16_rounds(float* v, int32_t* id, int n, float* vals, int32_t* ids) {
-    __shared__ float wv[kTopThreads / kWarp];
-    __shared__ int wi[kTopThreads / kWarp], ws[kTopThreads / kWarp];
-    for (int r = 0; r < kBdTopK; ++r) {
-        float bv = -INFINITY;
-        int bi = INT_MAX, bs = -1;  // the value, its index and its slot
-        for (int e = threadIdx.x; e < n; e += kTopThreads)
-            if (id[e] >= 0 && (v[e] > bv || (v[e] == bv && id[e] < bi)))
-                bv = v[e], bi = id[e], bs = e;
-        const auto meet = [&] {
+__device__ __forceinline__ bool better(float v, int i, float w, int j) {  // the order of the top 16: ties, lower index
+    return v > w || (v == w && i < j);
+}
+
+// A sorted list of the 16 best (value, index) pairs seen, in registers, best first (-infinity and INT_MAX: none).
+struct Best16 {
+    float v[kBdTopK];
+    int i[kBdTopK];
+
+    __device__ void clear() {
+#pragma unroll
+        for (int k = 0; k < kBdTopK; ++k)
+            v[k] = -INFINITY, i[k] = INT_MAX;
+    }
+    __device__ void insert(float cv, int ci) {  // swaps it in where it belongs; the ones after move down one
+        if (!better(cv, ci, v[kBdTopK - 1], i[kBdTopK - 1]))
+            return;
+#pragma unroll
+        for (int k = 0; k < kBdTopK; ++k)
+            if (better(cv, ci, v[k], i[k])) {
+                const float tv = v[k];
+                const int ti = i[k];
+                v[k] = cv, i[k] = ci, cv = tv, ci = ti;
+            }
+    }
+    // kBdTopK rounds over the warp's 32 lists: each the best of their heads, whose list drops it (indices are
+    // unique). Lane 0 writes them to out_v / out_i.
+    __device__ void merge(float* out_v, int* out_i) {
+        for (int r = 0; r < kBdTopK; ++r) {
+            float bv = v[0];
+            int bi = i[0];
             for (int offset = 16; offset > 0; offset >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, offset), os = __shfl_xor_sync(0xffffffffu, bs, offset);
-                if (ov > bv || (ov == bv && oi < bi))
-                    bv = ov, bi = oi, bs = os;
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+                if (better(ov, oi, bv, bi))
+                    bv = ov, bi = oi;
             }
-        };
-        meet();
-        if (threadIdx.x % kWarp == 0)
-            wv[threadIdx.x / kWarp] = bv, wi[threadIdx.x / kWarp] = bi, ws[threadIdx.x / kWarp] = bs;
-        __syncthreads();
-        if (threadIdx.x < kWarp) {
-            const bool have = threadIdx.x < kTopThreads / kWarp;
-            bv = have ? wv[threadIdx.x] : -INFINITY, bi = have ? wi[threadIdx.x] : INT_MAX;
-            bs = have ? ws[threadIdx.x] : -1;
-            meet();
-            if (threadIdx.x == 0) {
-                vals[r] = bv, ids[r] = bi;
-                if (bs >= 0)
-                    id[bs] = -1;
+            if (i[0] == bi && bi != INT_MAX) {
+#pragma unroll
+                for (int k = 0; k + 1 < kBdTopK; ++k)
+                    v[k] = v[k + 1], i[k] = i[k + 1];
+                v[kBdTopK - 1] = -INFINITY, i[kBdTopK - 1] = INT_MAX;
             }
+            if (threadIdx.x % kWarp == 0)
+                out_v[r] = bv, out_i[r] = bi;
         }
-        __syncthreads();
     }
-}
+};
 
-// Block (b, t): the top 16 of column t's slice b (values b * len ..), as (value, index) pairs into cand.
-__global__ void __launch_bounds__(kTopThreads)
-    bd_top16_slice_kernel(const float* x, int n, int len, float* cv, int32_t* ci) {
-    __shared__ float v[kTopSlice];
-    __shared__ int32_t id[kTopSlice];
-    const int b = blockIdx.x, t = blockIdx.y, from = b * len, count = max(0, min(n, from + len) - from);
-    for (int e = threadIdx.x; e < count; e += kTopThreads)
-        v[e] = x[static_cast<int64_t>(t) * n + from + e], id[e] = from + e;
+// One block per column: each thread keeps the 16 best of its values (every kTopThreads-th), each warp merges its
+// lanes' lists, then warp 0 the 32 warps' lists.
+__global__ void __launch_bounds__(kTopThreads) bd_top16_kernel(const float* x, int n, int32_t* ids, float* vals) {
+    static_assert(kTopThreads == kWarp * kWarp, "warp 0 merges one list a warp");
+    __shared__ float wv[kWarp][kBdTopK];
+    __shared__ int wi[kWarp][kBdTopK];
+    const int t = blockIdx.x, warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
+    x += static_cast<int64_t>(t) * n;
+    Best16 b;
+    b.clear();
+    for (int e = threadIdx.x; e < n; e += kTopThreads)
+        b.insert(x[e], e);
+    b.merge(wv[warp], wi[warp]);
     __syncthreads();
-    const int64_t at = (static_cast<int64_t>(t) * kTopSlices + b) * kBdTopK;
-    top16_rounds(v, id, count, cv + at, ci + at);
-}
-
-// One block per column: the top 16 of its slices' candidates.
-__global__ void __launch_bounds__(kTopThreads)
-    bd_top16_join_kernel(const float* cv, const int32_t* ci, int32_t* ids, float* vals) {
-    constexpr int kCands = kTopSlices * kBdTopK;
-    __shared__ float v[kCands];
-    __shared__ int32_t id[kCands];
-    const int t = blockIdx.x;
-    for (int e = threadIdx.x; e < kCands; e += kTopThreads)
-        v[e] = cv[t * kCands + e], id[e] = ci[t * kCands + e];
-    __syncthreads();
-    top16_rounds(v, id, kCands, vals + t * kBdTopK, ids + t * kBdTopK);
+    if (warp == 0) {
+#pragma unroll
+        for (int k = 0; k < kBdTopK; ++k)
+            b.v[k] = wv[lane][k], b.i[k] = wi[lane][k];
+        b.merge(vals + t * kBdTopK, ids + t * kBdTopK);
+    }
 }
 
 // Value r of Q8_0 row `id` of 256 values (8 blocks of a F16 scale and 32 int8, 272 bytes a row).
@@ -328,18 +334,10 @@ void bd_attention(const float* q, const float* kb, const float* vb, const uint16
     bd_attention_join_kernel<<<dim3(rows, heads), kD, 0, stream>>>(scratch, out, kv_heads);
 }
 
-int64_t bd_top16_scratch_floats(int columns) {
-    return int64_t{2} * columns * kTopSlices * kBdTopK;
-}
-
-void bd_top16(const float* x, int n, int columns, int32_t* ids, float* vals, float* scratch, cudaStream_t stream) {
-    if (n < 1 || n > kTopSlices * kTopSlice || columns < 1)
-        throw Error("bd_top16 takes 1 to 262,144 values a column.");
-    float* const cv = scratch;
-    int32_t* const ci = reinterpret_cast<int32_t*>(scratch + int64_t{columns} * kTopSlices * kBdTopK);
-    bd_top16_slice_kernel<<<dim3(kTopSlices, columns), kTopThreads, 0, stream>>>(
-        x, n, (n + kTopSlices - 1) / kTopSlices, cv, ci);
-    bd_top16_join_kernel<<<columns, kTopThreads, 0, stream>>>(cv, ci, ids, vals);
+void bd_top16(const float* x, int n, int columns, int32_t* ids, float* vals, cudaStream_t stream) {
+    if (n < kBdTopK || columns < 1)
+        throw Error("bd_top16 takes at least 16 values a column.");
+    bd_top16_kernel<<<columns, kTopThreads, 0, stream>>>(x, n, ids, vals);
 }
 
 void bd_lattice(const int32_t* ids, const float* vals, const float* gate, int32_t anchor, const uint8_t* P,

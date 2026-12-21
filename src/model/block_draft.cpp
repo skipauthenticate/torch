@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <utility>
 
 #include "core/cuda_check.h"
 #include "core/error.h"
@@ -16,8 +17,8 @@
 #include "gguf/gguf.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/gemv/gemv.h"
-#include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#include "kernels/window/window.h"
 
 namespace torch::model {
 namespace {
@@ -44,6 +45,12 @@ struct Tensor {
 
 const float* f32(const Tensor& t) {
     return reinterpret_cast<const float*>(t.data);
+}
+
+// The target's head as the drafter reads it: in the window kernels' tiles (Q8_0, or Q4_K on the model's INT4 grid) when
+// the model tiled it, else in a format gemm_q8 multiplies.
+bool head_fits(const Matrix& m) {
+    return m.tiles ? m.type == Type::Q8_0 || m.type == Type::Q4_K : kernels::gemm_q8_supports(m.type);
 }
 
 struct BdLayer {
@@ -110,11 +117,13 @@ struct BlockDraft::Impl {
     std::vector<BdLayer> layers;
     uint8_t* device = nullptr;
     uint16_t *k_ring = nullptr, *v_ring = nullptr;  // [kLayers][kWindow][kKvHeads x kHeadDim] F16
-    float *x, *u, *v, *coef, *q, *kb, *vb, *att, *o, *g, *up, *mo, *ctx, *ctxn, *kraw, *vraw, *hn, *logits, *vals,
-        *gate, *lattice, *scratch;
+    float *x, *u, *v, *coef, *q, *kb, *vb, *att, *o, *mo, *ctx, *ctxn, *kraw, *vraw, *hn, *logits, *vals, *gate,
+        *lattice, *scratch;
     int32_t* ids;
     BlockQ8* q8;
     void* q8c;    // the products' Q8Columns
+    void* hq;     // the FFN's h as the down product's Q8Columns
+    void* xb;     // the head's input as Q8Blocks, for a tiled Q4_K head
     float* host;  // pinned: the block's embedding rows in, the lattice and candidates out
     std::vector<float> mask_row;
 
@@ -126,7 +135,7 @@ struct BlockDraft::Impl {
         FF = static_cast<int>(meta(file, "dflash.feed_forward_length"));
         mask_id = static_cast<int>(meta(file, "tokenizer.ggml.mask_token_id"));
         if (static_cast<int>(meta(file, "dflash.embedding_length")) != E || head.cols != E || embd.rows != n_vocab ||
-            mask_id >= n_vocab || !kernels::gemm_q8_supports(head.type) || taps_of(file).size() != kTaps)
+            mask_id >= n_vocab || !head_fits(head) || taps_of(file).size() != kTaps)
             throw Error("The block drafter does not fit this model: it was made for Muse Glimmer 1.5.");
 
         void* h = nullptr;
@@ -175,6 +184,7 @@ struct BlockDraft::Impl {
                 throw Error("The block drafter's layer " + std::to_string(l) + " has unexpected shapes.");
             layers.push_back(L);
         }
+        tile_products();
 
         // Device buffers: the rings, a block's activations, then a commit pass's.
         TORCH_CUDA_CHECK(cudaMalloc(&h, device_bytes(E, FF, n_vocab)));
@@ -196,14 +206,15 @@ struct BlockDraft::Impl {
         q = floats(size_t{kBlock} * kHeads * kHeadDim);
         kb = floats(size_t{kBlock} * kKvHeads * kHeadDim), vb = floats(size_t{kBlock} * kKvHeads * kHeadDim);
         kraw = floats(size_t{kCommit} * kKvHeads * kHeadDim), vraw = floats(size_t{kCommit} * kKvHeads * kHeadDim);
-        g = floats(size_t{kBlock} * static_cast<size_t>(FF)), up = floats(size_t{kBlock} * static_cast<size_t>(FF));
         logits = floats(size_t{kDrafts} * static_cast<size_t>(n_vocab));
         vals = floats(size_t{kDrafts} * kTop), gate = floats(size_t{kDrafts} * kRank);
         lattice = floats(size_t{kDrafts} * kTop * kTop);
         ids = reinterpret_cast<int32_t*>(take(sizeof(int32_t) * kDrafts * kTop));
-        scratch = floats(static_cast<size_t>(scratch_floats()));
+        scratch = floats(static_cast<size_t>(kernels::bd_attention_scratch_floats(kKvHeads)));
         q8 = reinterpret_cast<BlockQ8*>(take(sizeof(BlockQ8) * size_t{kCommit} * kTaps * static_cast<size_t>(E) / 32));
         q8c = take(kernels::q8_columns_bytes(kTaps * E / 32, kCommit));
+        hq = take(kernels::q8_columns_bytes(FF / 32, kBlock));
+        xb = take(kernels::q8_blocks_bytes(E / 32, kDrafts));
         if (static_cast<uint64_t>(d - device) > device_bytes(E, FF, n_vocab))
             throw Error("The block drafter's device layout outgrew its plan.");
         TORCH_CUDA_CHECK(cudaMemsetAsync(k_ring, 0, 2 * aligned(ring * sizeof(uint16_t)), stream));
@@ -231,24 +242,19 @@ struct BlockDraft::Impl {
 
     // The device buffers Impl lays out (an upper bound: every buffer rounded up to 256 bytes).
     static uint64_t device_bytes(int E, int FF, int n_vocab) {
-        const uint64_t e = static_cast<uint64_t>(E), ff = static_cast<uint64_t>(FF),
-                       nv = static_cast<uint64_t>(n_vocab);
+        const uint64_t e = static_cast<uint64_t>(E), nv = static_cast<uint64_t>(n_vocab);
         uint64_t n = 2 * aligned(sizeof(uint16_t) * kLayers * BlockDraft::kWindow * kKvHeads * kHeadDim);
         n += 7 * aligned(sizeof(float) * kBlock * e) + 2 * aligned(sizeof(float) * kCommit * e);
         n += aligned(sizeof(float) * kBlock * kConv * e / kernels::kBdGroupSize);
         n += aligned(sizeof(float) * kBlock * kHeads * kHeadDim) +
              2 * aligned(sizeof(float) * kBlock * kKvHeads * kHeadDim);
-        n += 2 * aligned(sizeof(float) * kCommit * kKvHeads * kHeadDim) + 2 * aligned(sizeof(float) * kBlock * ff);
+        n += 2 * aligned(sizeof(float) * kCommit * kKvHeads * kHeadDim);
         n += aligned(sizeof(float) * kDrafts * nv) + aligned(sizeof(float) * kDrafts * kTop);
         n += aligned(sizeof(float) * kDrafts * kRank) + aligned(sizeof(float) * kDrafts * kTop * kTop);
         n += aligned(sizeof(int32_t) * kDrafts * kTop) + aligned(sizeof(BlockQ8) * kCommit * kTaps * e / 32);
         n += aligned(kernels::q8_columns_bytes(static_cast<int>(kTaps * e / 32), kCommit));
-        return n + aligned(sizeof(float) * static_cast<uint64_t>(scratch_floats()));
-    }
-
-    // The attention's and the top 16's scratch, used one after the other.
-    static int64_t scratch_floats() {
-        return std::max(kernels::bd_attention_scratch_floats(kKvHeads), kernels::bd_top16_scratch_floats(kDrafts));
+        n += aligned(kernels::q8_columns_bytes(FF / 32, kBlock)) + aligned(kernels::q8_blocks_bytes(E / 32, kDrafts));
+        return n + aligned(sizeof(float) * static_cast<uint64_t>(kernels::bd_attention_scratch_floats(kKvHeads)));
     }
 
     void embed(int32_t id, float* out) const {
@@ -259,12 +265,61 @@ struct BlockDraft::Impl {
     uint16_t* ring_k(int l) const { return k_ring + size_t(l) * BlockDraft::kWindow * kKvHeads * kHeadDim; }
     uint16_t* ring_v(int l) const { return v_ring + size_t(l) * BlockDraft::kWindow * kKvHeads * kHeadDim; }
 
-    // y = W x for `columns` (1 to kCommit) columns of x, column after column, on the tensor cores.
-    void product(const Tensor& w, const float* in, int columns, float* y) {
-        kernels::quantize_q8(in, int64_t{w.cols} * columns, q8, stream);
-        const kernels::Q8Columns xc = kernels::q8_columns_at(q8c, w.cols / 32, columns);
+    // The drafter's Q8_0 product matrices, re-laid in place into the window kernels' tiles, once.
+    void tile_products() {
+        std::vector<Tensor*> list = {&fc, &sel_hidden};
+        for (BdLayer& L : layers)
+            list.insert(list.end(), {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down, &L.attn_proj, &L.ffn_proj});
+        for (const Tensor* t : list)
+            if (!kernels::window_q8_fits(t->rows, t->cols))
+                throw Error("The block drafter's matrices do not fit the window kernels' tiles.");
+        void* scratch_tiles = nullptr;
+        TORCH_CUDA_CHECK(cudaMalloc(&scratch_tiles, kernels::kTileScratchBytes));
+        for (Tensor* t : list)
+            kernels::tile_q8_0(const_cast<uint8_t*>(t->data), t->rows, t->cols, static_cast<uint8_t*>(scratch_tiles),
+                               kernels::kTileScratchBytes, stream);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaFree(scratch_tiles));
+    }
+
+    // x (n values a column, `columns` columns) quantized to Q8 as the window kernels read it, in q8c.
+    kernels::Q8Columns q8_columns(const float* in, int n, int columns) {
+        kernels::quantize_q8(in, int64_t{n} * columns, q8, stream);
+        const kernels::Q8Columns xc = kernels::q8_columns_at(q8c, n / 32, columns);
         kernels::q8_to_columns(q8, xc, stream);
-        kernels::gemm_q8(w.type, w.data, w.rows, w.cols, xc, y, stream);
+        return xc;
+    }
+
+    // y = W x for tiled matrices that read the same x (at most 4), in launches of up to kWindowMaxColumns columns.
+    void products(const kernels::Q8Columns& xc, std::initializer_list<std::pair<const Tensor*, float*>> list) {
+        for (int g = 0; g < xc.columns; g += kernels::kWindowMaxColumns) {
+            kernels::WindowPart parts[kernels::kWindowMaxParts];
+            int count = 0;
+            for (const auto& [w, y] : list)
+                parts[count++] = {w->data, w->rows, y + int64_t{g} * w->rows};
+            kernels::Q8Columns at = xc;  // columns g ..
+            at.q += size_t{32} * static_cast<size_t>(g), at.d += g, at.sum += g;
+            at.columns = std::min(kernels::kWindowMaxColumns, xc.columns - g);
+            kernels::window_q8(parts, count, xc.units * 32, at, stream);
+        }
+    }
+
+    void product(const Tensor& w, const float* in, int columns, float* y) {
+        products(q8_columns(in, w.cols, columns), {{&w, y}});
+    }
+
+    // The target's head for rows 1 .. 15: on the window kernel of its tiles when the model tiled it, else gemm_q8.
+    void head_product(const float* in, float* y) {
+        const kernels::WindowPart part{head.data, head.rows, y};
+        if (head.tiles && head.type == Type::Q4_K) {
+            const kernels::Q8Blocks xq = kernels::q8_blocks_at(xb, E / 32, kDrafts);
+            kernels::quantize_q8_blocks(in, nullptr, E, kDrafts, xq, stream);
+            kernels::window_q4(&part, 1, E, xq, stream);
+        } else if (head.tiles) {
+            kernels::window_q8(&part, 1, E, q8_columns(in, E, kDrafts), stream);
+        } else {
+            kernels::gemm_q8(head.type, head.data, head.rows, head.cols, q8_columns(in, E, kDrafts), y, stream);
+        }
     }
 
     void commit(const float* taps, int pos0, int n) {
@@ -272,10 +327,10 @@ struct BlockDraft::Impl {
             const int c = std::min(kCommit, n - g0);
             product(fc, taps + size_t(g0) * kTaps * static_cast<size_t>(E), c, ctx);
             kernels::rms_norm(ctx, E, f32(enc_norm), 0, nullptr, 0, ctxn, E, E, c, kEps, stream);
+            const kernels::Q8Columns xc = q8_columns(ctxn, E, c);
             for (int l = 0; l < kLayers; ++l) {
                 const BdLayer& L = layers[static_cast<size_t>(l)];
-                product(L.k, ctxn, c, kraw);
-                product(L.v, ctxn, c, vraw);
+                products(xc, {{&L.k, kraw}, {&L.v, vraw}});
                 kernels::bd_store_context(kraw, vraw, f32(L.k_norm), ring_k(l), ring_v(l), kKvHeads, c, pos0 + g0,
                                           BlockDraft::kWindow, kEps, kTheta, stream);
             }
@@ -298,9 +353,7 @@ struct BlockDraft::Impl {
         for (int l = 0; l < kLayers; ++l) {
             const BdLayer& L = layers[static_cast<size_t>(l)];
             prepare(L.attn_norm, L.attn_proj, L.attn_base);
-            product(L.q, v, kBlock, q);
-            product(L.k, v, kBlock, kb);
-            product(L.v, v, kBlock, vb);
+            products(q8_columns(v, E, kBlock), {{&L.q, q}, {&L.k, kb}, {&L.v, vb}});
             kernels::bd_norm_rope(q, f32(L.q_norm), kHeads, kBlock, position, kEps, kTheta, stream);
             kernels::bd_norm_rope(kb, f32(L.k_norm), kKvHeads, kBlock, position, kEps, kTheta, stream);
             kernels::bd_attention(q, kb, vb, ring_k(l), ring_v(l), att, kHeads, kKvHeads, kBlock, position,
@@ -308,16 +361,15 @@ struct BlockDraft::Impl {
             product(L.o, att, kBlock, o);
             kernels::bd_conv(o, coef, f32(L.attn_base), 1, x, true, E, kBlock, stream);
             prepare(L.ffn_norm, L.ffn_proj, L.ffn_base);
-            product(L.gate, v, kBlock, g);
-            product(L.up, v, kBlock, up);
-            kernels::swiglu(g, up, g, int64_t{kBlock} * FF, stream);
-            product(L.down, g, kBlock, mo);
+            const kernels::Q8Columns h = kernels::q8_columns_at(hq, FF / 32, kBlock);  // silu(gate v) * (up v)
+            kernels::window_swiglu_q8(L.gate.data, L.up.data, FF, E, q8_columns(v, E, kBlock), h, stream);
+            products(h, {{&L.down, mo}});
             kernels::bd_conv(mo, coef, f32(L.ffn_base), 1, x, true, E, kBlock, stream);
         }
         // Rows 1 .. 15: the final norm, the head's candidates, the selector's gate and its lattice.
         kernels::rms_norm(x + E, E, f32(out_norm), 0, nullptr, 0, hn, E, E, kDrafts, kEps, stream);
-        product(Tensor{head.type, head.rows, head.cols, head.data}, hn, kDrafts, logits);
-        kernels::bd_top16(logits, n_vocab, kDrafts, ids, vals, scratch, stream);
+        head_product(hn, logits);
+        kernels::bd_top16(logits, n_vocab, kDrafts, ids, vals, stream);
         product(sel_hidden, hn, kDrafts, gate);
         kernels::bd_lattice(ids, vals, gate, anchor, sel_pred.data, sel_succ.data, lattice, kDrafts, stream);
         float* h_score = host;

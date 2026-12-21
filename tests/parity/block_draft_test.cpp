@@ -174,15 +174,14 @@ void check_attention(int pos0, float q_scale) {
 void check_top16() {
     const int n = 202048, columns = 3;
     auto x = test::random_floats(size_t{n} * columns, -10, 10, 15);
-    for (int c = 0; c < columns; ++c) {  // ties: the lower index first
+    for (int c = 0; c < columns; ++c) {  // ties (in one thread's values, one warp's, two warps'): the lower index first
         float* col = x.data() + size_t(c) * n;
-        col[n - 1] = col[7] = col[1000] = 11.0f;
+        col[n - 1] = col[7] = col[8] = col[1000] = col[1031] = 11.0f;
         col[50] = col[n - 2] = 10.5f;
     }
-    DeviceBuffer<float> dx(x), vals(size_t{columns} * kernels::kBdTopK),
-        scratch(static_cast<size_t>(kernels::bd_top16_scratch_floats(columns)));
+    DeviceBuffer<float> dx(x), vals(size_t{columns} * kernels::kBdTopK);
     DeviceBuffer<int32_t> ids(size_t{columns} * kernels::kBdTopK);
-    kernels::bd_top16(dx.get(), n, columns, ids.get(), vals.get(), scratch.get(), nullptr);
+    kernels::bd_top16(dx.get(), n, columns, ids.get(), vals.get(), nullptr);
     const auto gi = ids.download();
     const auto gv = vals.download();
     bool same = true;
