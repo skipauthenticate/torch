@@ -69,7 +69,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
   IQ3_S) take the prompt kernels that Q6_K experts take: one for the down rows of 512 values, in which every lane holds
   one unit of a row, and one launch for gate, up and SwiGLU. On review-1 (4,107 tokens) the experts take 1,080 ms
   instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s instead of 876,
-  and 1,034 instead of 911 with `--fast-prefill` (0.8.20's release gate). The outputs are the same, bit for bit.
+  and 1,032 instead of 911 with `--fast-prefill` (the release gates of 0.9.0 and 0.8.20). The outputs are the same, bit for bit.
 - Faster verify windows on Qwen4-35B-A3B. Q8_0 matrices whose rows hold a multiple of 1,024 values (Qwen4's 2,048
   and 4,096) use one kernel at every window of 2 to 8 tokens: the eight-column kernel, run in only the blocks that
   stay resident, each looping over the rows. It replaces a kernel of two rows a warp that slowed at 3, 4, 7 and 8

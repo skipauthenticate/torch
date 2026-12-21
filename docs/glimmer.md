@@ -97,7 +97,7 @@ slot). With the Q8_0 file it fits beside a context of 196,608 tokens (the server
   two repetitive texts) 5.43 tokens a window, 41.4 tok/s against 11.1 without drafts, sampled (temperature 1, top-p
   0.95, top-k 64) 4.83 and 36.4 tok/s. The Q8_0 file on two of them, 128 tokens: 5.82 tokens a window, 26.5 tok/s
   against 5.9 without drafts. Chains of the lattice's greedy walk gave 2.87 tokens a window and 23.0 tok/s on review-1.
-  The README's nine prompts, measured its way (medians): code review 34.0 tok/s, prose 28.8, repetition 37.9. Asked
+  The README's nine prompts, measured its way (medians): code review 34.0 tok/s, prose 28.9, repetition 37.9. Asked
   to repeat a passage, the model reasons first (100 to over 250 tokens here), so in 256 tokens only part of an answer
   is the copied passage: the three repetition answers ran at 52.8, 37.9 and 26.1 tok/s.
 

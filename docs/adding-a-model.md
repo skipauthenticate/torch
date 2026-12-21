@@ -326,6 +326,6 @@ Acceptance: the row's numbers are the speed table's output for that release, and
 
 Glimmer: `bench/speed/make_tokens.py` with its tokenizer and chat template wrote the nine prompts (3,235 to 4,151
 tokens, reasoning effort low; the token files are not committed). With the block drafter (`--draft
-dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --spec 15`) on UD-Q4_K_XL: code review 34.0, prose 28.8, repetition 37.9 and
+dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --spec 15`) on UD-Q4_K_XL: code review 34.0, prose 28.9, repetition 37.9 and
 prompts 727 tok/s (medians, 2026-12-21). Asked to repeat a passage, the model reasons first, so in 256 tokens only
 part of a repetition answer is the copy. Its files have no BF16 products, so the `--fast-prefill` column is empty.
