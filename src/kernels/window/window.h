@@ -134,6 +134,18 @@ void window_attention(const float* q, const float* gate, const uint16_t* k_cache
                       const int32_t* pages, const int32_t* pos, const uint64_t* anc, int columns, int window,
                       int max_ctx, float* scratch, float* out, const Q8Columns& out_q8, cudaStream_t stream);
 
+// window_attention for a prompt chunk: `columns` consecutive tokens of one sequence (any count), column t at position
+// pos[0] + t (device memory) seeing cache positions lo .. pos[0] + t, its own K and V rows already in the cache. Each
+// column's out (and out_q8, as window_attention's) are bitwise what window_attention gives it in any window, in one
+// launch with no scratch.
+void chunk_attention(const float* q, const float* gate, const uint16_t* k_cache, const uint16_t* v_cache,
+                     const int32_t* pages, const int32_t* pos, int columns, int window, float* out,
+                     const Q8Columns& out_q8, cudaStream_t stream);
+// Chunks of at least this many columns take chunk_attention. Its blocks (8 columns by KV head) then fill the Orin's 16
+// SMs at least twice; a narrower chunk at a long context leaves SMs idle, where window_attention splits the keys (65
+// columns at position 30,000, full attention: 3.17 ms against 2.55).
+constexpr int kChunkAttentionColumns = 128;
+
 // pos and anc for window_attention (host arrays of `columns`) from a tree of candidates: parent[0] = -1 (the root, at
 // position p), parent[c] an earlier column (a chain: c - 1). Throws Error for any other parent.
 void window_tree(const int32_t* parent, int columns, int p, int32_t* pos, uint64_t* anc);

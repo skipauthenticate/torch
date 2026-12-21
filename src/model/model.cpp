@@ -2238,6 +2238,12 @@ struct Model::Impl {
                 kernels::qk_norm_rope_store_128(c.q + f * HD, L.q_norm, c.k + f * KV, L.k_norm, c.v + f * KV,
                                                 st.k_cache[l], st.v_cache[l], H, HKV, L.sliding, c.pos + f,
                                                 cfg.rope_base, cfg.eps, seg.width, stream, st.pages);
+                if (seg.width >= kernels::kChunkAttentionColumns) {  // a prompt chunk: one launch, the windows' bits
+                    kernels::chunk_attention(c.q + f * HD, gate + f * HD, st.k_cache[l], st.v_cache[l], st.pages,
+                                             c.pos + f, seg.width, window, c.attn + f * HD,
+                                             o8.q ? column_slice(o8, f, seg.width) : o8, stream);
+                    continue;
+                }
                 groups(
                     seg.width,
                     [&](int at, int n) {  // each group a chain (column t sees the group's columns up to t), or a tree

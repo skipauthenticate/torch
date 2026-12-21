@@ -42,18 +42,21 @@ file and are not built.
   `torch run --window` for the model).
 - **Prompts.** Chunks of up to 4,096 tokens. A tiled product takes the whole chunk in one launch (`chunk_q4`,
   `chunk_q8`, and for the FFN's gate and up with SwiGLU `chunk_swiglu_q8`: output tiles of 128 rows by 128 columns,
-  each output summed in the window kernels' order), so a chunk's result is bitwise the windows'.
+  each output summed in the window kernels' order). A chunk of 128 or more columns takes its attention in one launch
+  too (`chunk_attention`: blocks of 8 columns by KV head stage each 128 positions of the cache once for all 8); a
+  narrower one keeps `window_attention`, which splits the keys over the SMs. Either way a chunk's result is bitwise the
+  windows'.
 - **Products** (`kernels/window`). At load every Q8_0 matrix, and every Q4_K matrix whose super-blocks each keep one
   scale and one min, is re-laid in place into tiles for the int8 tensor cores. The window kernels multiply a tiled
   matrix by 1 to 64 columns, each output summed in one fixed order (`window.h` states it), so no width changes a bit.
   A Q8_0 matrix takes its input in blocks of 32 values, a Q4_K one in blocks of 256, each block with one scale. The
   FFN's SwiGLU runs inside the gate and up launch (Q8_0) or inside the quantization of the down product's input (Q4_K).
   Any other matrix keeps the engine's other kernels.
-- **Attention** (`window_attention`, the same order for windows and chunks): on the F16 tensor cores, the cache in
-  128-position chunks folded in ascending order within 2,048-position super-chunks, then the super-chunks the same
-  way, and the gate at the end. Queries and the softmax weights are rounded to F16 and the exponentials use the GPU's
-  `ex2.approx`, as a flash attention kernel computes them; `window.h` gives the order. It also writes its output as
-  the Q8_0 output product's input.
+- **Attention** (`window_attention`, and `chunk_attention` for a prompt chunk, both in one order): on the F16 tensor
+  cores, the cache in 128-position chunks folded in ascending order within 2,048-position super-chunks, then the
+  super-chunks the same way, and the gate at the end. Queries and the softmax weights are rounded to F16 and the
+  exponentials use the GPU's `ex2.approx`, as a flash attention kernel computes them; `window.h` gives the order. It
+  also writes its output as the Q8_0 output product's input.
 - **KV cache.** Both kinds of block keep F16 K and V rows for every position, 53,248 bytes a token over the 52 blocks;
   the sliding blocks read only their last 2,048 rows. So rewinds, sessions, saved prefixes and paged KV work as for the
   other models.

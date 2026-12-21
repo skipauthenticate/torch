@@ -14,9 +14,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   one scale and one min, re-laid at load for the int8 tensor cores and multiplied by 1 to 64 columns, or by a whole
   prompt chunk in one launch (`chunk_q4`, `chunk_q8`: on a 3,235-token chunk's products 47.5 TOPS for UD-Q4_K_XL and
   26.1 for Q8_0, against 33.8 and 14.9 in slices of 64 columns); attention for 128-dimension heads over the whole
-  context or a window on the F16 tensor cores. Also the query and key norms with the rotation and the K/V store in one
-  launch, a block's closing norm with the residual add and the next norm in one launch, and the logit softcap. See
-  [docs/glimmer.md](docs/glimmer.md).
+  context or a window on the F16 tensor cores, a prompt chunk's in one launch (`chunk_attention`: 3,235 columns from
+  position 0 in 6.40 ms with full attention and 5.85 ms with a window, against 8.84 and 8.35). Also the query and key
+  norms with the rotation and the K/V store in one launch, a block's closing norm with the residual add and the next
+  norm in one launch, and the logit softcap. See [docs/glimmer.md](docs/glimmer.md).
 - `scripts/install.sh --quant Glimmer-UD-Q4_K_XL` (or `Glimmer-Q8_0`) installs Muse Glimmer 1.5's file and its block
   drafter from `unsloth/Muse-Glimmer-1.5-30B-GGUF` at a pinned revision, sha256-checked
   ([docs/model-files.md](docs/model-files.md#muse-glimmer-15-30b)).

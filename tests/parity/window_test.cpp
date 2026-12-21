@@ -4,7 +4,8 @@
 // q8_to_columns; window_q4 the same way on uniform Q4_K re-laid in place, quantize_q8_blocks bitwise its CPU form,
 // tile_q4_k refusing a non-uniform matrix untouched; and window_attention within 3e-2 of an F64 softmax, every column
 // bitwise the same in windows of 1 to 64 columns, a tree's columns bitwise their branches replayed as chains, paged
-// bitwise unpaged, its Q8 output bitwise quantize_q8 and q8_to_columns of its F32 one, which is the same without it.
+// bitwise unpaged, its Q8 output bitwise quantize_q8 and q8_to_columns of its F32 one, which is the same without it;
+// chunk_attention bitwise window_attention in windows of 64 columns, as a prompt chunk ran before it.
 #include "kernels/window/window.h"
 
 #include <algorithm>
@@ -426,11 +427,11 @@ struct AttentionCase {
     DeviceBuffer<int32_t> pos;
     DeviceBuffer<uint64_t> anc;
     bool q8_same = true;  // every run's out_q8 is bitwise quantize_q8 and q8_to_columns of its out
-    explicit AttentionCase(int rows_)
+    explicit AttentionCase(int rows_, int columns = kernels::kWindowMaxColumns)
         : rows(rows_),
           k(static_cast<size_t>(rows_) * kKv * kDim),
           v(k.size()),
-          q(size_t{kernels::kWindowMaxColumns} * kHeadFloats),
+          q(static_cast<size_t>(columns) * kHeadFloats),
           gate(q.size()),
           dk(k.size()),
           dv(v.size()),
@@ -456,6 +457,20 @@ struct AttentionCase {
     }
     void upload_cache(const std::vector<uint16_t>& kk, const std::vector<uint16_t>& vv) {
         dk.upload(kk), dv.upload(vv);
+    }
+    // chunk_attention of columns 0 .. n - 1 at p0 .. p0 + n - 1
+    std::vector<float> chunk(int p0, int n, int window, const int32_t* pages = nullptr) {
+        pos.upload(std::vector<int32_t>(kernels::kWindowMaxColumns, p0));
+        constexpr int kUnits = kHeadFloats / 32;
+        DeviceBuffer<uint8_t> got_m(kernels::q8_columns_bytes(kUnits, n)), want_m(kernels::q8_columns_bytes(kUnits, n));
+        kernels::chunk_attention(dq.get(), dgate.get(), dk.get(), dv.get(), pages, pos.get(), n, window, out.get(),
+                                 kernels::q8_columns_at(got_m.get(), kUnits, n), nullptr);
+        DeviceBuffer<BlockQ8> blocks(static_cast<size_t>(n) * kUnits);
+        kernels::quantize_q8(out.get(), int64_t{n} * kHeadFloats, blocks.get(), nullptr);
+        kernels::q8_to_columns(blocks.get(), kernels::q8_columns_at(want_m.get(), kUnits, n), nullptr);
+        q8_same = q8_same && same_cells(want_m.download(), got_m.download(), kUnits, n);
+        std::vector<float> all = out.download();
+        return {all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n) * kHeadFloats};
     }
     // A window of parents.size() columns rooted at p (parent[0] = -1, parent[c] < c), q and gate from column `first`.
     std::vector<float> run(const std::vector<int32_t>& parent, int p, int first, int window,
@@ -619,6 +634,45 @@ void check_attention() {
     CHECK(a.q8_same);
 }
 
+// chunk_attention, column for column, bitwise window_attention in windows of 64 (as prompt chunks ran before it): full
+// and sliding blocks, chunks within one super-chunk and across them, paged, and its Q8 output
+void check_chunk_attention() {
+    constexpr int kRows = 26 * 256, kN = 333, kPages = kRows / 256, kPage = 256 * kKv * kDim;
+    AttentionCase a(kRows, kN);
+    std::vector<int32_t> table(kPages);
+    std::vector<uint16_t> pk(a.k.size()), pv(a.v.size());
+    for (int i = 0; i < kPages; ++i) {  // the pages reversed
+        table[i] = kPages - 1 - i;
+        std::copy_n(a.k.begin() + i * kPage, kPage, pk.begin() + table[i] * kPage);
+        std::copy_n(a.v.begin() + i * kPage, kPage, pv.begin() + table[i] * kPage);
+    }
+    DeviceBuffer<int32_t> dtable(table);
+    int failed = 0;
+    for (const int window : {0, 2048})
+        for (const auto& [p0, n] :
+             {std::pair{0, kN}, std::pair{1900, 300}, std::pair{5000, 65}, std::pair{6000, 200}}) {
+            std::vector<float> want;
+            for (int f = 0; f < n; f += kernels::kWindowMaxColumns) {
+                const std::vector<float> w =
+                    a.run(chain(std::min(kernels::kWindowMaxColumns, n - f)), p0 + f, f, window);
+                want.insert(want.end(), w.begin(), w.end());
+            }
+            const bool same = same_bits(a.chunk(p0, n, window).data(), want.data(), want.size());
+            a.upload_cache(pk, pv);
+            const bool paged = same_bits(a.chunk(p0, n, window, dtable.get()).data(), want.data(), want.size());
+            a.upload_cache(a.k, a.v);
+            if (!same || !paged) {
+                std::printf("  chunk_attention window %d p0 %d, %d columns: %s differs\n", window, p0, n,
+                            same ? "paged" : "unpaged");
+                ++failed;
+            }
+        }
+    std::printf("%-56s %s\n", "chunk_attention = window_attention in windows of 64",
+                failed || !a.q8_same ? "FAIL" : "ok");
+    CHECK(failed == 0);
+    CHECK(a.q8_same);
+}
+
 }  // namespace
 
 int main() {
@@ -637,6 +691,7 @@ int main() {
         check_q4({2048}, 256, 101u);  // more output tiles than SMs: a block takes several
         check_q4_edges(91u);
         check_attention();
+        check_chunk_attention();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
