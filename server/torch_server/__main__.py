@@ -110,8 +110,8 @@ def main(argv=None):
             a.placement = str(placement)
         if a.draft and a.draft_vocab is None:  # the head takes the shipped list's rows, at most 81,920
             vocab = calibration / "draft-vocab.txt"
-            with open(vocab) as f:
-                rows = sum(1 for _ in f)
+            words = vocab.read_text().split()  # ids, then "+" and the head's extra rows (src/model/draft.h)
+            rows = words.index("+") if "+" in words else len(words)
             a.draft_vocab, a.draft_head_rows = str(vocab), a.draft_head_rows or min(81920, rows)
     if a.lend_kv is None:  # lending needs one slot and its own KV rows; a file whose experts all fit has no use for it
         a.lend_kv = bool(calibration and (calibration / "calib-g.txt").is_file() and a.slots == 1 and not a.kv_tokens)

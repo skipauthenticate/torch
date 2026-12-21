@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -185,13 +184,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         std::vector<int32_t> vocab;
         if (o->draft) {
             variants[0].head_rows = o->draft_head_rows;
-            if (o->draft_vocab) {
-                std::ifstream in(o->draft_vocab);
-                if (!in)
-                    throw Error(std::string("Cannot read ") + o->draft_vocab + ".");
-                for (long id; in >> id;)
-                    vocab.push_back(static_cast<int32_t>(id));
-            }
+            if (o->draft_vocab)  // the list's rows, then its extra ones (model::DraftVocab)
+                vocab = model::head_ids(variants, model::read_draft_vocab(o->draft_vocab));
             opt.reserve.push_back(model::Draft::reservation(opt.model, o->draft, variants, opt.context, opt.slots));
             opt.taps = model::Draft::taps(o->draft);
         }

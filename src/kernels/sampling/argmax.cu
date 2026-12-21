@@ -38,8 +38,8 @@ __device__ void block_best(float& v, int& i) {
     }
 }
 
-__global__ void __launch_bounds__(kThreads) stripes(const float* x, int n, ArgmaxResult* scratch) {
-    x += int64_t{blockIdx.y} * n, scratch += blockIdx.y * kArgmaxBlocks;  // the window column
+__global__ void __launch_bounds__(kThreads) stripes(const float* x, int n, int stride, ArgmaxResult* scratch) {
+    x += int64_t{blockIdx.y} * stride, scratch += blockIdx.y * kArgmaxBlocks;  // the window column
     float v = -INFINITY;
     int i = INT32_MAX;
     for (int j = blockIdx.x * kThreads + threadIdx.x; j < n; j += gridDim.x * kThreads) {
@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(kThreads) prob_kernel(const float* x, int n, c
         sum += expf(x[j] - peak);
     sum = block_sum(sum);
     if (threadIdx.x == 0)
-        *prob = 1.0f / sum;
+        *prob = 1.0f / (best->index >= n ? sum + 1.0f : sum);
 }
 
 __global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, const uint32_t* allowed) {
@@ -99,8 +99,9 @@ void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, c
     prob_kernel<<<1, kThreads, 0, stream>>>(x, n, best, prob);
 }
 
-void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cudaStream_t stream, int columns) {
-    stripes<<<dim3(kArgmaxBlocks, columns), kThreads, 0, stream>>>(x, n, scratch);
+void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cudaStream_t stream, int columns,
+            int stride) {
+    stripes<<<dim3(kArgmaxBlocks, columns), kThreads, 0, stream>>>(x, n, stride > 0 ? stride : n, scratch);
     final_pass<<<columns, kThreads, 0, stream>>>(scratch, out);
 }
 

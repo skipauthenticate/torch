@@ -145,6 +145,11 @@ struct Host {
     }
 };
 
+// The head rows a variant's drafts' probability counts (DraftVariant::counted_rows).
+int counted(const DraftVariant& v) {
+    return v.counted_rows > 0 ? v.counted_rows : v.head_rows;
+}
+
 int max_head_rows(const std::vector<DraftVariant>& variants) {
     int rows = 0;
     for (const DraftVariant& v : variants)
@@ -204,6 +209,9 @@ struct Draft::Impl {
           vocab(std::move(ids)) {
         if (variants.empty())
             throw Error("Give at least one draft variant.");
+        for (const DraftVariant& v : variants)
+            if (v.counted_rows < 0 || v.counted_rows > v.head_rows)
+                throw Error("A draft variant counts at most the head rows it scores (and none without head rows).");
         const int rows = max_head_rows(variants);
         if (rows > static_cast<int>(vocab.size()) || rows > cfg.n_vocab)
             throw Error("A draft head of " + std::to_string(rows) +
@@ -521,7 +529,7 @@ struct Draft::Impl {
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
         if (dv.head_rows > 0 && split) {
-            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, counted(dv), b.q8, b.head_input, b.logits,
                                  b.logits + dv.head_rows, b.scratch, b.best, b.prob, 1, stream);
         } else {
             if (dv.head_rows > 0 && planar)
@@ -529,7 +537,7 @@ struct Draft::Impl {
             else
                 matvec(rows, b.mixed, b.logits, true);
             kernels::argmax(b.logits, rows.rows, b.scratch, b.best, stream);
-            kernels::argmax_prob(b.logits, rows.rows, b.best, b.prob, stream);
+            kernels::argmax_prob(b.logits, dv.head_rows > 0 ? counted(dv) : rows.rows, b.best, b.prob, stream);
         }
         TORCH_CUDA_CHECK(
             cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult), cudaMemcpyDeviceToHost, stream));
@@ -774,7 +782,7 @@ struct Draft::Impl {
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject, J);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
         if (dv.head_rows > 0 && split) {
-            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, counted(dv), b.q8, b.head_input, b.logits,
                                  b.logits + static_cast<size_t>(J) * static_cast<size_t>(dv.head_rows), b.scratch,
                                  b.best, b.prob, J, stream);
         } else {
@@ -785,7 +793,8 @@ struct Draft::Impl {
             for (int c = 0; c < J; ++c) {
                 const float* logits = b.logits + static_cast<size_t>(c) * static_cast<size_t>(rows.rows);
                 kernels::argmax(logits, rows.rows, b.scratch, b.best + c, stream);
-                kernels::argmax_prob(logits, rows.rows, b.best + c, b.prob + c, stream);
+                kernels::argmax_prob(logits, dv.head_rows > 0 ? counted(dv) : rows.rows, b.best + c, b.prob + c,
+                                     stream);
             }
         }
         TORCH_CUDA_CHECK(cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult) * static_cast<size_t>(J),

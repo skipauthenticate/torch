@@ -55,8 +55,9 @@ shipped vocabulary. Earlier versions need them given:
 
 - `--prefill 4096` reads the prompt in chunks. Without it the prompt goes one token at a time (about 45 tok/s instead
   of 1,000), and the long copy checks are off: repetition runs at about a third of the speed.
-- `--draft-variants stream:40960 --draft-vocab VOCAB` gives the draft head the 40,960 rows of the shipped list. Without
-  it every draft step reads the full 540 MB head, and code review and prose are about a fifth slower.
+- `--draft-variants stream:40960 --draft-vocab VOCAB` gives the draft head the 40,960 rows of the shipped list, and the
+  extra rows it lists after them. Without it every draft step reads the full 540 MB head, and code review and prose
+  are about a fifth slower.
 - One process with a warm-up: a fresh process per prompt is 2-5% slower.
 
 The power mode matters too. TideBreaker34 ran `bench/speed_table.py` with Torch 0.8.16 in both modes on another

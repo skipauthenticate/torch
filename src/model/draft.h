@@ -46,9 +46,25 @@ class BlockDraft;
 struct DraftVariant {
     bool pooled_hnorm = false;  // one RMS over all hc x n_embd values, instead of one per stream
     int head_rows = 0;          // the first head_rows ids of the draft vocabulary; 0: the full head
+    // The drafts' probability counts the first counted_rows head rows (0: all head_rows) and the drafted row: rows
+    // past them can win a draft, but leave the probability of every other draft as a head without them gives it.
+    int counted_rows = 0;
 };
 
-// A drafted token and the draft layer's softmax probability for it (over the rows its variant scores).
+// A draft vocabulary file (calibration/<model>/draft-vocab.txt): one token id a line, most frequent first, then
+// optionally the line "+" and extra ids, one a line. A variant with head rows scores the first head_rows ids, then the
+// extra ones, and counts the first head_rows only (counted_rows): an extra row can win a draft, and the probability of
+// every other draft is the one a head without the extra rows gives.
+struct DraftVocab {
+    std::vector<int32_t> ids, extra;
+};
+// Throws Error when the file cannot be read or holds any other line (a sign, a second "+", a blank line).
+DraftVocab read_draft_vocab(const std::filesystem::path& path);
+// The head's ids for `variants` (Draft's vocab argument): with extra ids, each variant with head rows gets them on top
+// and counts its own; those variants must then share one head_rows. Throws Error otherwise.
+std::vector<int32_t> head_ids(std::vector<DraftVariant>& variants, const DraftVocab& vocab);
+
+// A drafted token and the draft layer's softmax probability for it (over the rows its variant counts).
 struct Drafted {
     int32_t token;
     float prob;

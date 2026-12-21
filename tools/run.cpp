@@ -169,16 +169,6 @@ int parse_count(const char* text, const char* option, int lo) {
     return static_cast<int>(v);
 }
 
-std::vector<int32_t> read_vocab(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    if (!in)
-        throw Error("Cannot read " + path.string() + ".");
-    std::vector<int32_t> ids;
-    for (long id; in >> id;)
-        ids.push_back(static_cast<int32_t>(id));
-    return ids;
-}
-
 // The calibration shipped for a pinned model file, by the name of its shard 1, in the source tree next to this
 // binary's build folder or where scripts/install.sh puts it; empty for any other file. The same map as CALIBRATIONS
 // in server/torch_server/__main__.py: keep them in step.
@@ -226,8 +216,10 @@ std::vector<model::DraftVariant> parse_variants(std::string_view list) {
 }
 
 std::string variant_name(const model::DraftVariant& v) {
+    const int extra = v.counted_rows > 0 ? v.head_rows - v.counted_rows : 0;  // rows the probability does not count
     return std::string(v.pooled_hnorm ? "pooled" : "stream") + ":" +
-           (v.head_rows ? std::to_string(v.head_rows) : std::string("full"));
+           (v.head_rows ? std::to_string(v.head_rows - extra) : std::string("full")) +
+           (extra ? "+" + std::to_string(extra) : std::string());
 }
 
 // Acceptance of one draft variant over the generated positions whose drafts all have a true token to compare with.
@@ -326,7 +318,8 @@ int run(int argc, char** argv) {
     bool windows_chosen = false, variants_given = false;
     std::filesystem::path draft_path, report_path;
     std::vector<model::DraftVariant> variants{{}};
-    std::vector<int32_t> vocab;
+    model::DraftVocab vocab;
+    std::filesystem::path vocab_path;
     std::filesystem::path vision_path;
     std::vector<Rgb> images;
     int vision_max_tokens = 0;
@@ -470,7 +463,8 @@ int run(int argc, char** argv) {
                 variants = parse_variants(value());
                 variants_given = true;
             } else if (arg == "--draft-vocab") {
-                vocab = read_vocab(value());
+                vocab_path = value();
+                vocab = model::read_draft_vocab(vocab_path);
             } else if (arg == "--acceptance-report") {
                 report_path = value();
             } else if (arg == "--vision") {
@@ -523,12 +517,11 @@ int run(int argc, char** argv) {
         // speculative runs on a pinned model file draft from the shipped vocabulary.
         if (quiet && options.prefill_columns == 0 && !windows_chosen)
             options.prefill_columns = model::kMaxPrefillColumns;
-        if (spec > 0 && !variants_given && vocab.empty())
+        if (spec > 0 && !variants_given && vocab.ids.empty())
             if (const std::filesystem::path dir = shipped_calibration(options.model); !dir.empty()) {
-                vocab = read_vocab(dir / "draft-vocab.txt");
-                variants[0].head_rows = static_cast<int>(std::min<size_t>(vocab.size(), 81920));  // as the server
-                std::printf("draft head: %s from %s\n", variant_name(variants[0]).c_str(),
-                            (dir / "draft-vocab.txt").c_str());
+                vocab_path = dir / "draft-vocab.txt";
+                vocab = model::read_draft_vocab(vocab_path);
+                variants[0].head_rows = static_cast<int>(std::min<size_t>(vocab.ids.size(), 81920));  // as the server
             }
         if (check_kv && (!drafting || variants.size() != 1))
             throw Error("--check-draft-kv needs one draft variant.");
@@ -538,6 +531,9 @@ int run(int argc, char** argv) {
             throw Error("--then cannot be combined with --route-counts or --acceptance-report.");
         turns.insert(turns.begin(), prompt);
         // with --check-draft-kv, a second copy of the variant takes the fresh pass
+        const std::vector<int32_t> head = model::head_ids(variants, vocab);  // the list's rows, then its extra ones
+        if (!vocab_path.empty() && drafting)
+            std::printf("draft head: %s from %s\n", variant_name(variants[0]).c_str(), vocab_path.c_str());
         const std::vector<model::DraftVariant> draft_variants =
             check_kv ? std::vector{variants[0], variants[0]} : variants;
         if (drafting)
@@ -559,7 +555,7 @@ int run(int argc, char** argv) {
         const CancelOnInterrupt interrupts(m);
         std::unique_ptr<model::Draft> draft;
         if (drafting)
-            draft = std::make_unique<model::Draft>(m, draft_path, draft_variants, vocab, options.context);
+            draft = std::make_unique<model::Draft>(m, draft_path, draft_variants, head, options.context);
         std::unique_ptr<model::Vision> vision;
         if (!vision_path.empty())
             vision = std::make_unique<model::Vision>(vision_path, m.config().n_embd, vision_max_tokens, m.stream());

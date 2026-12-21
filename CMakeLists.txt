@@ -61,6 +61,7 @@ add_library(torch_core STATIC
   src/gguf/gguf.cpp
   src/gguf/tokenizer_export.cpp
   src/model/config.cpp
+  src/model/draft_vocab.cpp
   src/model/window_policy.cpp
   src/runtime/direct_io.cpp
   src/runtime/hedged_reads.cpp
