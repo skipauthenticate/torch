@@ -27,9 +27,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   `name`, and calls in the history their `id`, which its template needs to name each result's function.
 - Speculative decoding for Muse Glimmer 1.5 with its DFlash-2 drafter file (`torch run --draft FILE --spec D`, D up to
   15, and the server's `--draft`; one slot): the model copies the residual entering five of its blocks
-  (`Options::taps`), and the drafter proposes 15 tokens a pass from them. Greedy output is unchanged; on the review
-  speed prompt, 4.18 tokens a window at 15 drafts and 3.81 at 7 (11.69 tok/s, against 5.71 without). See
-  [docs/glimmer.md](docs/glimmer.md).
+  (`Options::taps`), and the drafter proposes a lattice of tokens a pass from them; each window verifies a tree of its
+  31 likeliest drafts in one checked chunk and keeps the path the model's own predictions accept. The output is
+  unchanged, greedy and sampled; on the UD-Q4_K_XL file and review-1 of the speed prompts, 4.18 tokens a window and
+  31.9 tok/s. See [docs/glimmer.md](docs/glimmer.md).
 
 ### Changed
 

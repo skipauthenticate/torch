@@ -65,23 +65,34 @@ file and are not built.
 
 ## Speculative decoding: the block drafter
 
-The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes the 15
-tokens after a window's last one in one pass; every window verifies them, so the output is the same with or without
-it. `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one slot).
+The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes
+candidates for the 15 tokens after a window's last one in one pass; every window verifies them, so the output is the
+same with or without it. `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one
+slot).
 
 - **Context.** For every position the model keeps, the residual entering blocks 2, 14, 26, 38 and 50 (`Options::taps`,
   copied by the windows and by the last 2,048 positions of each prompt chunk) is fused into one row, whose keys and
   values the drafter's 5 layers keep for their last 2,048 positions (`src/model/block_draft.cpp`).
 - **A draft.** A block of 16 rows, the window's next token and 15 mask tokens, through 5 layers: attention over that
   context and every row of the block, a SwiGLU MLP, each wrapped in a two-tap convolution along the block. The model's
-  own output head scores rows 1 to 15, and a rank-256 selector joins each row's 16 best tokens into a lattice; the
-  drafts are its greedy walk. Kernels: `src/kernels/block_draft/`, checked against double references in
-  tests/parity/block_draft_test.cpp.
-- **Measured** (Orin, review-1 of the speed prompts, 256 tokens, greedy; the generated tokens equal those without
-  drafts): without drafts 5.71 tok/s; `--spec 15 --spec-policy fixed` 4.18 tokens a window, 7.07 tok/s (589 ms a
-  window: verifying 16 columns 538 ms, drafting 55 ms); `--spec 7 --spec-policy fixed` 3.81 tokens a window, 11.69
-  tok/s (323 ms: 272 and 55). A window of 16 columns costs twice one of 8 on today's window products, and a draft pass
-  runs its 16 columns through the prompt-chunk products: both are next.
+  own output head scores rows 1 to 15, and a rank-256 selector joins each row's 16 best tokens into a lattice (a score
+  for each token given each token of the row before). Kernels: `src/kernels/block_draft/`, checked against double
+  references in tests/parity/block_draft_test.cpp.
+- **A tree of drafts.** A window verifies the lattice's 31 drafts of highest path probability (its scores at
+  temperature 1.4), at most D deep, each under the draft before it on its path (`BlockDraft::Lattice::tree`). Its 32
+  columns go through the model as one checked prompt chunk: column c sits at the position of its depth, attends to the
+  context and to the columns on its own path (`kernels::window_tree`), and its key and value rows go to cache row p + c,
+  so each column's prediction is bitwise that of plain decoding of its path (a sampled one drawn at its own position).
+  From the window's last token, each step keeps the child equal to its parent's prediction (none after a predicted end
+  of sequence); the kept path's key and value rows, and its tapped residuals, then move to consecutive positions
+  (`kv_keep_path`). With penalties a window is a chain of at most 7 drafts, since a penalty counts one window's
+  columns.
+- **Measured** (Orin, 2026-12-21, the UD-Q4_K_XL file, `--spec 15`, 256 tokens; the generated tokens equal those
+  without drafts, greedy and sampled): review-1 of the speed prompts 4.18 tokens a window, 31.9 tok/s (a window takes
+  129.5 ms: verifying its 32 columns 104.2 ms, drafting 27.3 ms); six prompts of our own (two code reviews, two essays,
+  two repetitive texts) 5.43 tokens a window, 41.4 tok/s against 11.1 without drafts, sampled (temperature 1, top-p
+  0.95, top-k 64) 4.83 and 36.4 tok/s. The Q8_0 file on two of them, 128 tokens: 5.82 tokens a window, 26.5 tok/s
+  against 5.9 without drafts. Chains of the lattice's greedy walk gave 2.87 tokens a window and 23.0 tok/s on review-1.
 
 ## Tokenizer and chat
 
@@ -126,7 +137,7 @@ Not supported yet, and why:
 
 ## Measured
 
-Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (Glimmer has no draft layer in Torch).
+Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (no drafter).
 
 | | Q8_0 | UD-Q4_K_XL |
 | --- | ---: | ---: |
