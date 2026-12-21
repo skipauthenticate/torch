@@ -99,6 +99,9 @@ if(TORCH_CUDA)
     src/kernels/sampling/bounded_argmax.cu
     src/model/draft.cpp
     src/kernels/sampling/sample.cu
+    src/kernels/window/window.cu
+    src/kernels/window/window_attention.cu
+    src/kernels/window/window_q4.cu
     src/model/model.cpp
     src/model/vision.cpp
     src/model/weights.cpp

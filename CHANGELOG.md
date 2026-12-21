@@ -7,12 +7,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Muse Glimmer 1.5 30B (`muse-glimmer`, its Q8_0 file), text only, in `torch run`, the C API and the server: a dense
-  forward pass beside the hybrid models' (its 39 sliding-window blocks and 13 full-attention blocks, the attention
-  gate, the norms after each block, the head's softcap), windows of 1 to 8 columns and prompt chunks, each bitwise the
-  one-column result. New kernels: attention for 128-dimension heads over the whole context or a window, a block's
-  closing norm with the residual add and the next norm in one launch, and the logit softcap. See
-  [docs/glimmer.md](docs/glimmer.md).
+- Muse Glimmer 1.5 30B (`muse-glimmer`, its Q8_0 and UD-Q4_K_XL files), text only, in `torch run`, the C API and the
+  server: a dense forward pass beside the hybrid models' (its 39 sliding-window blocks and 13 full-attention blocks,
+  the attention gate, the norms after each block, the head's softcap), windows of 1 to 8 columns and prompt chunks in
+  slices of 64 columns, each bitwise the one-column result. New kernels (`kernels/window`): Q8_0 matrices, and Q4_K
+  ones whose super-blocks keep one scale and one min, re-laid at load for the int8 tensor cores and multiplied by 1 to
+  64 columns; attention for 128-dimension heads over the whole context or a window on the F16 tensor cores. Also the
+  query and key norms with the rotation and the K/V store in one launch, a block's closing norm with the residual add
+  and the next norm in one launch, and the logit softcap. See [docs/glimmer.md](docs/glimmer.md).
 - `torch inspect --export-tokenizer` writes the `inkling2` tokenizer (Muse Glimmer's).
 - The server reads Muse Glimmer's messages: reasoning, content and tool calls by recipient, its `reasoning_effort`
   levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and

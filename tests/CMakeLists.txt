@@ -63,7 +63,7 @@ target_compile_options(torch_engine_stub PRIVATE -Wall -Wextra $<$<BOOL:${TORCH_
 # GPU kernels against their CPU references (synthetic data; the Orin only).
 if(TORCH_CUDA)
   foreach(name gemv gemm norm hc expand deltanet attention attention128 moe ple argmax bounded_argmax gate sample indexer
-               vision)
+               vision window)
     add_executable(${name}_test parity/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE torch_engine)
     add_test(NAME ${name} COMMAND ${name}_test)

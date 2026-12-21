@@ -1,14 +1,18 @@
 # Muse Glimmer 1.5
 
-Torch runs Muse Glimmer 1.5 30B (`muse-glimmer` in GGUF) from its Q8_0 file, text only: `torch run`, the C API and
-the server. This page says how the engine fits a dense model with two kinds of attention block, what was checked, and
+Torch runs Muse Glimmer 1.5 30B (`muse-glimmer` in GGUF) from its Q8_0 and UD-Q4_K_XL files, text only: `torch run`,
+the C API and the server. This page says how the engine fits a dense model with two kinds of attention block, what was checked, and
 what was measured. [architecture.md](architecture.md) describes the engine around it.
 
-## The file
+## The files
 
-`Muse-Glimmer-1.5-30B-Q8_0.gguf`: one file of 29,612,982,336 bytes, GGUF version 3, 731 tensors (418 Q8_0, 313 F32),
-37 metadata keys, tensor data from byte 13,137,984. Weights 29.6 GB, of which the output head 1.43 GB and the token
-embedding 1.43 GB (the CPU reads one row of it per token).
+- `Muse-Glimmer-1.5-30B-Q8_0.gguf`: one file of 29,612,982,336 bytes, GGUF version 3, 731 tensors (418 Q8_0, 313
+  F32), 37 metadata keys, tensor data from byte 13,137,984. Weights 29.6 GB, of which the output head 1.43 GB and the
+  token embedding 1.43 GB (the CPU reads one row of it per token).
+- `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`: one file of 15,686,273,120 bytes, GGUF version 3, 731 tensors (418 Q4_K,
+  313 F32), 35 metadata keys, tensor data from byte 13,123,680. Weights 15.7 GB, of which the output head and the
+  token embedding 0.76 GB each. Every Q4_K super-block of its matrices keeps one scale and one min for all 8 of its
+  sub-blocks, which the engine checks at load.
 
 ## The model
 
@@ -32,19 +36,30 @@ the layers is shared: slots, CUDA graphs per window width, prompt chunks, sampli
 checks, the C API and the server. The expert store, the PLE reader and expert lending have nothing to do for a dense
 file and are not built.
 
-- **Windows.** 1 to 8 columns run as the engine's window graphs. Each column's result is bitwise the one-column result
-  (tests/parity/attention128_test.cpp for the new kernels, `torch run --window` for the model).
-- **Prompts.** Chunks of up to 4,096 tokens. Their products take the tensor cores (gemm_q8, bitwise the window
-  products); attention runs as windows of 8 columns, so a chunk's result is bitwise the windows'.
+- **Windows.** 1 to 8 columns run as the engine's window graphs; a wider window (a copy check) runs as a prompt
+  chunk. Each column's result is bitwise the one-column result (`tests/parity/window_test.cpp` for the kernels,
+  `torch run --window` for the model).
+- **Prompts.** Chunks of up to 4,096 tokens, run in slices of 64 columns on the windows' kernels, so a chunk's result
+  is bitwise the windows'.
+- **Products** (`kernels/window`). At load every Q8_0 matrix, and every Q4_K matrix whose super-blocks each keep one
+  scale and one min, is re-laid in place into tiles for the int8 tensor cores. The window kernels multiply a tiled
+  matrix by 1 to 64 columns, each output summed in one fixed order (`window.h` states it), so no width changes a bit.
+  A Q8_0 matrix takes its input in blocks of 32 values, a Q4_K one in blocks of 256, each block with one scale. The
+  FFN's SwiGLU runs inside the gate and up launch (Q8_0) or inside the quantization of the down product's input (Q4_K).
+  Any other matrix keeps the engine's other kernels.
+- **Attention** (`window_attention`, the same order for windows and chunks): on the F16 tensor cores, the cache in
+  128-position chunks folded in ascending order within 2,048-position super-chunks, then the super-chunks the same
+  way, and the gate at the end. Queries and the softmax weights are rounded to F16 and the exponentials use the GPU's
+  `ex2.approx`, as a flash attention kernel computes them; `window.h` gives the order. It also writes its output as
+  the Q8_0 output product's input.
 - **KV cache.** Both kinds of block keep F16 K and V rows for every position, 53,248 bytes a token over the 52 blocks;
   the sliding blocks read only their last 2,048 rows. So rewinds, sessions, saved prefixes and paged KV work as for the
   other models.
-- **New kernels.** `kernels/attention/attention128.cu`: the query and key norms, the rotation and the F16 store in one
-  launch, and attention over the whole context or the window, split over 128-row chunks of the cache, with the gate
-  applied as the chunks merge. Every value there has one order of operations whatever the window, stated in the file.
-  `add_rms_norm` (kernels/norm): the norm after a block, the residual add and the next block's norm in one launch.
-  `logit_softcap` (kernels/sampling). `gemv_q8` runs a window whose activations do not fit shared memory (rows of
-  19,968 values, the FFN's down projection) as launches of as many columns as fit, each column still bitwise its own.
+- **New kernels.** `kernels/window` (the products and the attention above). `kernels/attention/attention128.cu`: the
+  query and key norms, the rotation and the F16 store in one launch. `add_rms_norm` (kernels/norm): the norm after a
+  block, the residual add and the next block's norm in one launch. `logit_softcap` (kernels/sampling). `gemv_q8` runs
+  a window whose activations do not fit shared memory (rows of 19,968 values: the FFN's down projection in a format
+  the window kernels do not take) as launches of as many columns as fit, each column still bitwise its own.
 
 ## Tokenizer and chat
 
@@ -81,43 +96,41 @@ Not supported yet, and why:
 
 - **Windows and chunks.** On the 93-token review prompt, `--window` 1, 5 and 8 write the same logits for every
   position, byte for byte, and prompt chunks of 9, 16 and 4,096 tokens the same last 8 rows. On a 4,222-token prompt,
-  chunks of 4,096 and windows of 8 write the same last 16 rows.
+  chunks of 4,096 and windows of 8 write the same last 16 rows. On the UD-Q4_K_XL file, `--window` 1 and 8 write the
+  same logits and chunks of 4,096 the same last 8 rows.
 - **Model parity** against a second implementation on the same file
   ([development.md](development.md#model-parity)): on the five reference prompts, Torch's greedy token is the
-  reference's at 156 of 160 positions and a near-tie at the other 4, mean KL 0.00020 against a threshold of 0.00026.
-- **The other models** keep their outputs: the gate hashes of Qwen4 UD-Q6_K_XL and Qwen3.8 IQ3_S are unchanged, and
-  so are Qwen4's speculative race ids.
+  reference's at 157 of 160 positions and a near-tie at the other 3, mean KL 0.00017 against a threshold of 0.00026.
+- **The other models** keep their outputs: the gate hashes of Qwen4 UD-Q6_K_XL and Qwen3.8 IQ3_S are unchanged.
 
 ## Measured
 
-Jetson AGX Orin 64 GB, 2026-12-20, the Q8_0 file, one token at a time (Glimmer has no draft layer in Torch).
+Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (Glimmer has no draft layer in Torch).
 
-The README's way (`bench/speed_table.py`'s prompts made with Glimmer's tokenizer and template: a warm-up, then the
-nine prompts of 3,235 to 4,151 tokens, 256 greedy tokens each, `--context 262144 --prefill 4096`):
+| | Q8_0 | UD-Q4_K_XL |
+| --- | ---: | ---: |
+| Decode (the 93-token review prompt, 8 tokens) | 167.2 ms a token, 5.98 tok/s | 88.3 ms, 11.33 tok/s |
+| Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 11.96 s, 271 tok/s | 5.91 s, 548 tok/s |
+| Loading (the tiles are laid out in it) | 10.1 s | 5.3 s |
 
-| Decode, review | Decode, prose | Decode, repetition | Prompt |
-| ---: | ---: | ---: | ---: |
-| 5.70 tok/s | 5.70 tok/s | 5.70 tok/s | 97 tok/s |
+Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens at `--context 262144`, GPU time a token).
+The products read each weight once a token; at the board's measured 180 GB/s their bytes take the time given after
+them:
 
-Loading takes 10.8 s: 27.57 GiB of weights, and the KV cache 53,248 bytes a token (13.0 GiB at 262,144 tokens).
-
-Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens, GPU time per token). The products read
-each weight once a token; at the board's measured 180 GB/s their bytes take the time in the last column:
-
-| Stage | ms | Share | Bytes read | At 180 GB/s |
+| Stage | Q8_0 ms | Bytes, at 180 GB/s | UD-Q4_K_XL ms | Bytes, at 180 GB/s |
 | --- | ---: | ---: | ---: | ---: |
-| FFN gate and up | 84.26 | 47.6% | 14.69 GB | 81.6 ms |
-| FFN down | 47.94 | 27.1% | 7.34 GB | 40.8 ms |
-| Attention products (q, k, v, gate, output) | 28.48 | 16.1% | 4.71 GB | 26.2 ms |
-| Head (norm, products, softcap) | 8.61 | 4.9% | 1.43 GB | 7.9 ms |
-| Norms | 4.18 | 2.4% | | |
-| Attention | 3.25 | 1.8% | | |
-| Copies | 0.36 | 0.2% | | |
-| Total | 177.1 | | 28.17 GB | 156.5 ms |
+| FFN gate and up | 85.01 | 14.69 GB, 81.6 ms | 43.64 | 7.24 GB, 40.2 ms |
+| FFN down | 44.13 | 7.34 GB, 40.8 ms | 24.34 | 3.62 GB, 20.1 ms |
+| Attention products (q, k, v, gate, output) | 29.25 | 4.71 GB, 26.2 ms | 16.05 | 2.32 GB, 12.9 ms |
+| Head (norm, products, softcap) | 8.04 | 1.43 GB, 7.9 ms | 4.07 | 0.70 GB, 3.9 ms |
+| Norms | 4.21 | | 4.27 | |
+| Attention | 2.12 | | 2.10 | |
+| Copies | 0.38 | | 0.29 | |
+| Total | 173.17 | 28.17 GB, 156.5 ms | 94.80 | 13.88 GB, 77.1 ms |
 
-With `--context 8192` instead of 262,144 the same token takes 177.0 ms (attention 2.98 ms): the attention grid sized
-for the whole context costs 0.27 ms.
+The UD-Q4_K_XL file's tiles take 2,144 bytes for 16 rows of 256 weights. The stage timer waits after each stage;
+without it a token takes the 167.2 and 88.3 ms above.
 
-A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk): 32.55 s of GPU time, 27.37 s (84%) in the
-products on the tensor cores, 4.13 s (13%) in attention as windows of 8 columns, 1.05 s in the rest. The products do
-50.3 GFLOP a token, so they run at 5.9 TOPS.
+A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk, GPU time): with the Q8_0 file 11.87 s, of
+which 10.92 s in the products (14.9 TOPS at 50.3 GFLOP a token), 0.51 s in attention and 0.44 s in the rest; with the
+UD-Q4_K_XL file 5.83 s, of which 4.81 s in the products (33.8 TOPS), 0.49 s in attention and 0.52 s in the rest.

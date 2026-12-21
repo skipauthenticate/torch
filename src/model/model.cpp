@@ -38,6 +38,7 @@
 #include "kernels/sampling/argmax.h"
 #include "kernels/sampling/bounded_argmax.h"
 #include "kernels/sampling/sample.h"
+#include "kernels/window/window.h"
 #include "model/weights.h"
 #include "runtime/direct_io.h"
 #include "runtime/expert_store.h"
@@ -206,6 +207,9 @@ struct Buffers {
     // and its routed experts: the routes' buckets, each slot's input re-laid, the gate and up products (the gate's
     // becomes h), h quantized and re-laid, and the device table of the experts' matrices ([3][n_expert]).
     uint8_t* q8_columns = nullptr;
+    // A dense model's block input (mixed) as Q8 columns, which its tiled products read (Matrix::tiles); q8_columns then
+    // holds the second product's input (the attention output, or h), for windows too.
+    uint8_t* q8_mixed = nullptr;
     uint8_t *route_buckets = nullptr, *q8_routes = nullptr, *q8_h_routes = nullptr;
     float *gate_routes = nullptr, *up_routes = nullptr;
     const uint8_t** expert_table = nullptr;
@@ -237,6 +241,7 @@ struct Buffers {
         out = d.cols<float>(E), embd = d.cols<float>(E), ple_embd = d.cols<float>(E), ple_x = d.cols<float>(HCD);
         q8 = d.cols<BlockQ8>(E / 32), q8_x = d.cols<BlockQ8>(std::max(V, HD) / 32), q8_wide = d.cols<BlockQ8>(HCD / 32);
         q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, chunk));
+        q8_mixed = c.dense() ? d.take<uint8_t>(kernels::q8_columns_bytes(c.n_embd / 32, chunk)) : nullptr;
         logits = d.take<float>(static_cast<size_t>(c.n_vocab));  // the head runs for the chunk's last column only
         argmax = d.take<kernels::ArgmaxResult>(1),
         argmax_scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
@@ -315,8 +320,10 @@ struct Buffers {
             idx_q = d.cols<float>(kernels::kIndexHeads * kernels::kIndexDim);
         }
         if (c.dense()) {
-            attn_scratch = d.take<float>(
-                static_cast<size_t>(kernels::attention_128_scratch_floats(c.n_head, context, kMaxColumns)));
+            attn_scratch = d.take<float>(static_cast<size_t>(
+                kernels::window_attention_scratch_floats(context, c.sliding_window, kernels::kWindowMaxColumns)));
+            q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, kMaxColumns));  // one each for the whole window
+            q8_mixed = d.take<uint8_t>(kernels::q8_columns_bytes(c.n_embd / 32, kMaxColumns));
         } else if (sparse) {
             idx_scores = d.take<float>(static_cast<size_t>(kernels::index_score_floats(context, kMaxColumns)));
             cells.blocks = d.take<int32_t>(kMaxColumns * kernels::kIndexTopBlocks);
@@ -522,6 +529,8 @@ struct Model::Impl {
     int initial_columns = 0;             // ordinary prompt positions or the distinct text tokens
     std::future<double> chunk_ple_read;  // the chunk's PLE rows into chunk_ple (ms), joined by ple_rows_in
     int32_t* chunk_pos = nullptr;        // [chunk_cap]
+    // A dense model's window_attention ancestors for a chain of kWindowMaxColumns columns (device).
+    uint64_t* chain = nullptr;
     // Options::taps: [tap_cap][tap_layers.size()][n_embd] F32 on the GPU, the copied residuals (Model::taps).
     std::vector<int> tap_layers;
     float* tap_rows = nullptr;
@@ -976,6 +985,15 @@ struct Model::Impl {
         }
 
         weights = std::make_unique<Weights>(cfg, file, direct, pool);
+        if (cfg.dense()) {
+            tile_products();
+            uint64_t bits[kernels::kWindowMaxColumns];  // a chain: column t sees columns 0 .. t
+            for (int t = 0; t < kernels::kWindowMaxColumns; ++t)
+                bits[t] = (uint64_t{2} << t) - 1;
+            TORCH_CUDA_CHECK(cudaMalloc(&d, sizeof bits));
+            chain = static_cast<uint64_t*>(d);
+            TORCH_CUDA_CHECK(cudaMemcpy(chain, bits, sizeof bits, cudaMemcpyHostToDevice));
+        }
         if (!cfg.dense()) {  // a dense model's weights are all in the arena, and it has no PLE table
             store = std::make_unique<runtime::ExpertStore>(cfg, weights->layers, direct, placement.resident);
             ple = std::make_unique<runtime::PleRows>(cfg, file, direct,
@@ -1313,6 +1331,8 @@ struct Model::Impl {
             cudaFree(chunk_device);
         if (tap_rows)
             cudaFree(tap_rows);
+        if (chain)
+            cudaFree(chain);
         if (chunk_host)
             cudaFreeHost(chunk_host);
         if (kept)
@@ -1410,6 +1430,53 @@ struct Model::Impl {
         }
     }
 
+    // A dense model's Q8_0 product matrices, and its Q4_K ones whose super-blocks are uniform (one scale and one min:
+    // the model's own INT4 grid), re-laid in place into tensor-core tiles, once (kernels/window), which its windows and
+    // chunks then multiply with the window kernels. Other matrices keep gemv_q8 and gemm_q8. token_embd stays as read:
+    // the CPU reads its rows.
+    void tile_products() {
+        void* scratch = nullptr;
+        TORCH_CUDA_CHECK(cudaMalloc(&scratch, kernels::kTileScratchBytes));
+        auto tile = [&](Matrix& m) {
+            auto* w = const_cast<uint8_t*>(m.data);
+            auto* s = static_cast<uint8_t*>(scratch);
+            if (m.type == Type::Q8_0 && kernels::window_q8_fits(m.rows, m.cols)) {
+                kernels::tile_q8_0(w, m.rows, m.cols, s, kernels::kTileScratchBytes, stream);
+                m.tiles = true;
+            } else if (m.type == Type::Q4_K && kernels::window_q4_fits(m.rows, m.cols)) {
+                m.tiles = kernels::tile_q4_k(w, m.rows, m.cols, s, kernels::kTileScratchBytes, stream);
+            }
+        };
+        for (Layer& L : weights->layers)
+            for (Matrix* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo, &L.ffn_gate, &L.ffn_up, &L.ffn_down})
+                tile(*m);
+        tile(weights->output);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaFree(scratch));
+    }
+
+    // x (n values a column) quantized to Q8 and re-laid as Q8 columns for the window kernels: the block input into
+    // q8_mixed, anything else into q8_columns.
+    kernels::Q8Columns q8_columns_of(const float* x, int n, int columns, bool quantized) {
+        BlockQ8* xq = q8_of(x);
+        if (!quantized)
+            kernels::quantize_q8(x, int64_t{n} * columns, xq, stream);
+        const kernels::Q8Columns xc =
+            kernels::q8_columns_at(x == ops->mixed ? ops->q8_mixed : ops->q8_columns, n / 32, columns);
+        kernels::q8_to_columns(xq, xc, stream);
+        return xc;
+    }
+
+    // Columns g .. g + n - 1 of x: the window kernels take up to kWindowMaxColumns at a time.
+    static kernels::Q8Columns column_slice(kernels::Q8Columns x, int g, int n) {
+        x.q += size_t{32} * static_cast<size_t>(g), x.d += g, x.sum += g, x.columns = n;
+        return x;
+    }
+    static kernels::Q8Blocks column_slice(kernels::Q8Blocks x, int g, int n) {
+        x.q += size_t{32} * static_cast<size_t>(g), x.s += g, x.e += g, x.columns = n;
+        return x;
+    }
+
     // y = m . x: BF16 weights take x as F32, quantized weights take it quantized to Q8 (gemv.h).
     void matvec(const Matrix& m, const float* x, float* y, bool quantized = false, int columns = 1) {
         products(x, {{&m, y}}, quantized, columns);
@@ -1425,12 +1492,14 @@ struct Model::Impl {
     // With `columns`, x and every y are column 0's pointers of a window, laid out column after column (the matrices'
     // multi-column launches read each weight row once for all columns).
     void products(const float* x, std::initializer_list<Product> list, bool quantized = false, int columns = 1,
-                  kernels::Q8Columns xc = {}) {
-        Product bf16[4], q8[4];
+                  kernels::Q8Columns xc = {}, kernels::Q8Blocks xb = {}) {
+        Product bf16[4], q8[4], tiled[4];
         kernels::Q8Part parts[4];
-        int nb = 0, nq = 0, np = 0;
+        int nb = 0, nq = 0, np = 0, nt = 0;
         for (const Product& p : list)
-            (p.m->type == Type::BF16 ? bf16[nb++] : q8[nq++]) = p;
+            (p.m->tiles ? tiled[nt++] : p.m->type == Type::BF16 ? bf16[nb++] : q8[nq++]) = p;
+        if (nt > 0)
+            window_products(x, {tiled, static_cast<size_t>(nt)}, quantized, columns, xc, xb);
         BlockQ8* xq = nq > 0 ? q8_of(x) : nullptr;
         if (nq > 0 && !quantized)
             kernels::quantize_q8(x, int64_t{q8[0].m->cols} * columns, xq, stream);
@@ -1491,6 +1560,43 @@ struct Model::Impl {
                 });
             }
         });
+    }
+
+    // Products of tiled matrices (Matrix::tiles) that read the same x, those of one format in one launch per
+    // kWindowMaxColumns columns: Q8_0 from x as Q8 columns (xc, when given), Q4_K from x in blocks of 256 (xb, when
+    // given). Each format's activations are written in turn into the same buffer.
+    void window_products(const float* x, std::span<const Product> list, bool quantized, int columns,
+                         kernels::Q8Columns xc, kernels::Q8Blocks xb) {
+        const int n = list[0].m->cols;
+        for (const bool q4 : {false, true}) {
+            kernels::WindowPart parts[kernels::kWindowMaxParts];
+            int count = 0;
+            for (const Product& p : list)
+                if ((p.m->type == Type::Q4_K) == q4)
+                    parts[count++] = {p.m->data, p.m->rows, p.y};
+            if (count == 0)
+                continue;
+            if (!q4 && xc.q == nullptr)
+                xc = q8_columns_of(x, n, columns, quantized);
+            if (q4 && xb.q == nullptr) {
+                xb = kernels::q8_blocks_at(x == ops->mixed ? ops->q8_mixed : ops->q8_columns, n / 32, columns);
+                kernels::quantize_q8_blocks(x, nullptr, n, columns, xb, stream);
+            }
+            stage(kDense, [&] {
+                groups(
+                    columns,
+                    [&](int g, int width) {
+                        kernels::WindowPart at[kernels::kWindowMaxParts];
+                        for (int i = 0; i < count; ++i)
+                            at[i] = {parts[i].w, parts[i].rows, parts[i].y + int64_t{g} * parts[i].rows};
+                        if (q4)
+                            kernels::window_q4(at, count, n, column_slice(xb, g, width), stream);
+                        else
+                            kernels::window_q8(at, count, n, column_slice(xc, g, width), stream);
+                    },
+                    kernels::kWindowMaxColumns);
+            });
+        }
     }
 
     // The window kernels take 1 to kMaxColumns columns: a prefill chunk runs them on its columns in groups of that many
@@ -2111,8 +2217,11 @@ struct Model::Impl {
         float* gate = c.q + columns * HD;  // q's buffer holds every column's q, then every column's gate
         products(c.mixed, {{&L.wq, c.q}, {&L.wk, c.k}, {&L.wv, c.v}, {&L.wg, gate}}, false, columns);
         mark(dDense);
-        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
         const int window = L.sliding ? cfg.sliding_window : 0;
+        // a Q8_0-tiled output product reads the attention output as Q8 columns, which the attention writes too
+        const kernels::Q8Columns o8 = L.wo.tiles && L.wo.type == Type::Q8_0
+                                          ? kernels::q8_columns_at(c.q8_columns, static_cast<int>(HD / 32), columns)
+                                          : kernels::Q8Columns{};
         stage(kAttention, [&] {
             for (const Segment& seg : segs) {  // each sequence's caches (a chunk is one segment from column 0)
                 const State& st = seg.slot->st;
@@ -2120,17 +2229,20 @@ struct Model::Impl {
                 kernels::qk_norm_rope_store_128(c.q + f * HD, L.q_norm, c.k + f * KV, L.k_norm, c.v + f * KV,
                                                 st.k_cache[l], st.v_cache[l], H, HKV, L.sliding, c.pos + f,
                                                 cfg.rope_base, cfg.eps, seg.width, stream, st.pages);
-                groups(seg.width, [&](int at, int n) {
-                    const int g = f + at;
-                    kernels::attention_128(c.q + g * HD, gate + g * HD, st.k_cache[l], st.v_cache[l], c.attn + g * HD,
-                                           c.attn_scratch, c.pos + g, H, HKV, scale, window, context, n, stream,
-                                           st.pages);
-                });
+                groups(
+                    seg.width,
+                    [&](int at, int n) {  // each group a chain: column t sees the group's columns up to t
+                        const int g = f + at;
+                        kernels::window_attention(c.q + g * HD, gate + g * HD, st.k_cache[l], st.v_cache[l], st.pages,
+                                                  c.pos + g, chain, n, window, context, c.attn_scratch, c.attn + g * HD,
+                                                  o8.q ? column_slice(o8, g, n) : o8, stream);
+                    },
+                    kernels::kWindowMaxColumns);
             }
         });
         mark(dAttention);
         each_column(columns, [&] { dump("attn", layer_, b.attn, static_cast<int>(HD)); });
-        matvec(L.wo, c.attn, c.out, false, columns);
+        products(c.attn, {{&L.wo, c.out}}, false, columns, o8);
         mark(dDense);
         each_column(columns, [&] { dump("attn_out", layer_, b.out, cfg.n_embd); });
     }
@@ -2139,13 +2251,35 @@ struct Model::Impl {
     void dense_ffn(const Layer& L, int columns) {
         const int E = cfg.n_embd, FF = cfg.n_ff;
         const Buffers& c = *ops;
-        const Matrix &gm = L.ffn_gate, &um = L.ffn_up;
-        // a chunk on the tensor cores, or formats the grouped launch does not take: the products, then SwiGLU
-        if (!kernels::gemv_q8_groups(gm.type) || !kernels::gemv_q8_groups(um.type) ||
-            (prefilling && columns > kMaxColumns && kernels::gemm_q8_can_run(gm.type, E, columns) &&
-             kernels::gemm_q8_can_run(um.type, E, columns))) {
+        const Matrix &gm = L.ffn_gate, &um = L.ffn_up, &dm = L.ffn_down;
+        const auto q8_tiles = [](const Matrix& m) { return m.tiles && m.type == Type::Q8_0; };
+        // Tiled matrices take h straight as the down product's activations: Q8_0 with SwiGLU and h's quantization in
+        // the gate and up products' launch, Q4_K with SwiGLU in h's quantization.
+        kernels::Q8Columns h{};
+        kernels::Q8Blocks h4{};
+        if (q8_tiles(gm) && q8_tiles(um) && q8_tiles(dm)) {
+            const kernels::Q8Columns x = q8_columns_of(c.mixed, E, columns, false);
+            h = kernels::q8_columns_at(c.q8_columns, FF / 32, columns);
+            stage(kDense, [&] {
+                groups(
+                    columns,
+                    [&](int g, int n) {
+                        kernels::window_swiglu_q8(gm.data, um.data, FF, E, column_slice(x, g, n), column_slice(h, g, n),
+                                                  stream);
+                    },
+                    kernels::kWindowMaxColumns);
+            });
+        } else if (gm.tiles || um.tiles || !kernels::gemv_q8_groups(gm.type) || !kernels::gemv_q8_groups(um.type) ||
+                   (prefilling && columns > kMaxColumns && kernels::gemm_q8_can_run(gm.type, E, columns) &&
+                    kernels::gemm_q8_can_run(um.type, E, columns))) {
+            // a chunk on the tensor cores, or formats the grouped launch does not take: the products, then SwiGLU
             products(c.mixed, {{&gm, c.shared_g}, {&um, c.shared_u}}, false, columns);
-            kernels::swiglu(c.shared_g, c.shared_u, c.shared_h, FF * columns, stream);
+            if (dm.tiles && dm.type == Type::Q4_K) {
+                h4 = kernels::q8_blocks_at(c.q8_columns, FF / 32, columns);
+                kernels::quantize_q8_blocks(c.shared_g, c.shared_u, FF, columns, h4, stream);
+            } else {
+                kernels::swiglu(c.shared_g, c.shared_u, c.shared_h, FF * columns, stream);
+            }
         } else {  // SwiGLU in the products' launch
             kernels::quantize_q8(c.mixed, int64_t{E} * columns, c.q8, stream);
             stage(kDense, [&] {
@@ -2157,7 +2291,7 @@ struct Model::Impl {
             });
         }
         mark(dGateUp);
-        matvec(L.ffn_down, c.shared_h, c.out, false, columns);
+        products(c.shared_h, {{&dm, c.out}}, false, columns, h, h4);
         mark(dDown);
         each_column(columns, [&] { dump("ffn_out", layer_, b.out, E); });
     }

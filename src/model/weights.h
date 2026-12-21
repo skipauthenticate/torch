@@ -31,6 +31,9 @@ struct Matrix {
     Type type = Type::F32;
     int rows = 0, cols = 0;
     const uint8_t* data = nullptr;  // device-readable (and host-readable: the arena is mapped)
+    // Re-laid in place at load into tensor-core tiles (kernels/window: a dense model's Q8_0 products, and its Q4_K ones
+    // with uniform super-blocks): only the window kernels can read it.
+    bool tiles = false;
 
     uint64_t row_bytes() const noexcept {
         return torch::row_bytes(*type_info(static_cast<uint32_t>(type)), static_cast<uint64_t>(cols));
