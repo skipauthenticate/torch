@@ -77,9 +77,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   59.4 instead of 82.4 at 7; the output head takes 3,058 us at 4 tokens instead of 3,477. A window's kernel time
   falls 1.07 ms at 4 tokens (3.0%) and 1.32 ms at 7. At 6 tokens the two matrices take 58.5 us instead of 57.3
   (0.05 ms a window) and the head saves 0.11 ms. Every column is still bitwise its one-column product. With the
-  README command, two runs of each build against 0.8.19's, review decodes 77.4 tok/s instead of 76.6, prose 73.6
-  instead of 72.2 and repetition 402.3 instead of 398.2, and four slots together 103.7 instead of 102.3. The tokens
-  are the same.
+  README command, two runs of each build against 0.8.19's, review decodes 77.4 tok/s instead of 76.6 (+1.0%), prose
+  73.6 instead of 72.2 (+2.0%) and repetition 402.3 instead of 398.2 (+1.0%), and four slots together 103.7 instead
+  of 102.3 (+1.4%). The tokens are the same.
 
 ## [0.8.20] - 2026-12-20
 
