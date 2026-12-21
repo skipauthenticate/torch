@@ -34,6 +34,9 @@ __device__ __align__(16) uint64_t g_iq2xs_grid[512];
 // IQ1_M's grid with each of an entry's eight values v (-1, 0, 1) as the nibble v + 1, value t in nibble t: a byte_perm
 // selector into a word of the levels 8v +- 1 (dot_unit<IQ1_M>).
 __device__ __align__(16) uint32_t g_iq1m_grid[2048];
+// IQ3_S grid entries already signed, as g_iq3xxs_signed: for the fused expert launches (decode_iq3s_signed). Last, so
+// the other kernels address their grids as before.
+__device__ __align__(16) uint32_t g_iq3s_signed[512 * 16];
 
 // Bytes of the grid a format's decode reads from shared memory.
 template <Type T>
@@ -179,6 +182,22 @@ __device__ __forceinline__ void load_words(const uint8_t* p, uint32_t (&out)[kWo
 #pragma unroll
     for (int i = 0; i < kWords; ++i) {
         const uint32_t next = i + 1 < kWords || shift != 0 ? w[i + 1] : 0;
+        out[i] = __funnelshift_r(prev, next, shift);
+        prev = next;
+    }
+}
+
+// load_words on a tile staged in shared memory (the fused expert launches): the aligned address is taken from `p`
+// itself, not from an integer, so the compiler keeps shared-memory loads, and the word past the field is read every
+// time (the tiles' buffers have room for it).
+template <int kWords>
+__device__ __forceinline__ void tile_words(const uint8_t* p, uint32_t (&out)[kWords]) {
+    const auto* w = reinterpret_cast<const uint32_t*>(p - (reinterpret_cast<uintptr_t>(p) & 3));
+    const uint32_t shift = (reinterpret_cast<uintptr_t>(p) & 2) * 8;
+    uint32_t prev = w[0];
+#pragma unroll
+    for (int i = 0; i < kWords; ++i) {
+        const uint32_t next = w[i + 1];
         out[i] = __funnelshift_r(prev, next, shift);
         prev = next;
     }
@@ -697,11 +716,15 @@ __device__ __forceinline__ float apply_iq2s(const Unit& w, const Act& a) {
 // 256 elements in 98 bytes: d @0, qs[64] @2, then one u32 per sub-block @66 with four 7-bit sign indices (bits 0-27)
 // and a 4-bit scale (bits 28-31) worth (2s + 1) / 4. Group g is grid entries qs[2g] and qs[2g + 1]; the eighth sign
 // bit makes the number of negative signs even.
+template <bool kTile = false>  // a staged tile (tile_words)
 __device__ __forceinline__ Unit decode_iq3xxs(const uint8_t* row, int u, const uint32_t* grid) {
     const uint8_t* b = row + u / 8 * 98;
     const int s = u % 8;
     uint32_t qs[2];
-    load_words(b + 2 + 8 * s, qs);
+    if constexpr (kTile)
+        tile_words(b + 2 + 8 * s, qs);
+    else
+        load_words(b + 2 + 8 * s, qs);
     const uint32_t aux = load_u32_a2(b + 66 + 4 * s);
     Unit w;
 #pragma unroll
@@ -724,11 +747,15 @@ __device__ __forceinline__ float apply_iq3xxs(const Unit& w, const Act& a) {
 // 256 elements in 110 bytes: d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106. Group g is grid entries
 // qs[2g] and qs[2g + 1], each with a ninth index bit from qh[g / 4], and sign byte signs[g]; each sub-block has a
 // 4-bit scale worth 1 + 2s.
+template <bool kTile = false>  // a staged tile (tile_words)
 __device__ __forceinline__ Unit decode_iq3s(const uint8_t* row, int u, const uint32_t* grid) {
     const uint8_t* b = row + u / 8 * 110;
     const int s = u % 8;
     uint32_t qs[2];
-    load_words(b + 2 + 8 * s, qs);
+    if constexpr (kTile)
+        tile_words(b + 2 + 8 * s, qs);
+    else
+        load_words(b + 2 + 8 * s, qs);
     const uint32_t qh = b[66 + s], signs = load_u32_a2(b + 74 + 4 * s);
     Unit w;
 #pragma unroll
@@ -742,16 +769,40 @@ __device__ __forceinline__ Unit decode_iq3s(const uint8_t* row, int u, const uin
     w.d = f16_to_f32(load_u16(b));
     return w;
 }
+// decode_iq3s<true> with g_iq3s_signed as its grid: each word one load, the signs in its index.
+__device__ __forceinline__ Unit decode_iq3s_signed(const uint8_t* row, int u, const uint32_t* grid) {
+    const uint8_t* b = row + u / 8 * 110;
+    const int s = u % 8;
+    uint32_t qs[2];
+    tile_words(b + 2 + 8 * s, qs);
+    const uint32_t qh = b[66 + s], signs = load_u32_a2(b + 74 + 4 * s);
+    Unit w;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t pair = qs[j / 2] >> 16 * (j % 2);
+        const uint32_t sign = signs >> 8 * j;
+        w.w[2 * j] = static_cast<int>(grid[((pair & 0xff) | (qh << (8 - 2 * j) & 256)) << 4 | (sign & 0xf)]);
+        w.w[2 * j + 1] =
+            static_cast<int>(grid[((pair >> 8 & 0xff) | (qh << (7 - 2 * j) & 256)) << 4 | (sign >> 4 & 0xf)]);
+    }
+    w.s0 = 1 + 2 * (b[106 + s / 2] >> 4 * (s % 2) & 0xf);
+    w.d = f16_to_f32(load_u16(b));
+    return w;
+}
 __device__ __forceinline__ float apply_iq3s(const Unit& w, const Act& a) {
     const int sum = dot4(w, a, 0, 0) + dot4(w, a, 4, 0);
     return w.d * a.d * static_cast<float>(w.s0 * sum);
 }
 
 // IQ2_XXS (as dot_unit): one scale worth (2s + 1) / 8 for the 32 elements.
+template <bool kTile = false>  // a staged tile (tile_words)
 __device__ __forceinline__ Unit decode_iq2xxs(const uint8_t* row, int u, const uint32_t* grid) {
     const uint8_t* b = row + u / 8 * 66;
     uint32_t q[2];
-    load_words(b + 2 + 8 * (u % 8), q);
+    if constexpr (kTile)
+        tile_words(b + 2 + 8 * (u % 8), q);
+    else
+        load_words(b + 2 + 8 * (u % 8), q);
     Unit w;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -771,11 +822,15 @@ __device__ __forceinline__ float apply_iq2xxs(const Unit& w, const Act& a) {
 }
 
 // IQ2_XS (as dot_unit): two scales, one per 16 elements, applied as apply_iq2s does.
+template <bool kTile = false>  // a staged tile (tile_words)
 __device__ __forceinline__ Unit decode_iq2xs(const uint8_t* row, int u, const uint32_t* grid) {
     const uint8_t* b = row + u / 8 * 74;
     const int s = u % 8;
     uint32_t q[2];
-    load_words(b + 2 + 8 * s, q);
+    if constexpr (kTile)
+        tile_words(b + 2 + 8 * s, q);
+    else
+        load_words(b + 2 + 8 * s, q);
     Unit w;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -803,20 +858,20 @@ __device__ __forceinline__ Unit decode_iq1m(const uint8_t* row, int u, const uin
     return w;
 }
 
-template <Type T>
+template <Type T, bool kTile = false>  // kTile: `row` in a tile staged in shared memory
 __device__ __forceinline__ Unit decode_unit(const uint8_t* row, int u, const uint32_t* grid) {
     if constexpr (T == Type::IQ2_S)
         return decode_iq2s(row, u, grid);
     else if constexpr (T == Type::IQ2_XXS)
-        return decode_iq2xxs(row, u, grid);
+        return decode_iq2xxs<kTile>(row, u, grid);
     else if constexpr (T == Type::IQ2_XS)
-        return decode_iq2xs(row, u, grid);
+        return decode_iq2xs<kTile>(row, u, grid);
     else if constexpr (T == Type::IQ1_M)
         return decode_iq1m(row, u, grid);
     else if constexpr (T == Type::IQ3_XXS)
-        return decode_iq3xxs(row, u, grid);
+        return decode_iq3xxs<kTile>(row, u, grid);
     else if constexpr (T == Type::IQ3_S)
-        return decode_iq3s(row, u, grid);
+        return decode_iq3s<kTile>(row, u, grid);
     else
         return decode<T>(row, u, grid);
 }

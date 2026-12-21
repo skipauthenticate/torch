@@ -954,12 +954,14 @@ int main() {
             check_down_window(t, 37, 512);
             check_experts_down_window(t, 37, 512);
         }
-        // a window's experts in two launches: Qwen4-35B-A3B's Q6_K experts and its draft layer's Q8_0 ones, with a
-        // Q8_0 shared expert
+        // a window's experts in two launches: Qwen4-35B-A3B's Q6_K experts, its draft layer's Q8_0 ones and the
+        // GSQ-RCO file's IQ formats, with a Q8_0 shared expert
         check_moe_fused(Type::Q6_K);
         // Every token uses the same eight experts but can assign each a different rank.
         check_moe_fused(Type::Q6_K, 8);
         check_moe_fused(Type::Q8_0);
+        for (Type t : {Type::IQ1_M, Type::IQ2_XXS, Type::IQ2_XS, Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S})
+            check_moe_fused(t);
         check_moe_down(Type::IQ4_NL, Type::IQ4_NL);
         check_moe_down(Type::Q2_0, Type::IQ4_NL);
         check_q6k_planar(2048);

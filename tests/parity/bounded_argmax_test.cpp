@@ -44,12 +44,92 @@ std::vector<uint8_t> random_weights(size_t size) {
     return weights;
 }
 
+// Random Q6_K bytes (every scale sign, every value) with finite, signed super-block scales.
+std::vector<uint8_t> random_q6k(size_t size) {
+    std::vector<uint8_t> weights(size);
+    std::mt19937 rng(611);
+    for (auto& byte : weights)
+        byte = static_cast<uint8_t>(rng());
+    std::uniform_real_distribution<float> scale(-0.002f, 0.002f);
+    for (size_t i = 0; i < size; i += 210) {
+        const uint16_t h = std::bit_cast<uint16_t>(static_cast<__fp16>(scale(rng)));
+        std::memcpy(weights.data() + i + 208, &h, sizeof(h));
+    }
+    return weights;
+}
+
+// The Q6_K index: the same winner and score as gemv_q8 and argmax, and output_logits' scores, at 1 to 8 columns.
+void check_q6k() {
+    constexpr int rows = kernels::kOutputRows, width = kernels::kOutputWidth, bytes = width / 256 * 210;
+    auto w = random_q6k(size_t{rows} * bytes);
+    DeviceBuffer<uint8_t> orig(w), storage(kernels::output_index_bytes(Type::Q6_K));
+    auto* index = reinterpret_cast<kernels::OutputIndex*>(storage.get());
+    DeviceBuffer<float> output(rows * 8), x(width * 8);
+    DeviceBuffer<BlockQ8> q(8 * 64);
+    DeviceBuffer<kernels::ArgmaxResult> tmp(kernels::kArgmaxBlocks * 8), top(8);
+    for (int trial = 0; trial < 4; trial++) {
+        auto a = activations(width * 8, static_cast<uint32_t>(50 + trial));
+        if (trial == 1) {
+            std::fill(a.begin(), a.end(), 0);
+        } else if (trial == 2) {
+            for (int row = 1; row < rows; row++)
+                std::copy_n(w.begin(), bytes, w.begin() + size_t{static_cast<unsigned>(row)} * bytes);
+        } else if (trial == 3) {
+            // Every value's top four bits are 8 (q 32 to 35); the dropped bits of each row's last value decide.
+            std::fill(a.begin(), a.end(), 0);
+            for (int c = 0; c < 8; c++)
+                a[c * width + width - 1] = c % 2 ? -1.0f : 1.0f;
+            for (size_t b = 0; b < w.size(); b += 210) {
+                std::fill_n(w.begin() + b, 128, 0);          // ql: low bits 0
+                std::fill_n(w.begin() + b + 128, 64, 0xaa);  // qh: high bits 2, so q = 32
+                std::fill_n(w.begin() + b + 192, 16, 1);     // scales
+                w[b + 208] = 0, w[b + 209] = 0x3c;           // d = 1
+            }
+            auto last = [&](int row, int value) {  // ql[127]'s high nibble: the low bits of the row's last value
+                w[size_t{static_cast<unsigned>(row + 1)} * bytes - 210 + 127] = static_cast<uint8_t>(value % 16 << 4);
+            };
+            for (int row = 0; row < rows; row++)
+                last(row, 33);
+            for (int row : {31, 33, rows - 2})
+                last(row, 35);
+            for (int row : {32, rows - 1})
+                last(row, 32);
+        }
+        x.upload(a);
+        orig.upload(w);
+        kernels::quantize_q8(x.get(), width * 8, q.get(), nullptr);
+        kernels::index_output(index, Type::Q6_K, orig.get(), nullptr);
+        for (int n = 1; n <= 8; n++) {
+            kernels::gemv_q8(Type::Q6_K, orig.get(), rows, width, q.get(), output.get(), nullptr, n);
+            kernels::argmax(output.get(), rows, tmp.get(), top.get(), nullptr, n);
+            const auto ref = top.download();
+            const auto scores = output.download();
+            TORCH_CUDA_CHECK(cudaMemset(output.get(), 0xff, output.bytes()));
+            TORCH_CUDA_CHECK(cudaMemset(top.get(), 0xff, top.bytes()));
+            kernels::bounded_argmax(index, Type::Q6_K, orig.get(), q.get(), output.get(), tmp.get(), top.get(), n,
+                                    nullptr);
+            const auto got = top.download();
+            TORCH_CUDA_CHECK(cudaMemset(output.get(), 0xff, output.bytes()));
+            kernels::output_logits(index, Type::Q6_K, orig.get(), output.get(), 0, n, nullptr);
+            const auto replay = output.download();
+            CHECK(std::memcmp(replay.data(), scores.data(), sizeof(float) * n * rows) == 0);
+            for (int c = 0; c < n; c++) {
+                CHECK(std::memcmp(&got[c], &ref[c], sizeof(ref[c])) == 0);
+                if (trial == 1 || trial == 2)
+                    CHECK(got[c].index == 0);
+                if (trial == 3)
+                    CHECK(got[c].index == (c % 2 ? 32 : 31));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
     constexpr int rows = kernels::kOutputRows, width = kernels::kOutputWidth, bytes = width / 32 * 34;
     auto w = random_weights(rows * bytes);
-    DeviceBuffer<uint8_t> orig(w), storage(kernels::output_index_bytes());
+    DeviceBuffer<uint8_t> orig(w), storage(kernels::output_index_bytes(Type::Q8_0));
     auto* index = reinterpret_cast<kernels::OutputIndex*>(storage.get());
     DeviceBuffer<float> output(rows * 8), x(width * 8);
     DeviceBuffer<BlockQ8> q(8 * 64);
@@ -82,7 +162,7 @@ int main() try {
         x.upload(a);
         orig.upload(w);
         kernels::quantize_q8(x.get(), width * 8, q.get(), nullptr);
-        kernels::index_output(index, orig.get(), nullptr);
+        kernels::index_output(index, Type::Q8_0, orig.get(), nullptr);
         for (int n = 1; n <= 8; n++) {
             kernels::gemv_q8(Type::Q8_0, orig.get(), rows, width, q.get(), output.get(), nullptr, n);
             kernels::argmax(output.get(), rows, tmp.get(), top.get(), nullptr, n);
@@ -90,14 +170,16 @@ int main() try {
             const auto scores = output.download();
             TORCH_CUDA_CHECK(cudaMemset(output.get(), 0xff, output.bytes()));
             TORCH_CUDA_CHECK(cudaMemset(top.get(), 0xff, top.bytes()));
-            kernels::bounded_argmax(index, orig.get(), q.get(), output.get(), tmp.get(), top.get(), n, nullptr);
+            kernels::bounded_argmax(index, Type::Q8_0, orig.get(), q.get(), output.get(), tmp.get(), top.get(), n,
+                                    nullptr);
             const auto got = top.download();
             // Restore a separate range of logits for an explicit request to sample.
             const int split = n / 2;
             TORCH_CUDA_CHECK(cudaMemset(output.get(), 0xff, output.bytes()));
             if (split)
-                kernels::output_logits(index, orig.get(), output.get(), 0, split, nullptr);
-            kernels::output_logits(index, orig.get(), output.get() + split * rows, split, n - split, nullptr);
+                kernels::output_logits(index, Type::Q8_0, orig.get(), output.get(), 0, split, nullptr);
+            kernels::output_logits(index, Type::Q8_0, orig.get(), output.get() + split * rows, split, n - split,
+                                   nullptr);
             const auto replay = output.download();
             CHECK(std::memcmp(replay.data(), scores.data(), sizeof(float) * n * rows) == 0);
             for (int c = 0; c < n; c++) {
@@ -150,6 +232,7 @@ int main() try {
             }
         }
     }
+    check_q6k();
     return test::test_exit_code();
 } catch (const std::exception& e) {
     std::fprintf(stderr, "bounded_argmax_test: %s\n", e.what());

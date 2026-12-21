@@ -957,9 +957,10 @@ struct Model::Impl {
         // Build the optional index only out of surplus memory. Do not displace
         // experts, caller reservations, or the free-memory margin.
         static_assert(kMaxColumns == kernels::kOutputColumns);
-        const auto index_bytes = kernels::output_index_bytes();
+        const Type head = weights->output.type;
+        const auto index_bytes = kernels::output_index_bytes(head);
         if (o.prefer_argmax && !want_logits && !dumping && n_slots == 1 && cfg.n_vocab == kernels::kOutputRows &&
-            cfg.n_embd == kernels::kOutputWidth && weights->output.type == Type::Q8_0 &&
+            cfg.n_embd == kernels::kOutputWidth && (head == Type::Q8_0 || head == Type::Q6_K) &&
             budget.resident == budget.experts && budget.left() >= index_bytes + kTopUpMargin &&
             mem_available() >= index_bytes + budget.floor + kTopUpMargin + reserved_later) {
             const auto result = cudaMalloc(&output_index, index_bytes);
@@ -969,7 +970,7 @@ struct Model::Impl {
             } else {
                 TORCH_CUDA_CHECK(result);
                 budget.reservations.push_back({"greedy output index", index_bytes});
-                kernels::index_output(output_index, weights->output.data, stream);
+                kernels::index_output(output_index, head, weights->output.data, stream);
                 TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
                 budget.available_after_load = mem_available();
             }
@@ -2118,8 +2119,8 @@ struct Model::Impl {
         hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, combine, columns);
         mark(dMixers);
         if (output_index) {
-            kernels::bounded_argmax(output_index, weights->output.data, c0.q8, c0.logits, c0.argmax_scratch, c0.argmax,
-                                    columns, stream);
+            kernels::bounded_argmax(output_index, weights->output.type, weights->output.data, c0.q8, c0.logits,
+                                    c0.argmax_scratch, c0.argmax, columns, stream);
             mark(dHead);
         } else {
             matvec(weights->output, c0.mixed, c0.logits, true, columns);
@@ -2161,8 +2162,8 @@ struct Model::Impl {
         int32_t* dev = s.sampling_device + off;  // the same ints at their device address
         // Only a verification window uses the index. A prefill chunk leaves full logits.
         if (output_index && s.last_logits == cols[0].logits)
-            kernels::output_logits(output_index, weights->output.data, cols[0].logits + int64_t{first} * cfg.n_vocab,
-                                   first, n, stream);
+            kernels::output_logits(output_index, weights->output.type, weights->output.data,
+                                   cols[0].logits + int64_t{first} * cfg.n_vocab, first, n, stream);
         kernels::sample_columns(s.last_logits + static_cast<int64_t>(first) * cfg.n_vocab, cfg.n_vocab, n,
                                 penalties ? s.sampling_device : nullptr, n > 1 ? dev : nullptr, params,
                                 dev + kMaxColumns, cols[0].sample_scratch, dev + kMaxColumns + 1, stream);

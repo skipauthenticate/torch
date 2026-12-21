@@ -183,6 +183,15 @@ launches'. Measured with synthetic weights (one layer's block, router to combine
 236, 357 and 549 against 194, 292, 428 and 695; with Q8_0 experts (UD-Q8_K_XL) 197, 297, 424 and 638 against 216, 329,
 516 and 859.
 
+The GSQ-RCO IQ3_XXS file's experts (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S, Q8_0 shared expert) take the
+same two launches, at Qwen4-35B-A3B's sizes only, which the kernels hold as constants. The format's grid is staged in
+shared memory beside the tiles, IQ3_S's with the signs already applied (32 KB, one load a word). One block runs on
+each SM, with 24 warps at one and two columns and 16 wider, and the shared expert's rows take two steps of half a row,
+so the buffers leave room for that grid at eight columns. Measured with synthetic IQ3_S weights (gate and up, then
+down, us at 1, 2, 4 and 8 columns): 68 + 44, 115 + 69, 221 + 119 and 422 + 213, 126-132 GB/s, against 141, 241, 421
+and 759 for the separate launches; Q6_K's fused launches read 151-166 GB/s in the same test. The IQ launches remain
+bound by the decode's instructions per row, not by the bytes.
+
 ### 4. Fused hyper-connection mixers
 
 A hyper-connection mixer is norm, low-rank down projection, activation, up projection and a stream update: five

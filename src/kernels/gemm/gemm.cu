@@ -1351,18 +1351,21 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_kernel(GemmArgs a) 
     }
 }
 
-// ---- Wide Q4_K, Q5_K, Q6_K and IQ4_XS rows (K = 2,560 and 6,144: Qwen3.8's dense matrices) ----
+// ---- Wide Q4_K, Q5_K, Q6_K and IQ4_XS rows (K = 2,048 to 6,144: Qwen3.8's and the GSQ-RCO file's dense matrices) ----
 //
 // gemm_wide_kernel's scheme for the formats with sub-block scales, always in two halves of the canonical lanes: an
 // item's rows keep their half's fragments and records (Fmt<T>::record split per row: 8 bytes a row and unit) resident
 // for the whole column range, and Q4_K's and Q5_K's activation sums ride in the ring beside the scales. A lane's units
 // are those of its canonical lane below kU (K = 2,560: lanes 0-15 sum three, 16-31 two), each step one unit. Items of
-// 64 rows for 40 resident units (K = 2,560), 32 for 96 (K = 6,144); raw rows go through the rings a block (or two) at a
-// time, each row at its own offset in 16 bytes. Measured (Orin, 4,096 columns, ms, gemm_kernel / this): Q6_K 10240x2560
-// 22.7 / 19.4, Q4_K 27.2 / 24.3, IQ4_XS 20.0 / 17.6, Q6_K 2560x6144 13.1 / 11.1. The steps are bound by the formula's
-// integer and F32 work per output (Q8_0's formula in its place: 14 ms), not by the ring (4 to 12 stages the same).
+// 64 rows for 32 or 40 resident units (K = 2,048 or 2,560), 32 for 64 or 96 (K = 4,096 or 6,144); raw rows go through
+// the rings a block (or two) at a time, each row at its own offset in 16 bytes. Measured (Orin, 4,096 columns, ms,
+// gemm_kernel / this): Q6_K 10240x2560 22.7 / 19.4, Q4_K 27.2 / 24.3, IQ4_XS 20.0 / 17.6, Q6_K 2560x6144 13.1 / 11.1;
+// with Q4_K's and Q5_K's records below (2026-12-20): Q5_K 12288x2048 27.0 / 16.0, IQ4_XS 12288x2048 19.8 / 14.6, Q5_K
+// 2048x4096 8.4 / 6.2, Q4_K 10240x2560 19.1. The steps are bound by their loads and integer work more than by the
+// formula (Q4_K 12288x2048 with no F32 work at all: 11.7 ms against 15.9), not by the ring (4 to 12 stages the same).
 // A row's record as the wide kernel keeps it: three words (d as F32, then the format's own), decoded once per item so
-// that the steps extract nothing, and the per-unit formula of Fmt<T>::value over them, written the same way.
+// that the steps extract nothing, and the per-unit formula of Fmt<T>::value over them, written the same way. xs is
+// the activations' sum as F32 (Q4_K and Q5_K).
 template <Type T>
 struct WideRow;
 template <>
@@ -1373,22 +1376,24 @@ struct WideRow<Type::Q6_K> {
                           static_cast<uint32_t>(static_cast<int8_t>(sc & 0xff)),
                           static_cast<uint32_t>(static_cast<int8_t>(sc >> 8 & 0xff)));
     }
-    __device__ static float value(const uint3& w, int h0, int h1, float dx, int) {
+    __device__ static float value(const uint3& w, int h0, int h1, float dx, float) {
         return __uint_as_float(w.x) * dx * static_cast<float>(static_cast<int>(w.y) * h0 + static_cast<int>(w.z) * h1);
     }
 };
+// Q4_K and Q5_K keep d * scale and dmin * min: an F16 times a 6-bit integer is exact in F32, and so are the integer
+// sums, so ds * float(sum) and dm * float(xsum) are the products the formula rounds, d * float(sum * scale) and
+// dmin * float(xsum * min), without an integer multiply or a conversion of its result per output.
 template <Type T>
 struct WideRowK {
     __device__ static uint3 of(const uint4& r, int i) {
         const uint32_t dd = i == 0 ? r.x : r.y, sm = r.z >> 16 * i;
-        return make_uint3(__float_as_uint(f16_to_f32(static_cast<uint16_t>(dd & 0xffff))),
-                          __float_as_uint(f16_to_f32(static_cast<uint16_t>(dd >> 16))),
-                          (sm & 0xff) | (sm & 0xff00) << 8);  // scale | min << 16
+        const float d = f16_to_f32(static_cast<uint16_t>(dd & 0xffff)),
+                    dmin = f16_to_f32(static_cast<uint16_t>(dd >> 16));
+        return make_uint3(__float_as_uint(d * static_cast<float>(sm & 0xff)),
+                          __float_as_uint(dmin * static_cast<float>(sm >> 8 & 0xff)), 0);
     }
-    __device__ static float value(const uint3& w, int sum, int, float dx, int xsum) {
-        const int scale = static_cast<int>(w.z & 0xffff), min = static_cast<int>(w.z >> 16);
-        return dx * (__uint_as_float(w.x) * static_cast<float>(sum * scale) -
-                     __uint_as_float(w.y) * static_cast<float>(xsum * min));
+    __device__ static float value(const uint3& w, int sum, int, float dx, float xs) {
+        return dx * (__uint_as_float(w.x) * static_cast<float>(sum) - __uint_as_float(w.y) * xs);
     }
 };
 template <>
@@ -1401,7 +1406,7 @@ struct WideRow<Type::IQ4_XS> {
         return make_uint3(__float_as_uint(f16_to_f32(static_cast<uint16_t>(i == 0 ? r.x : r.y))),
                           static_cast<uint32_t>(static_cast<int>(r.z >> 16 * i & 0xffff) - 32), 0);
     }
-    __device__ static float value(const uint3& w, int sum, int, float dx, int) {
+    __device__ static float value(const uint3& w, int sum, int, float dx, float) {
         return __uint_as_float(w.x) * dx * static_cast<float>(sum * static_cast<int>(w.y));
     }
 };
@@ -1575,7 +1580,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_k_kernel(GemmArgs a
                             }
                             uint2 xb[2];
                             float2 dx[2];
-                            int xs[2][2] = {};
+                            float xs[2][2] = {};
 #pragma unroll
                             for (int n = 0; n < 2; ++n) {
                                 xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
@@ -1583,8 +1588,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) gemm_wide_k_kernel(GemmArgs a
                                 if constexpr (F::kSums) {
                                     const uint32_t two =
                                         *reinterpret_cast<const uint32_t*>(st + 576 + (8 * n + 2 * t) * 2);
-                                    xs[n][0] = static_cast<int16_t>(two & 0xffff);
-                                    xs[n][1] = static_cast<int16_t>(two >> 16);
+                                    xs[n][0] = static_cast<float>(static_cast<int16_t>(two & 0xffff));
+                                    xs[n][1] = static_cast<float>(static_cast<int16_t>(two >> 16));
                                 }
                             }
                             int h0[2][2][4], h1[2][2][4] = {};
@@ -1660,6 +1665,14 @@ void launch_wide(void (*kernel)(GemmArgs), GemmArgs a, cudaStream_t stream) {
 template <Type T, int kU>
 void launch_wide_k(const GemmArgs& a, cudaStream_t stream) {
     launch_wide<WideK<T, kU>>(gemm_wide_k_kernel<T, kU>, a, stream);
+}
+// Rows of 2,048, 2,560, 4,096 or 6,144 values (`cols`).
+template <Type T>
+void launch_wide_k(int cols, const GemmArgs& a, cudaStream_t stream) {
+    return cols == 2048   ? launch_wide_k<T, 64>(a, stream)
+           : cols == 2560 ? launch_wide_k<T, 80>(a, stream)
+           : cols == 4096 ? launch_wide_k<T, 128>(a, stream)
+                          : launch_wide_k<T, 192>(a, stream);
 }
 
 // ---- Routed experts' gate and up with their SwiGLU in one launch (Q6_K rows of 2,048 values) ----
@@ -2943,17 +2956,16 @@ void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x
         return cols == 2048   ? launch_wide<Wide<64>>(gemm_wide_kernel<64>, a, stream)
                : cols == 4096 ? launch_wide<Wide<128>>(gemm_wide_kernel<128>, a, stream)
                               : launch_wide<Wide<256>>(gemm_wide_kernel<256>, a, stream);
-    if ((cols == 2560 || cols == 6144) && x.columns >= 256 && rows >= 64) {
-        const bool k = cols == 2560;
+    if ((cols == 2048 || cols == 2560 || cols == 4096 || cols == 6144) && x.columns >= 256 && rows >= 64) {
         switch (type) {
             case Type::Q6_K:
-                return k ? launch_wide_k<Type::Q6_K, 80>(a, stream) : launch_wide_k<Type::Q6_K, 192>(a, stream);
+                return launch_wide_k<Type::Q6_K>(cols, a, stream);
             case Type::Q5_K:
-                return k ? launch_wide_k<Type::Q5_K, 80>(a, stream) : launch_wide_k<Type::Q5_K, 192>(a, stream);
+                return launch_wide_k<Type::Q5_K>(cols, a, stream);
             case Type::Q4_K:
-                return k ? launch_wide_k<Type::Q4_K, 80>(a, stream) : launch_wide_k<Type::Q4_K, 192>(a, stream);
+                return launch_wide_k<Type::Q4_K>(cols, a, stream);
             case Type::IQ4_XS:
-                return k ? launch_wide_k<Type::IQ4_XS, 80>(a, stream) : launch_wide_k<Type::IQ4_XS, 192>(a, stream);
+                return launch_wide_k<Type::IQ4_XS>(cols, a, stream);
             default:
                 break;
         }

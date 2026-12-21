@@ -347,16 +347,28 @@ Both draft layers gave the same tokens; the installer passes the Q8_0 file. On r
 - **Decoding** gains less than the bytes would give (2.27 GB a token against 3.36): one token at a time, a window
   takes 21.8 ms of GPU time against 24.3. The dense matrices take 6.7 ms against 9.2; the routed and shared experts
   5.5 ms against 6.4 for 0.38 GB against 0.83, since decoding the IQ grids costs more than reading the bytes.
-- **The output head** is Q6_K, which the bounded search for the highest score does not take (it reads 286 MB of the
-  Q8_0 head's 540): every window reads all 417 MB. 2.55 ms a window against 1.68 one token at a time, 3.0 ms of a
-  31.6 ms speculative window against 1.8 of 37.0.
+- **The output head** is Q6_K, which the bounded search for the highest score did not take in 0.8.18 (it reads 286
+  MB of the Q8_0 head's 540): every window read all 417 MB. 2.55 ms a window against 1.68 one token at a time, 3.0 ms
+  of a 31.6 ms speculative window against 1.8 of 37.0. The search now takes Q6_K heads
+  ([Find the highest score with fewer weight reads](#find-the-highest-score-with-fewer-weight-reads)): on review-1
+  the head takes 1.68 ms a token instead of 2.54, and 2.42 ms instead of 3.98 in windows of six columns.
 - **Prompts** take 5.1 s against 3.8 s: the prompt kernels of the IQ formats and the K-quants are slower than those of
-  Q8_0 and Q6_K.
+  Q8_0 and Q6_K. Per stage (`TORCH_PREFILL_STAGES=1`, review-1, 2026-12-19): the dense matrices take 1,727 ms against
+  1,067, the experts 1,592 against 1,145 and the BF16 matrices 271 against 166; attention, DeltaNet and the rest take
+  the same. The file's K-quant and IQ4_XS rows of 2,048 and 4,096 values now take the wide prompt kernel, with Q4_K's
+  and Q5_K's scale products made as the rows are decoded (one session on 2026-12-20, the same tokens): the dense
+  matrices take 1,363 ms instead of 1,728 and the prompt 4.50 s instead of 4.88, and the README command's prompts run
+  at 877 tok/s instead of 814 (911 instead of 843 with `--fast-prefill`). Qwen3.8 IQ3_S's Q4_K and Q5_K rows of 2,560
+  and 6,144 values gain the same formula: on a 4,096-token prompt its dense matrices take 2,273 ms instead of 2,448.
 - **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
   107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
-- **Fused expert launches** (`moe_gate_up` and `moe_down` taking the IQ formats) were tried and dropped. Their experts
-  took as long at one column (5.5 ms a window), 0.1 ms less at three, and 0.3 to 2.2 ms more at two, four, five and
-  six; a speculative run decoded 65.7 tok/s against 67.2 with the window kernels.
+- **Fused expert launches**: the experts now run in `moe_gate_up` and `moe_down` as Q6_K's do
+  ([architecture](architecture.md#3-experts-grouped-across-the-window)). On review-1 against 0.8.18 (one session on
+  2026-12-19, the same tokens), the experts' stages (gate and up, down, the shared expert and the combine) take 4.35
+  ms a window instead of 5.46 one token at a time, 6.23 instead of 7.95 at two columns, 9.66 instead of 12.42 at four
+  and 16.82 instead of 21.15 at eight: about 87 GB/s against 69, where Q6_K's read 130. A speculative run decodes
+  76.2 tok/s against 66.5, and the README command 89.6 tok/s on code review, 80.8 on prose and 238.7 on repetition
+  (0.8.18's release gate: 79.6, 72.7 and 227.5).
 
 ### Images
 
@@ -1163,12 +1175,23 @@ The first pass reads 286,064,640 bytes of weights and scales.
 The number of full rows to check depends on the input. In a tie
 the calculation can still need every row.
 
+A Q6_K output matrix, as in the GSQ-RCO IQ3_XXS file, takes
+417,177,600 bytes. Each weight is a six-bit value minus 32. Each
+group of 16 weights has an eight-bit scale, and each group of 256
+has a 16-bit scale. The second table keeps the four leading bits
+of each value and both scales: 290,037,760 bytes. A value lies
+between its truncated value and that value plus 3. For each group
+of 16, the bound takes the end that gives the larger product, from
+the signs of both scales. The full scores repeat the arithmetic of
+the normal Q6_K calculation, so the result is the same.
+
 The command line requests this calculation for quiet greedy runs
 of at least 16 output tokens. The engine requires one sequence,
-the Q8_0 output format and the dimensions above. The extra storage
-takes about 273 MiB. Torch reserves it only if all experts fit and
-the free memory stays above the normal margin. Without this space,
-Torch reads the complete output matrix as before.
+the Q8_0 or Q6_K output format and the dimensions above. The extra
+storage takes about 273 MiB, or 277 MiB for Q6_K. Torch reserves
+it only if all experts fit and the free memory stays above the
+normal margin. Without this space, Torch reads the complete output
+matrix as before.
 
 The index applies to short verification windows. Prompt processing,
 long copied passages, sampled command line requests and requests for
