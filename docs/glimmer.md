@@ -1,8 +1,8 @@
 # Muse Glimmer 1.5
 
 Torch runs Muse Glimmer 1.5 30B (`muse-glimmer` in GGUF) from its Q8_0 and UD-Q4_K_XL files, text only: `torch run`,
-the C API and the server. This page says how the engine fits a dense model with two kinds of attention block, what was checked, and
-what was measured. [architecture.md](architecture.md) describes the engine around it.
+the C API and the server. This page says how the engine fits a dense model with two kinds of attention block, what
+was checked, and what was measured. [architecture.md](architecture.md) describes the engine around it.
 
 ## The files
 
@@ -25,7 +25,8 @@ what was measured. [architecture.md](architecture.md) describes the engine aroun
   with the file's weights: the constant 3.87 for queries (the model's query scale, folded in) and ones for keys.
   Blocks 3, 7, ..., 51 (13) attend to the whole context and have no position encoding. The other 39
   attend to their last 2,048 positions and rotate pairs (2i, 2i + 1) of all 128 dimensions by position x 500,000^(-2i
-  / 128). The output is gated per element: o x sigmoid(W_gate x), with W_gate a projection of its own. Scale 1/sqrt(128).
+  / 128). The output is gated per element: o x sigmoid(W_gate x), with W_gate a projection of its own. Scale
+  1/sqrt(128).
 - **Head.** An RMS norm with a weight (eps 1e-5), the output projection, then logits = tanh(z x 0.19611613 / 20) x 20.
 
 ## How Torch runs it

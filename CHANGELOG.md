@@ -16,6 +16,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   64 columns); attention for 128-dimension heads over the whole context or a window on the F16 tensor cores. Also the
   query and key norms with the rotation and the K/V store in one launch, a block's closing norm with the residual add
   and the next norm in one launch, and the logit softcap. See [docs/glimmer.md](docs/glimmer.md).
+- `scripts/install.sh --quant Glimmer-UD-Q4_K_XL` (or `Glimmer-Q8_0`) installs Muse Glimmer 1.5's file and its block
+  drafter from `unsloth/Muse-Glimmer-1.5-30B-GGUF` at a pinned revision, sha256-checked
+  ([docs/model-files.md](docs/model-files.md#muse-glimmer-15-30b)).
 - `torch inspect --export-tokenizer` writes the `inkling2` tokenizer (Muse Glimmer's).
 - The server reads Muse Glimmer's messages: reasoning, content and tool calls by recipient, its `reasoning_effort`
   levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and

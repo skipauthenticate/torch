@@ -283,7 +283,7 @@ its server with every layer on the GPU, flash attention on, a context of 66,560 
 | --- | ---: | ---: | ---: |
 | Reference, prompt batches of 512 vs 8 | 140 positions compared | 0.00013 | 0.19 |
 | Reference, flash attention on vs off | 160 positions compared | 0.00013 | 0.71 |
-| Torch vs the reference | 156 of 160 (4 near-ties) | 0.00020 | 0.67 |
+| Torch vs the reference | 157 of 160 (3 near-ties) | 0.00017 | 0.79 |
 
 ```sh
 python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1.5-30B-Q8_0.gguf \
@@ -293,13 +293,13 @@ python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1
 Its threshold is 0.00026.
 
 Long prompts are checked the same way, outside the repository: a 4,222-token prompt (Torch's model source and a
-question) beside the five, and a 16,226-token one. The reference's runs part more there: flash attention off gives
-0.00030 over the six prompts and 0.00053 over the long one, so the thresholds are 0.00060 and 0.00106. Torch gives
-0.00073 and 0.00190. The difference is the reference's fast math: its sine, cosine and power functions are
-approximations, so its rotation angles drift as positions grow. Torch built with `-use_fast_math` for Glimmer's kernel
-files (attention128, norm, argmax, gemv, moe, gemm) gives 0.00033 and 0.00105, inside both; with fast math in the
-rotation alone, 0.00095 on the long prompt. The engine keeps exact math, and a long-prompt check compares a fast-math
-build with the reference.
+question) beside the five, and a 16,226-token one, Torch reading each prompt in chunks of 4,096 (`--prefill 4096`).
+There two greedy runs of the reference part early, so its spreads are scored on reference A's own continuation
+(`make_reference.py --forced`), at every position: flash attention off gives 0.00085 over the six prompts (0.00407 on
+the 4,222-token one) and 0.00053 over the long one, prompt batches of 8 give 0.00087 and 0.00125. The thresholds are
+twice the larger: 0.00174 and 0.00250. Torch gives 0.00046 and 0.00046 (2026-12-21). This rule was set after Torch's
+numbers with exact attention were known (0.00073 and 0.00190); its attention now rounds as a flash attention kernel
+does ([architecture.md](architecture.md)).
 
 ### Model parity with images
 
