@@ -401,6 +401,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
     // the last one.
     if (r.spec > 0 && sequence.size() > prompt.size() && !out.cancelled) {
         const auto spec_start = Clock::now();
+        // A block drafter's windows verify every draft whatever the policy (it makes them in one pass, and a window's
+        // cost hardly grows with its width); the adaptive policies still check copied passages.
         const bool adaptive = r.policy != "fixed", tight = r.policy == "adaptive-tight",
                    stop_early = r.policy == "adaptive-stop" || tight;
         // Seed costs of a window of d drafts (milliseconds, drafting included): about 16 ms per verified column after
@@ -489,7 +491,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 gains = policy.chances(use);
             } else if (used_copy)
                 use = static_cast<int>(copy.size());
-            else if (adaptive && !d.empty()) {  // a zero-depth pass left no new probabilities
+            else if (adaptive && !block && !d.empty()) {  // a zero-depth pass left no new probabilities
                 for (size_t j = 0; j < d.size(); ++j)
                     policy.more(static_cast<int>(j) + 1, d[j].prob);  // records the probabilities
                 use = policy.width();
@@ -591,10 +593,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
                     m_.stage_residuals(g, count);
                 draft_->run(0, p + g, std::span(a).subspan(static_cast<size_t>(g), static_cast<size_t>(count)), depth,
                             continuing && last ? d : scratch,
-                            !depth       ? std::function<bool(int, float)>()
-                            : !alone     ? likely
-                            : stop_early ? more
-                                         : std::function<bool(int, float)>());
+                            !depth                 ? std::function<bool(int, float)>()
+                            : !alone               ? likely
+                            : stop_early && !block ? more
+                                                   : std::function<bool(int, float)>());
             }
             if (continuing)
                 out.extended = p + n - 1;

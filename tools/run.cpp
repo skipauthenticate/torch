@@ -103,7 +103,7 @@ constexpr const char* kUsage =
     "  --spec-policy P how many drafts a window verifies: fixed (all D), adaptive (the width that maximises\n"
     "                  expected tokens per millisecond, learned online; drafts all D first) or adaptive-stop (also\n"
     "                  stops drafting early; default adaptive-stop) or adaptive-tight (also stops once a draft would\n"
-    "                  not be verified)\n"
+    "                  not be verified); with a block drafter every window verifies all its drafts\n"
     "                  In quiet greedy runs with prefill, adaptive policies can check longer passages from the\n"
     "                  prompt. D limits the draft model. The full model checks every copied token.\n"
     "  --carry-policy  with --then, the adaptive policy keeps what it learned from the request before (one process)\n"
