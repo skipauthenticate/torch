@@ -1563,7 +1563,7 @@ struct Model::Impl {
     }
 
     // Products of tiled matrices (Matrix::tiles) that read the same x, those of one format in one launch per
-    // kWindowMaxColumns columns (a chunk's Q4_K in one launch): Q8_0 from x as Q8 columns (xc, when given), Q4_K from x
+    // kWindowMaxColumns columns (a chunk's in one launch): Q8_0 from x as Q8 columns (xc, when given), Q4_K from x
     // in blocks of 256 (xb, when given). Each format's activations are written in turn into the same buffer.
     void window_products(const float* x, std::span<const Product> list, bool quantized, int columns,
                          kernels::Q8Columns xc, kernels::Q8Blocks xb) {
@@ -1583,8 +1583,11 @@ struct Model::Impl {
                 kernels::quantize_q8_blocks(x, nullptr, n, columns, xb, stream);
             }
             stage(kDense, [&] {
-                if (q4 && columns > kernels::kWindowMaxColumns) {  // a chunk: every column in one launch
-                    kernels::chunk_q4(parts, count, n, xb, stream);
+                if (columns > kernels::kWindowMaxColumns) {  // a chunk: every column in one launch
+                    if (q4)
+                        kernels::chunk_q4(parts, count, n, xb, stream);
+                    else
+                        kernels::chunk_q8(parts, count, n, xc, stream);
                     return;
                 }
                 groups(
@@ -2265,6 +2268,10 @@ struct Model::Impl {
             const kernels::Q8Columns x = q8_columns_of(c.mixed, E, columns, false);
             h = kernels::q8_columns_at(c.q8_columns, FF / 32, columns);
             stage(kDense, [&] {
+                if (columns > kernels::kWindowMaxColumns) {  // a chunk: every column in one launch
+                    kernels::chunk_swiglu_q8(gm.data, um.data, FF, E, x, h, stream);
+                    return;
+                }
                 groups(
                     columns,
                     [&](int g, int n) {

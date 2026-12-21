@@ -32,7 +32,7 @@ using test::DeviceBuffer;
 namespace {
 
 constexpr int kWidths[] = {1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 63, 64};
-constexpr int kChunkWidths[] = {1, 65, 130};  // chunk_q4's: one, part of one and two column tiles of 128
+constexpr int kChunkWidths[] = {1, 65, 130};  // the chunk kernels': one, part of one and two column tiles of 128
 
 // GGUF Q8_0 rows: random int8 (-128 included) and F16 scales of both signs over 2^-14 .. 2^5.
 std::vector<uint8_t> random_q8_0(int rows, int cols, uint32_t seed) {
@@ -79,21 +79,21 @@ float f16(uint16_t h) {
     return static_cast<float>(std::bit_cast<__fp16>(h));
 }
 
-// Activations as the engine makes them (quantize_q8), all 64 columns: blocks [c][u].
+// Activations as the engine makes them (quantize_q8), `columns` columns: blocks [c][u].
 struct Activations {
+    int columns;
     std::vector<BlockQ8> blocks;
     DeviceBuffer<BlockQ8> device;
-    Activations(int cols, uint32_t seed) : device(static_cast<size_t>(cols) / 32 * kernels::kWindowMaxColumns) {
-        DeviceBuffer<float> x(
-            test::random_floats(static_cast<size_t>(cols) * kernels::kWindowMaxColumns, -3.0f, 3.0f, seed));
-        kernels::quantize_q8(x.get(), int64_t{cols} * kernels::kWindowMaxColumns, device.get(), nullptr);
+    Activations(int cols, uint32_t seed, int n) : columns(n), device(static_cast<size_t>(cols) / 32 * n) {
+        DeviceBuffer<float> x(test::random_floats(static_cast<size_t>(cols) * n, -3.0f, 3.0f, seed));
+        kernels::quantize_q8(x.get(), int64_t{cols} * n, device.get(), nullptr);
         blocks = device.download();
     }
 };
 
-// The contract on the CPU: y[c][r] for all 64 columns.
+// The contract on the CPU: y[c][r] for all of x's columns.
 std::vector<float> reference(const std::vector<uint8_t>& raw, int rows, int cols, const Activations& x) {
-    const int units = cols / 32, n = kernels::kWindowMaxColumns;
+    const int units = cols / 32, n = x.columns;
     std::vector<float> y(static_cast<size_t>(rows) * n);
     for (int r = 0; r < rows; ++r)
         for (int c = 0; c < n; ++c) {
@@ -142,10 +142,11 @@ bool same_cells(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, in
     return true;
 }
 
-// Parts of the given row counts sharing one input of `cols` values, re-laid through a scratch of 3 tiles.
+// Parts of the given row counts sharing one input of `cols` values, re-laid through a scratch of 3 tiles: window_q8 at
+// widths 1-64 and chunk_q8 at kChunkWidths.
 void check_products(const std::vector<int>& rows, int cols, uint32_t seed) {
     const int units = cols / 32;
-    Activations x(cols, seed);
+    Activations x(cols, seed, kChunkWidths[std::size(kChunkWidths) - 1]);
     std::vector<std::vector<uint8_t>> raw;
     std::vector<std::vector<float>> want;
     std::vector<std::unique_ptr<DeviceBuffer<uint8_t>>> w;
@@ -159,8 +160,8 @@ void check_products(const std::vector<int>& rows, int cols, uint32_t seed) {
         layout = layout && w[p]->download() == tiled(raw[p], rows[p], cols);
     }
     CHECK(layout);
-    int failed = 0;
-    for (const int n : kWidths) {
+    int failed = 0, chunk_failed = 0;
+    const auto check = [&](int n, bool chunk) {
         Columns xc(x, units, n);
         std::vector<std::unique_ptr<DeviceBuffer<float>>> y;
         std::vector<kernels::WindowPart> parts;
@@ -168,35 +169,44 @@ void check_products(const std::vector<int>& rows, int cols, uint32_t seed) {
             y.push_back(std::make_unique<DeviceBuffer<float>>(static_cast<size_t>(rows[p]) * n));
             parts.push_back({w[p]->get(), rows[p], y[p]->get()});
         }
-        kernels::window_q8(parts.data(), static_cast<int>(parts.size()), cols, xc.x, nullptr);
+        (chunk ? kernels::chunk_q8 : kernels::window_q8)(parts.data(), static_cast<int>(parts.size()), cols, xc.x,
+                                                         nullptr);
         for (size_t p = 0; p < rows.size(); ++p)
             if (!same_bits(y[p]->download().data(), want[p].data(), static_cast<size_t>(rows[p]) * n)) {
-                std::printf("  window_q8 part %zu (%d rows) differs at %d columns\n", p, rows[p], n);
-                ++failed;
+                std::printf("  %s part %zu (%d rows) differs at %d columns\n", chunk ? "chunk_q8" : "window_q8", p,
+                            rows[p], n);
+                ++(chunk ? chunk_failed : failed);
             }
-    }
+    };
+    for (const int n : kWidths)
+        check(n, false);
+    for (const int n : kChunkWidths)
+        check(n, true);
     std::string what = "window_q8 cols " + std::to_string(cols) + ", rows";
     for (const int r : rows)
         what += " " + std::to_string(r);
-    std::printf("%-56s layout %s, widths 1-64 %s\n", what.c_str(), layout ? "ok" : "FAIL", failed ? "FAIL" : "ok");
+    std::printf("%-56s layout %s, widths 1-64 %s, chunks %s\n", what.c_str(), layout ? "ok" : "FAIL",
+                failed ? "FAIL" : "ok", chunk_failed ? "FAIL" : "ok");
     CHECK(failed == 0);
+    CHECK(chunk_failed == 0);
 }
 
-// The SwiGLU launch against its parts: window_q8 of both matrices, swiglu, quantize_q8, q8_to_columns.
+// The SwiGLU launch against its parts: window_q8 of both matrices, swiglu, quantize_q8, q8_to_columns; the chunk one
+// at kChunkWidths against the same with chunk_q8.
 void check_swiglu(int rows, int cols, uint32_t seed) {
     const int units = cols / 32, hu = rows / 32;
-    Activations x(cols, seed);
+    Activations x(cols, seed, kChunkWidths[std::size(kChunkWidths) - 1]);
     DeviceBuffer<uint8_t> gate(random_q8_0(rows, cols, seed + 1)), up(random_q8_0(rows, cols, seed + 2)),
         scratch(size_t{17} * cols);
     kernels::tile_q8_0(gate.get(), rows, cols, scratch.get(), scratch.bytes(), nullptr);
     kernels::tile_q8_0(up.get(), rows, cols, scratch.get(), scratch.bytes(), nullptr);
-    int failed = 0;
-    for (const int n : kWidths) {
+    int failed = 0, chunk_failed = 0;
+    const auto check = [&](int n, bool chunk) {
         Columns xc(x, units, n);
         const size_t cells = static_cast<size_t>(rows) * n;
         DeviceBuffer<float> g(cells), u(cells), h(cells);
         const kernels::WindowPart parts[2] = {{gate.get(), rows, g.get()}, {up.get(), rows, u.get()}};
-        kernels::window_q8(parts, 2, cols, xc.x, nullptr);
+        (chunk ? kernels::chunk_q8 : kernels::window_q8)(parts, 2, cols, xc.x, nullptr);
         kernels::swiglu(g.get(), u.get(), h.get(), static_cast<int>(cells), nullptr);
         DeviceBuffer<BlockQ8> hb(cells / 32);
         kernels::quantize_q8(h.get(), static_cast<int64_t>(cells), hb.get(), nullptr);
@@ -204,16 +214,23 @@ void check_swiglu(int rows, int cols, uint32_t seed) {
         const kernels::Q8Columns want = kernels::q8_columns_at(want_m.get(), hu, n),
                                  got = kernels::q8_columns_at(got_m.get(), hu, n);
         kernels::q8_to_columns(hb.get(), want, nullptr);
-        kernels::window_swiglu_q8(gate.get(), up.get(), rows, cols, xc.x, got, nullptr);
+        (chunk ? kernels::chunk_swiglu_q8 : kernels::window_swiglu_q8)(gate.get(), up.get(), rows, cols, xc.x, got,
+                                                                       nullptr);
         if (!same_cells(want_m.download(), got_m.download(), hu, n)) {
-            std::printf("  window_swiglu_q8 %dx%d differs at %d columns\n", rows, cols, n);
-            ++failed;
+            std::printf("  %s %dx%d differs at %d columns\n", chunk ? "chunk_swiglu_q8" : "window_swiglu_q8", rows,
+                        cols, n);
+            ++(chunk ? chunk_failed : failed);
         }
-    }
-    std::printf("%-56s widths 1-64 %s\n",
+    };
+    for (const int n : kWidths)
+        check(n, false);
+    for (const int n : kChunkWidths)
+        check(n, true);
+    std::printf("%-56s widths 1-64 %s, chunks %s\n",
                 ("window_swiglu_q8 " + std::to_string(rows) + "x" + std::to_string(cols)).c_str(),
-                failed ? "FAIL" : "ok");
+                failed ? "FAIL" : "ok", chunk_failed ? "FAIL" : "ok");
     CHECK(failed == 0);
+    CHECK(chunk_failed == 0);
 }
 
 // ---- 4-bit products
@@ -612,6 +629,8 @@ int main() {
         check_products({64, 32}, 19968, 31u);
         check_swiglu(96, 6656, 41u);  // 6 tiles: a 4-warp block with an idle pair
         check_swiglu(128, 4096, 51u);
+        check_products({2048}, 128, 91u);  // more output tiles than SMs: a block takes several
+        check_swiglu(2048, 128, 111u);
         check_q4({96, 16, 48, 112}, 6656, 61u);
         check_q4({208}, 4096, 71u);
         check_q4({64, 32}, 19968, 81u);

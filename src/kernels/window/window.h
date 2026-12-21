@@ -57,6 +57,12 @@ void window_q8(const WindowPart* parts, int count, int cols, const Q8Columns& x,
 void window_swiglu_q8(const uint8_t* gate, const uint8_t* up, int rows, int cols, const Q8Columns& x,
                       const Q8Columns& h, cudaStream_t stream);
 
+// window_q8 and window_swiglu_q8 for a prompt chunk: any number of columns (x and h as q8_columns_at lays them out, not
+// column slices), the same bits, on output tiles of 128 x 128 that read each weight once a column tile.
+void chunk_q8(const WindowPart* parts, int count, int cols, const Q8Columns& x, cudaStream_t stream);
+void chunk_swiglu_q8(const uint8_t* gate, const uint8_t* up, int rows, int cols, const Q8Columns& x, const Q8Columns& h,
+                     cudaStream_t stream);
+
 // 4-bit weights on the model's own INT4 grid: Muse Glimmer's UD-Q4_K_XL file keeps the released INT4 codes in Q4_K with
 // one scale and one min for all 8 sub-blocks of every super-block (groups of 256 along a row), so a row's group is
 // w = ds * q + ndm with ds = d * sc and ndm = -(dmin * m), both exact in F32.

@@ -40,9 +40,9 @@ file and are not built.
 - **Windows.** 1 to 8 columns run as the engine's window graphs; a wider window (a copy check) runs as a prompt
   chunk. Each column's result is bitwise the one-column result (`tests/parity/window_test.cpp` for the kernels,
   `torch run --window` for the model).
-- **Prompts.** Chunks of up to 4,096 tokens. A tiled Q4_K product takes the whole chunk in one launch (`chunk_q4`:
-  output tiles of 128 rows by 128 columns, each output summed in `window_q4`'s order); the other products run in slices
-  of 64 columns on the windows' kernels. Either way a chunk's result is bitwise the windows'.
+- **Prompts.** Chunks of up to 4,096 tokens. A tiled product takes the whole chunk in one launch (`chunk_q4`,
+  `chunk_q8`, and for the FFN's gate and up with SwiGLU `chunk_swiglu_q8`: output tiles of 128 rows by 128 columns,
+  each output summed in the window kernels' order), so a chunk's result is bitwise the windows'.
 - **Products** (`kernels/window`). At load every Q8_0 matrix, and every Q4_K matrix whose super-blocks each keep one
   scale and one min, is re-laid in place into tiles for the int8 tensor cores. The window kernels multiply a tiled
   matrix by 1 to 64 columns, each output summed in one fixed order (`window.h` states it), so no width changes a bit.
@@ -131,7 +131,7 @@ Jetson AGX Orin 64 GB, 2026-12-20, one token at a time (Glimmer has no draft lay
 | | Q8_0 | UD-Q4_K_XL |
 | --- | ---: | ---: |
 | Decode (the 93-token review prompt, 8 tokens) | 167.2 ms a token, 5.98 tok/s | 88.3 ms, 11.33 tok/s |
-| Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 11.96 s, 271 tok/s | 5.91 s, 548 tok/s |
+| Prompt (review-1 of the README's prompts, 3,235 tokens, one chunk) | 7.28 s, 445 tok/s | 4.54 s, 712 tok/s |
 | Loading (the tiles are laid out in it) | 10.1 s | 5.3 s |
 
 Where a token's time goes (`TORCH_DECODE_STAGES=1`, review-1, 64 tokens at `--context 262144`, GPU time a token).
@@ -152,6 +152,6 @@ them:
 The UD-Q4_K_XL file's tiles take 2,144 bytes for 16 rows of 256 weights. The stage timer waits after each stage;
 without it a token takes the 167.2 and 88.3 ms above.
 
-A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk, GPU time): with the Q8_0 file 11.87 s, of
-which 10.92 s in the products (14.9 TOPS at 50.3 GFLOP a token), 0.51 s in attention and 0.44 s in the rest; with the
-UD-Q4_K_XL file 5.83 s, of which 4.81 s in the products (33.8 TOPS), 0.49 s in attention and 0.52 s in the rest.
+A prompt (`TORCH_PREFILL_STAGES=1`, review-1's 3,235 tokens as one chunk, GPU time): with the Q8_0 file 7.20 s, of
+which 6.25 s in the products (26.1 TOPS at 50.3 GFLOP a token), 0.51 s in attention and 0.45 s in the rest; with the
+UD-Q4_K_XL file 4.44 s, of which 3.43 s in the products (47.5 TOPS), 0.49 s in attention and 0.52 s in the rest.
