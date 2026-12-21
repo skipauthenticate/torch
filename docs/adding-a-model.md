@@ -1,9 +1,9 @@
 # Adding a model
 
 The steps that take a new GGUF model from download to a README row, in order. Each step ends with its acceptance
-check: do not start the next step until the check passes. The worked example is Muse Glimmer 1.5 (30B, dense, Q8_0),
-the third model family the engine runs. Its numbers here are measured on a Jetson AGX Orin 64 GB, or read from the
-file.
+check: do not start the next step until the check passes. The worked example is Muse Glimmer 1.5 (30B, dense, in its
+Q8_0 and UD-Q4_K_XL files), the third model family the engine runs ([glimmer.md](glimmer.md)). Its numbers here are
+measured on a Jetson AGX Orin 64 GB, or read from the file.
 
 Two rules hold at every step:
 
@@ -233,6 +233,15 @@ One change at a time:
 
 Acceptance: each kept change has its before and after numbers in [performance.md](performance.md).
 
+Glimmer: step 6 ranked the prompt chunks first (the matrices at 5.9 TOPS), then windows wider than 8 and the
+4-column window. One change closed the first two. Every Q8_0 matrix is re-laid at load into tiles for the int8 tensor
+cores, and one kernel multiplies a tiled matrix by 1 to 64 columns, each output summed in one fixed order, so no width
+changes a bit (`kernels/window`, [glimmer.md](glimmer.md#how-torch-runs-it)). On review-1, with the stage timers at a
+262,144-token context, the 3,235-token prompt chunk went from 32.6 to 11.87 s of GPU time (its products from 5.9 to
+14.9 TOPS) and a one-column window from 177.1 to 173.2 ms. The user then chose the UD-Q4_K_XL file (step 10), whose
+Q4_K matrices take the same tiles in about half the bytes: a token takes 94.8 ms of GPU time, against the 77.1 ms its
+13.88 GB take at 180 GB/s (the products at 80 to 96% of that), and the prompt chunk 5.83 s (33.8 TOPS).
+
 ## 8. Drafts
 
 A draft proposes the next tokens and a window verifies them together, so the window's weights are read once for all
@@ -244,9 +253,12 @@ output.
 Acceptance: the generated ids are the same with and without `--draft` and `--spec` on the parity prompts and the speed
 prompts (`--window T` gives every position bit for bit as `--window 1`), and the speed table with drafts is measured.
 
-Glimmer: its draft file is a separate block drafter (architecture `dflash`, 5 blocks, 2.96 GB) that proposes 16
-tokens at a time from the target's hidden states at blocks 2, 14, 26, 38 and 50, with no embedding or head of its
-own. Windows of up to 16 columns are what it needs, past the engine's 8.
+Glimmer: its draft file is a separate block drafter (architecture `dflash`, 5 layers, 2.96 GB). From the residual
+entering blocks 2, 14, 26, 38 and 50 it proposes the 15 tokens after a window's last one in one pass, scored by the
+model's own output head (it has no embedding or head of its own), so it needs windows of 16 columns, past the 8 of
+the engine's window graphs. On review-1 with the Q8_0 file, greedy, the tokens are those without drafts at 5.71
+tok/s; `--spec 15 --spec-policy fixed` gives 4.18 tokens a window and 7.07 tok/s, `--spec 7 --spec-policy fixed`
+3.81 and 11.69 ([glimmer.md](glimmer.md#speculative-decoding-the-block-drafter)).
 
 ## 9. Server features
 
@@ -255,6 +267,12 @@ reasoning effort, sessions, images. Each feature the template supports needs its
 `tests/server/`.
 
 Acceptance: `tests/server/` passes, and a feature the model cannot do is refused with a clear error and documented.
+
+Glimmer: `reasoning_effort` low to xhigh go to the template, and since the model always reasons, `none` and `minimal`
+give low. The model addresses each message to a recipient (`self`, `commentary`, `user` or a tool), which the server
+sorts into `reasoning_content`, `content` and `tool_calls`; a forced call and JSON answers work through the same
+messages. Two features are refused and documented: `tool_choice: required` with several tools, and images (the engine
+reads the text model only) ([glimmer.md](glimmer.md#tokenizer-and-chat)).
 
 ## 10. Install choice
 
