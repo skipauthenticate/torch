@@ -3,7 +3,7 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-21
 
 ### Added
 
@@ -80,6 +80,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   README command, two runs of each build against 0.8.19's, review decodes 77.4 tok/s instead of 76.6 (+1.0%), prose
   73.6 instead of 72.2 (+2.0%) and repetition 402.3 instead of 398.2 (+1.0%), and four slots together 103.7 instead
   of 102.3 (+1.4%). The tokens are the same.
+- Sampled answers on Qwen4-35B-A3B keep more of their drafts. `draft-vocab.txt` can list extra ids after a line
+  `+`, which the draft head scores after the list's rows. Qwen4-35B-A3B UD-Q6_K_XL's list keeps its 40,960 rows and
+  adds 442 ids common in sampled thinking text; its calibration README lists them, and the 13 left out because they
+  would change the speed prompts' drafts. Sampled answers decode 3.0% faster at temperature 0.6 and 3.1% at 1.0, and
+  the README's speed prompts draft as before. The outputs are the same, bit for bit.
 
 ## [0.8.20] - 2026-12-20
 
