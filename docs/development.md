@@ -388,9 +388,9 @@ The development board is shared with other work, a server among it. Each kind of
   header) needs no model, so it runs beside the server without stopping it: once the server is listening (its model
   loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running. A stop that finds
   such runs queued lets them go first: it keeps new builds from starting until no run is left or 10 minutes pass, and
-  only then waits for the server to go idle; runs queued after that wait for it. A run holds the quiet lock, stays
-  under about 6 GiB and 300 s, never takes the GPU lock the server holds, and is killed the moment a request arrives;
-  then it runs again.
+  only then waits for the server to go idle, still keeping builds out until it holds the quiet lock; runs queued after
+  that wait for it. A run holds the quiet lock, stays under about 6 GiB and 300 s, never takes the GPU lock the server
+  holds, and is killed the moment a request arrives; then it runs again.
 
 Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source machine's
 modification times, and the build on the board can then skip files that changed.
