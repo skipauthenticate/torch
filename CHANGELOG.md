@@ -65,6 +65,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   N` reads each prompt in prefill chunks of N tokens and only the continuation in windows (long prompts on a dense
   model). `make_reference.py --forced` scores the server on an existing reference's own continuation, one token a
   request, so two runs of the reference compare at every position.
+- Prompts of the GSQ-RCO IQ3_XXS file run faster. Its routed experts (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and
+  IQ3_S) take the prompt kernels that Q6_K experts take: one for the down rows of 512 values, in which every lane holds
+  one unit of a row, and one launch for gate, up and SwiGLU. On review-1 (4,107 tokens) the experts take 1,080 ms
+  instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s instead of 876,
+  and 1,034 instead of 911 with `--fast-prefill` (0.8.20's release gate). The outputs are the same, bit for bit.
 
 ## [0.8.20] - 2026-12-20
 

@@ -1098,12 +1098,14 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
     }
 }
 
-// Whole 128-row items of K <= 640 in IQ4_NL or Q2_0, or K <= 512 in Q4_K, Q5_K, Q6_K or Q8_0: gemm_short_kernel, one
-// block an SM (kRouted for experts: a fetching block when its memory fits, as Q4_K's, Q5_K's and Q6_K's does).
+// Whole 128-row items of K <= 640 in IQ4_NL or Q2_0, or K <= 512 in Q4_K, Q5_K, Q6_K, Q8_0 or IQ1_M to IQ3_S:
+// gemm_short_kernel, one block an SM (kRouted for experts: a fetching block when its memory fits, as it does for the
+// formats of 256-value blocks).
 template <Type T>
 bool launch_short(const GemmArgs& a, cudaStream_t stream) {
     if constexpr (T != Type::IQ4_NL && T != Type::Q2_0 && T != Type::Q4_K && T != Type::Q5_K && T != Type::Q6_K &&
-                  T != Type::Q8_0) {
+                  T != Type::Q8_0 && T != Type::IQ1_M && T != Type::IQ2_XXS && T != Type::IQ2_XS && T != Type::IQ2_S &&
+                  T != Type::IQ3_XXS && T != Type::IQ3_S) {
         return false;
     } else {
         constexpr int kU = kShortMax<T>;
@@ -1675,7 +1677,7 @@ void launch_wide_k(int cols, const GemmArgs& a, cudaStream_t stream) {
                           : launch_wide_k<T, 192>(a, stream);
 }
 
-// ---- Routed experts' gate and up with their SwiGLU in one launch (Q6_K rows of 2,048 values) ----
+// ---- Routed experts' gate and up with their SwiGLU in one launch (Q6_K or IQ rows of 2,048 values) ----
 //
 // Item i is listed expert i / (rows / 32)'s FF rows 32 (i % (rows / 32)) .. + 31, one unit of h: so every block takes
 // one row block of each expert, whatever the buckets' sizes. The item's 32 rows of gate and of up are decoded into
@@ -1686,7 +1688,8 @@ void launch_wide_k(int cols, const GemmArgs& a, cudaStream_t stream) {
 // canonical order in registers as gemm_wide_kernel does; the two warps of a slot group share its cp.async ring, met by
 // a named barrier. h = silu(gate) * up and its Q8 unit then go out as expert_h_columns writes them, the pair meeting on
 // each slot's maximum and integer sum, with no gate and up outputs. Measured (Orin, one Qwen4-35B-A3B layer, 4,096
-// tokens x 8 routes, skewed buckets, 2026-12-08): gate, up and expert_h_columns 22.9 ms -> 18.5 ms.
+// tokens x 8 routes, skewed buckets, 2026-12-08): gate, up and expert_h_columns 22.9 ms -> 18.5 ms. The IQ formats
+// (blocks of 256 values) take the same items, their outputs made with Fmt::value.
 struct SwigluArgs {
     const uint8_t* const* gate;
     const uint8_t* const* up;
@@ -1703,6 +1706,8 @@ constexpr int kSwScale = kSwUnits * 8 * 16, kSwD = kSwUnits / 8 * 8 * 32;
 constexpr int kSwMax = 4 * 2 * 16 * 8, kSwOut = 4 * 16 * 32, kSwRing = 4 * kSwStages * kSwStage * kSwSlot;
 constexpr int kSwShared = 4 * kSwTile + kSwScale + kSwD + kSwUnits * 4 + kSwMax + kSwOut + kSwRing;
 static_assert(64 * 240 <= kSwRing, "the last raw chunk is staged in the rings");
+template <Type T>
+constexpr int kSwPitch = T == Type::Q6_K ? 240 : 144;  // a staged raw block's row pitch
 
 // Byte k of w as a signed int: prmt's selector nibble k + 8 replicates the byte's sign (__byte_perm drops that bit).
 template <int k>
@@ -1712,8 +1717,11 @@ __device__ __forceinline__ int signed_byte(uint32_t w) {
     return d;
 }
 
+template <Type T>
 __global__ void __launch_bounds__(kSwThreads, 1) gemm_swiglu_kernel(SwigluArgs a) {
-    using F = Fmt<Type::Q6_K>;
+    using F = Fmt<T>;
+    constexpr int kPitch = kSwPitch<T>;
+    static_assert(F::kUnits == 8 && (F::kBytes + 30) / 16 * 16 <= kPitch && 16 * kPitch <= 4096);
     extern __shared__ uint4 smem[];
     uint8_t* const frag = reinterpret_cast<uint8_t*>(smem);  // tiles [matrix][m-tile]: [unit][32 lanes][16 B]
     uint32_t* const scale = reinterpret_cast<uint32_t*>(frag + 4 * kSwTile);      // [unit][g][m-tile][matrix]
@@ -1738,25 +1746,25 @@ __global__ void __launch_bounds__(kSwThreads, 1) gemm_swiglu_kernel(SwigluArgs a
         const uint8_t *const gate = a.gate[e] + row0 * a.row_bytes, *const up = a.up[e] + row0 * a.row_bytes;
         const auto row_of = [&](int r) { return (r < 32 ? gate : up) + (r % 32) * a.row_bytes; };  // gate's 32, up's
         const auto staged = [&](int c, int r) {  // raw chunk c of row r
-            return c < 7 ? frag + r / 16 * kSwTile + (c + 1) * 4096 + r % 16 * 240 : ring + r * 240;
+            return c < 7 ? frag + r / 16 * kSwTile + (c + 1) * 4096 + r % 16 * kPitch : ring + r * kPitch;
         };
-        // this thread copies row tid / 4's lines tid % 4 + 4 k of each chunk (15 lines of 16 B hold a block from its
-        // offset)
+        // this thread copies row tid / 4's lines tid % 4 + 4 k of each chunk (15 lines of 16 B hold a Q6_K block from
+        // its offset)
         const int crow = static_cast<int>(threadIdx.x) / 4, cline = static_cast<int>(threadIdx.x) % 4;
         const uint8_t* const crun = row_of(crow);
         for (int c = 0; c < 8; ++c) {
-            const uint8_t* run = crun + 210 * c;
+            const uint8_t* run = crun + F::kBytes * c;
             const uint8_t* base = run - (reinterpret_cast<uintptr_t>(run) & 15);
             uint8_t* const dst = staged(c, crow);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int j = cline + 4 * k;
-                if (base + 16 * j < run + 210)
+                if (base + 16 * j < run + F::kBytes)
                     copy16(dst + 16 * j, base + 16 * j);
             }
             copy_commit();
         }
-        // a block's offset in its 16-byte line, per matrix: rows are 1,680 bytes apart, blocks 210 (2 mod 16)
+        // a block's offset in its 16-byte line, per matrix: rows are 8 blocks apart (a multiple of 16 bytes)
         const auto off_gate = static_cast<int>(reinterpret_cast<uintptr_t>(gate) & 15);
         const auto off_up = static_cast<int>(reinterpret_cast<uintptr_t>(up) & 15);
 #pragma unroll
@@ -1780,10 +1788,12 @@ __global__ void __launch_bounds__(kSwThreads, 1) gemm_swiglu_kernel(SwigluArgs a
             __syncthreads();  // chunk c is in; chunk c - 1 is decoded, so its memory takes chunk c's fragments
 #pragma unroll
             for (int tile = 0; tile < 4; ++tile) {  // [matrix][m-tile]: rows 16 tile + g, + 8; unit 8 c + warp
-                const int s = warp, o = ((tile < 2 ? off_gate : off_up) + 2 * c) & 15;
-                // rows 240 bytes apart (60 words: 28 banks on), so the 8 rows of a warp's loads fall in distinct banks
-                const uint8_t* ra = (c < 7 ? frag + tile * kSwTile + (c + 1) * 4096 : ring + tile * 3840) + g * 240 + o;
-                const uint8_t* rb = ra + 8 * 240;
+                const int s = warp, o = ((tile < 2 ? off_gate : off_up) + F::kBytes * c) & 15;
+                // rows 240 bytes apart (60 words: 28 banks on), 144 for the IQ formats' shorter blocks (36 words: 4
+                // banks on), so the 8 rows of a warp's loads fall in distinct banks
+                const uint8_t* ra =
+                    (c < 7 ? frag + tile * kSwTile + (c + 1) * 4096 : ring + tile * 16 * kPitch) + g * kPitch + o;
+                const uint8_t* rb = ra + 8 * kPitch;
                 uint32_t a0, a1, a2, a3;
                 F::words(ra, s, t, a0, a2);
                 F::words(rb, s, t, a1, a3);
@@ -1791,9 +1801,15 @@ __global__ void __launch_bounds__(kSwThreads, 1) gemm_swiglu_kernel(SwigluArgs a
                 *reinterpret_cast<uint4*>(frag + tile * kSwTile + u * 512 + 16 * lane) = make_uint4(a0, a1, a2, a3);
                 if (t == 0) {
                     scale[(u * 8 + g) * 4 + slot] = F::record(ra, rb, s).z;
-                    if (s == 0)
-                        dq[(c * 8 + g) * 4 + slot] = make_float2(f16_to_f32(static_cast<uint16_t>(load_u16(ra + 208))),
-                                                                 f16_to_f32(static_cast<uint16_t>(load_u16(rb + 208))));
+                    if constexpr (T == Type::Q6_K) {
+                        if (s == 0)
+                            dq[(c * 8 + g) * 4 + slot] =
+                                make_float2(f16_to_f32(static_cast<uint16_t>(load_u16(ra + 208))),
+                                            f16_to_f32(static_cast<uint16_t>(load_u16(rb + 208))));
+                    } else if (s == 0) {  // the IQ formats keep their records' F16 bits, for Fmt::value
+                        const uint4 r = F::record(ra, rb, s);
+                        dq[(c * 8 + g) * 4 + slot] = make_float2(__uint_as_float(r.x), __uint_as_float(r.y));
+                    }
                 }
             }
         }
@@ -1849,18 +1865,37 @@ __global__ void __launch_bounds__(kSwThreads, 1) gemm_swiglu_kernel(SwigluArgs a
                             xb[n] = *reinterpret_cast<const uint2*>(st + (8 * n + g) * 32 + 8 * t);
                             dx[n] = *reinterpret_cast<const float2*>(st + 512 + (8 * n + 2 * t) * 4);
                         }
-                        int h0[4][4], h1[4][4];
+                        int h0[4][4], h1[4][4] = {};
 #pragma unroll
                         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
                             for (int n = 0; n < 2; ++n) {
-                                mma16(h0[2 * mi + n], fr[mi].x, fr[mi].y, xb[n].x);
-                                mma16(h1[2 * mi + n], fr[mi].z, fr[mi].w, xb[n].y);
+                                if constexpr (F::kHalves) {
+                                    mma16(h0[2 * mi + n], fr[mi].x, fr[mi].y, xb[n].x);
+                                    mma16(h1[2 * mi + n], fr[mi].z, fr[mi].w, xb[n].y);
+                                } else {
+                                    mma32(h0[2 * mi + n], fr[mi], xb[n]);
+                                }
                             }
                         if (step % kSwStage == kSwStage - 1) {  // the stage is read: wait for the next one
                             copy_wait<kSwStages - 2>();
                             sync_pair();
                             issue(pass * (kSwUnits / kSwStage) + (16 * ga + step) / kSwStage + kSwStages);
+                        }
+                        if constexpr (T != Type::Q6_K) {  // Fmt::value of matrix mi's record for rows g, g + 8
+#pragma unroll
+                            for (int mi = 0; mi < 2; ++mi) {
+                                const uint4 r =
+                                    make_uint4(__float_as_uint(mi == 0 ? dd.x : dd.z),
+                                               __float_as_uint(mi == 0 ? dd.y : dd.w), mi == 0 ? sc.x : sc.y, 0);
+#pragma unroll
+                                for (int n = 0; n < 2; ++n)
+#pragma unroll
+                                    for (int q = 0; q < 4; ++q)
+                                        s[2 * mi + n][q] += F::value(r, q / 2, h0[2 * mi + n][q], h1[2 * mi + n][q],
+                                                                     q % 2 == 0 ? dx[n].x : dx[n].y, 0);
+                            }
+                            continue;
                         }
                         // the two int8 scales of rows g (bytes 0, 1) and g + 8 (bytes 2, 3), sign-extended
                         int sv[2][4];
@@ -2899,19 +2934,42 @@ void gemm_q8_experts(Type type, const uint8_t* const* table, const ExpertBuckets
     }
 }
 
-bool expert_swiglu_columns(Type type, const uint8_t* const* gate, const uint8_t* const* up, const ExpertBuckets& b,
-                           int rows, int cols, const Q8Columns& x, const Q8Columns& h, cudaStream_t stream) {
-    if (type != Type::Q6_K || cols != kSwUnits * 32 || rows % kSwRows != 0 || x.units != cols / 32 ||
-        h.units != rows / 32)
-        return false;
+template <Type T>
+bool launch_swiglu(SwigluArgs a, int cols, cudaStream_t stream) {
+    a.row_bytes = int64_t{cols / 256} * Fmt<T>::kBytes;
     static int sms = 0;
     if (sms == 0) {
         TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         TORCH_CUDA_CHECK(
-            cudaFuncSetAttribute(gemm_swiglu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSwShared));
+            cudaFuncSetAttribute(gemm_swiglu_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSwShared));
     }
-    gemm_swiglu_kernel<<<sms, kSwThreads, kSwShared, stream>>>({gate, up, b, rows, int64_t{cols / 256} * 210, x, h});
+    gemm_swiglu_kernel<T><<<sms, kSwThreads, kSwShared, stream>>>(a);
     return true;
+}
+
+bool expert_swiglu_columns(Type type, const uint8_t* const* gate, const uint8_t* const* up, const ExpertBuckets& b,
+                           int rows, int cols, const Q8Columns& x, const Q8Columns& h, cudaStream_t stream) {
+    if (cols != kSwUnits * 32 || rows % kSwRows != 0 || x.units != cols / 32 || h.units != rows / 32)
+        return false;
+    const SwigluArgs a{gate, up, b, rows, 0, x, h};
+    switch (type) {
+        case Type::Q6_K:
+            return launch_swiglu<Type::Q6_K>(a, cols, stream);
+        case Type::IQ3_S:
+            return launch_swiglu<Type::IQ3_S>(a, cols, stream);
+        case Type::IQ3_XXS:
+            return launch_swiglu<Type::IQ3_XXS>(a, cols, stream);
+        case Type::IQ2_S:
+            return launch_swiglu<Type::IQ2_S>(a, cols, stream);
+        case Type::IQ2_XS:
+            return launch_swiglu<Type::IQ2_XS>(a, cols, stream);
+        case Type::IQ2_XXS:
+            return launch_swiglu<Type::IQ2_XXS>(a, cols, stream);
+        case Type::IQ1_M:
+            return launch_swiglu<Type::IQ1_M>(a, cols, stream);
+        default:
+            return false;
+    }
 }
 
 void gemm_q8_collapse(const uint8_t* w, int cols, const Q8Columns& x, const float* xn, const CollapseNorm& norm,

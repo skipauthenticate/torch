@@ -360,6 +360,13 @@ Both draft layers gave the same tokens; the installer passes the Q8_0 file. On r
   matrices take 1,363 ms instead of 1,728 and the prompt 4.50 s instead of 4.88, and the README command's prompts run
   at 877 tok/s instead of 814 (911 instead of 843 with `--fast-prefill`). Qwen3.8 IQ3_S's Q4_K and Q5_K rows of 2,560
   and 6,144 values gain the same formula: on a 4,096-token prompt its dense matrices take 2,273 ms instead of 2,448.
+  The routed experts' IQ formats also take the prompt kernels of Q6_K experts: the down rows of 512 values the one
+  in which every lane holds one unit of a row, gate, up and SwiGLU one launch. One layer's experts over 4,096
+  columns (synthetic weights, 8 routes a column) take 25.4 ms instead of 36.7 in IQ3_S, 27.0 instead of 37.1 in
+  IQ3_XXS, 28.5 instead of 39.5 in IQ2_S, 28.5 instead of 39.2 in IQ2_XS, 25.3 instead of 36.7 in IQ2_XXS and 28.0
+  instead of 46.6 in IQ1_M (Q6_K: 27.6). On review-1 (one session on 2026-12-20, the same tokens) the experts take
+  1,080 ms instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s
+  instead of 876 (1,034 instead of 911 with `--fast-prefill`; 0.8.20's release gate).
 - **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
   107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
 - **Fused expert launches**: the experts now run in `moe_gate_up` and `moe_down` as Q6_K's do
