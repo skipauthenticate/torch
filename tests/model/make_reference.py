@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes a model-parity reference (parity.py's format) from the second implementation's HTTP server (its /tokenize
 and /completion endpoints, with n_probs): the prompts of an existing reference, each tokenized by the server, its
-greedy continuation and the top-5 log-probabilities at every step. The server's end-of-text token is banned
+greedy continuation and the top-5 log-probabilities at every step. The server's end-of-generation tokens are banned
 (ignore_eos), so where the model would end, the continuation takes the next most likely token.
 
   make_reference.py --server http://127.0.0.1:8090 --prompts tests/model/reference.json --out REF.json [--steps 32]
@@ -62,8 +62,8 @@ def main():
         return
     with urllib.request.urlopen(a.server + "/props", timeout=60) as resp:
         props = json.loads(resp.read())
-    banned = set(post(a.server, "/tokenize", {"content": props["eos_token"], "add_special": False,
-                                              "parse_special": True})["tokens"])
+    eos = set(post(a.server, "/tokenize", {"content": props["eos_token"], "add_special": False,
+                                           "parse_special": True})["tokens"])
     for entry in json.load(open(a.prompts)):
         tokenize = lambda text: post(a.server, "/tokenize", {"content": text, "add_special": False,  # noqa: E731
                                                              "parse_special": True})["tokens"]
@@ -90,6 +90,10 @@ def main():
                                            "post_sampling_probs": False})
         steps = [{"id": p["id"], "top": [[t["id"], t["logprob"]] for t in p["top_logprobs"]]}
                  for p in r["completion_probabilities"]]
+        # ignore_eos bans every end-of-generation token, not only /props' eos_token: the response's settings list
+        # each with a bias of -inf (null in JSON)
+        biases = r.get("generation_settings", {}).get("logit_bias", [])
+        banned = eos | {b["token"] for b in biases if b["bias"] in (None, float("-inf"))}
         if len(steps) != a.steps:
             raise SystemExit(f"the server generated {len(steps)} tokens for {entry['prompt'][:40]!r}, not {a.steps}")
         # greedy: no token the server may choose is more likely than its choice (a near-tie within 0.01 may be
