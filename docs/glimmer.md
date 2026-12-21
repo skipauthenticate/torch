@@ -39,8 +39,9 @@ file and are not built.
 - **Windows.** 1 to 8 columns run as the engine's window graphs; a wider window (a copy check) runs as a prompt
   chunk. Each column's result is bitwise the one-column result (`tests/parity/window_test.cpp` for the kernels,
   `torch run --window` for the model).
-- **Prompts.** Chunks of up to 4,096 tokens, run in slices of 64 columns on the windows' kernels, so a chunk's result
-  is bitwise the windows'.
+- **Prompts.** Chunks of up to 4,096 tokens. A tiled Q4_K product takes the whole chunk in one launch (`chunk_q4`:
+  output tiles of 128 rows by 128 columns, each output summed in `window_q4`'s order); the other products run in slices
+  of 64 columns on the windows' kernels. Either way a chunk's result is bitwise the windows'.
 - **Products** (`kernels/window`). At load every Q8_0 matrix, and every Q4_K matrix whose super-blocks each keep one
   scale and one min, is re-laid in place into tiles for the int8 tensor cores. The window kernels multiply a tiled
   matrix by 1 to 64 columns, each output summed in one fixed order (`window.h` states it), so no width changes a bit.

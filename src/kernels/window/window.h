@@ -101,6 +101,10 @@ void quantize_q8_blocks(const float* x, const float* up, int n, int columns, con
 // window_q8 for tile_q4_k's tiles: x.units == cols / 32.
 void window_q4(const WindowPart* parts, int count, int cols, const Q8Blocks& x, cudaStream_t stream);
 
+// window_q4 for a prompt chunk: any number of columns (x as quantize_q8_blocks writes it, not a column slice), the
+// same bits, on output tiles of 128 x 128 that read each weight once a column tile.
+void chunk_q4(const WindowPart* parts, int count, int cols, const Q8Blocks& x, cudaStream_t stream);
+
 // Muse Glimmer's attention for a decode window of 1 to 64 columns that may be a tree of candidates, on the F16 tensor
 // cores. Column c has position pos[c] (device memory; the root, column 0, at p = pos[0], and pos[c] = p + its depth)
 // and has written its key and value rows to cache row p + c; anc[c] (device) has bit j set when column j is c or one

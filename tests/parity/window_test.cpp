@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -31,6 +32,7 @@ using test::DeviceBuffer;
 namespace {
 
 constexpr int kWidths[] = {1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 63, 64};
+constexpr int kChunkWidths[] = {1, 65, 130};  // chunk_q4's: one, part of one and two column tiles of 128
 
 // GGUF Q8_0 rows: random int8 (-128 included) and F16 scales of both signs over 2^-14 .. 2^5.
 std::vector<uint8_t> random_q8_0(int rows, int cols, uint32_t seed) {
@@ -241,13 +243,14 @@ std::vector<uint8_t> random_q4_k(int rows, int cols, uint32_t seed) {
     return m;
 }
 
-// All 64 columns of activations and their blocks of 256 as the contract makes them, on the CPU: x and q [c][cols],
-// s and e [c][cols / 256]. Column 5 starts with a block of zeros.
+// `columns` columns of activations and their blocks of 256 as the contract makes them, on the CPU: x and q
+// [c][cols], s and e [c][cols / 256]. Column 5 starts with a block of zeros.
 struct Blocks {
+    int columns;
     std::vector<float> x, s, e;
     std::vector<int8_t> q;
-    Blocks(int cols, uint32_t seed)
-        : x(test::random_floats(static_cast<size_t>(cols) * kernels::kWindowMaxColumns, -3.0f, 3.0f, seed)) {
+    Blocks(int cols, uint32_t seed, int n)
+        : columns(n), x(test::random_floats(static_cast<size_t>(cols) * static_cast<size_t>(n), -3.0f, 3.0f, seed)) {
         std::fill_n(x.begin() + 5 * cols, 256, 0.0f);
         for (size_t b = 0; b < x.size() / 256; ++b) {
             float amax = 0.0f;
@@ -266,9 +269,9 @@ struct Blocks {
     }
 };
 
-// The 4-bit contract on the CPU: y[c][r] for all 64 columns.
+// The 4-bit contract on the CPU: y[c][r] for all of x's columns.
 std::vector<float> reference_q4(const std::vector<uint8_t>& raw, int rows, int cols, const Blocks& x) {
-    const int groups = cols / 256, n = kernels::kWindowMaxColumns;
+    const int groups = cols / 256, n = x.columns;
     std::vector<float> y(static_cast<size_t>(rows) * n);
     for (int r = 0; r < rows; ++r)
         for (int c = 0; c < n; ++c) {
@@ -317,10 +320,11 @@ bool same_blocks(const std::vector<uint8_t>& m, const Blocks& x, int cols, int n
     return true;
 }
 
-// Parts of the given row counts sharing one input of `cols` values, re-laid in place through a scratch of 3 tiles.
+// Parts of the given row counts sharing one input of `cols` values, re-laid in place through a scratch of 3 tiles:
+// window_q4 at widths 1-64 and chunk_q4 at kChunkWidths.
 void check_q4(const std::vector<int>& rows, int cols, uint32_t seed) {
     const int units = cols / 32;
-    const Blocks x(cols, seed);
+    const Blocks x(cols, seed, kChunkWidths[std::size(kChunkWidths) - 1]);
     const DeviceBuffer<float> xd(x.x);
     std::vector<std::vector<float>> want;
     std::vector<std::unique_ptr<DeviceBuffer<uint8_t>>> w;
@@ -333,9 +337,9 @@ void check_q4(const std::vector<int>& rows, int cols, uint32_t seed) {
         tiled = kernels::tile_q4_k(w[p]->get(), rows[p], cols, scratch.get(), scratch.bytes(), nullptr) && tiled;
     }
     CHECK(tiled);
-    int failed = 0;
+    int failed = 0, chunk_failed = 0;
     bool quantized = true;
-    for (const int n : kWidths) {
+    const auto check = [&](int n, bool chunk) {
         DeviceBuffer<uint8_t> xm(kernels::q8_blocks_bytes(units, n));
         const kernels::Q8Blocks xb = kernels::q8_blocks_at(xm.get(), units, n);
         kernels::quantize_q8_blocks(xd.get(), nullptr, cols, n, xb, nullptr);
@@ -346,20 +350,27 @@ void check_q4(const std::vector<int>& rows, int cols, uint32_t seed) {
             y.push_back(std::make_unique<DeviceBuffer<float>>(static_cast<size_t>(rows[p]) * n));
             parts.push_back({w[p]->get(), rows[p], y[p]->get()});
         }
-        kernels::window_q4(parts.data(), static_cast<int>(parts.size()), cols, xb, nullptr);
+        (chunk ? kernels::chunk_q4 : kernels::window_q4)(parts.data(), static_cast<int>(parts.size()), cols, xb,
+                                                         nullptr);
         for (size_t p = 0; p < rows.size(); ++p)
             if (!same_bits(y[p]->download().data(), want[p].data(), static_cast<size_t>(rows[p]) * n)) {
-                std::printf("  window_q4 part %zu (%d rows) differs at %d columns\n", p, rows[p], n);
-                ++failed;
+                std::printf("  %s part %zu (%d rows) differs at %d columns\n", chunk ? "chunk_q4" : "window_q4", p,
+                            rows[p], n);
+                ++(chunk ? chunk_failed : failed);
             }
-    }
+    };
+    for (const int n : kWidths)
+        check(n, false);
+    for (const int n : kChunkWidths)
+        check(n, true);
     std::string what = "window_q4 cols " + std::to_string(cols) + ", rows";
     for (const int r : rows)
         what += " " + std::to_string(r);
-    std::printf("%-56s tiles %s, blocks %s, widths 1-64 %s\n", what.c_str(), tiled ? "ok" : "FAIL",
-                quantized ? "ok" : "FAIL", failed ? "FAIL" : "ok");
+    std::printf("%-56s tiles %s, blocks %s, widths 1-64 %s, chunks %s\n", what.c_str(), tiled ? "ok" : "FAIL",
+                quantized ? "ok" : "FAIL", failed ? "FAIL" : "ok", chunk_failed ? "FAIL" : "ok");
     CHECK(quantized);
     CHECK(failed == 0);
+    CHECK(chunk_failed == 0);
 }
 
 // tile_q4_k leaves a matrix with one non-uniform super-block as it was; quantize_q8_blocks with `up` is swiglu, then
@@ -604,6 +615,7 @@ int main() {
         check_q4({96, 16, 48, 112}, 6656, 61u);
         check_q4({208}, 4096, 71u);
         check_q4({64, 32}, 19968, 81u);
+        check_q4({2048}, 256, 101u);  // more output tiles than SMs: a block takes several
         check_q4_edges(91u);
         check_attention();
     } catch (const std::exception& e) {
