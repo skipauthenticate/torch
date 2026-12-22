@@ -35,6 +35,8 @@ class DraftWeights;
 
 // The widest verify window: tokens run through the model in one pass (architecture decision 2).
 inline constexpr int kMaxColumns = 8;
+// The most positions of one prefill chunk whose taps (Options::taps) it keeps: the block drafter's window.
+inline constexpr int kTapRows = 2048;
 // The widest prefill chunk (Options::prefill_columns).
 inline constexpr int kMaxPrefillColumns = 4096;
 
@@ -52,6 +54,10 @@ struct Options {
     // Memory the caller allocates once the model is built (the draft layer, draft.h): budget lines, and room the
     // top-up after loading leaves free.
     std::vector<Reservation> reserve;
+    // The block drafter's inputs (model/block_draft.h), on a dense model with one slot: every window and prefill
+    // chunk copies the residual entering these layers, 0-based and in this order, into taps(). Empty: none.
+    // Copies only; the output does not change.
+    std::vector<int> taps;
     // After each window, up to this many of the experts it read from the SSD take the slots of the least recently
     // routed resident experts of their layers (core/swaps.h); 0: residency stays as placed. Output does not change.
     int swaps_per_window = 0;
@@ -181,15 +187,20 @@ public:
     // keeps them all; every token's state is bitwise what feeding them in windows gives. Afterwards argmax(0) and
     // logits(0) are the last token's. Errors as decode().
     // A nonempty predictions span (up to copy_window_limit() tokens) checks each position: token t + 1 against
-    // prediction t. The chunk keeps its tokens up to the first wrong one (all of them when none is), bitwise the
-    // state a chunk of just those leaves. The preceding prompt checkpoint stays.
-    // With draws, a prediction is the request's own draw at its position (sample()'s, without penalties: their
+    // prediction t. The chunk keeps its tokens up to the first wrong one (all of them when none is; none after a
+    // predicted end of sequence), bitwise the state a chunk of just those leaves. The preceding prompt checkpoint
+    // stays. With draws, a prediction is the request's own draw at its position (sample()'s, without penalties: their
     // history counts follow one window's columns), otherwise the argmax.
     // With Options::images, a nonempty rows span (one pointer per token) marks image tokens: column t with rows[t] set
     // takes the n_embd floats there (the vision encoder's, host memory) instead of the token embedding, and the
     // n-gram embedding reads Config::image_token at its position, whatever tokens[t] holds.
+    // A dense model's checked chunk may be a tree of candidates (parent, one per token, as kernels::window_tree takes
+    // it: up to 64 tokens, each after its parent, token 0 the root): token t runs at the position after its parent's,
+    // and the chunk keeps the path from token 0 whose every token is its parent's prediction, as consecutive positions
+    // (its K/V rows and taps moved there); predictions[i] becomes the path's i-th token's prediction.
     bool prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions = {},
-                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr) noexcept;
+                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr,
+                 std::span<const int32_t> parent = {}) noexcept;
     // Options::images: the images of the sequence from now on, in sequence order (an empty span: none). Their tokens
     // take M-RoPE positions in every later window, chunk and draft pass, and the text after them is shifted by their
     // delta (kernels/attention/mrope.h). A request sets it before feeding; tokens already fed keep their positions.
@@ -242,6 +253,14 @@ public:
     const Weights& weights() const noexcept;
     CUstream_st* stream() const noexcept;
     const float* residual(int column = 0) const noexcept;
+    // Options::taps on the GPU: what the last window or prefill chunk copied. Row r (of taps_count()) is position
+    // taps_position() + r, Options::taps.size() x n_embd floats, the layers side by side. A window copies all its
+    // columns; a chunk only those at set_taps_from()'s position and later, the last kTapRows of them. Valid until
+    // the next window or chunk.
+    const float* taps() const noexcept;
+    int taps_position() const noexcept;
+    int taps_count() const noexcept;
+    void set_taps_from(int position) noexcept;
 
     // Starts a new, empty sequence; with Options::lend_from, the KV cache's tail holds experts again from there.
     void reset();

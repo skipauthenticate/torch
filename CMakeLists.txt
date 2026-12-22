@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(torch VERSION 0.8.20 LANGUAGES CXX)
+project(torch VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +61,7 @@ add_library(torch_core STATIC
   src/gguf/gguf.cpp
   src/gguf/tokenizer_export.cpp
   src/model/config.cpp
+  src/model/draft_vocab.cpp
   src/model/window_policy.cpp
   src/runtime/direct_io.cpp
   src/runtime/hedged_reads.cpp
@@ -87,6 +88,7 @@ if(TORCH_CUDA)
     src/kernels/gemm/gemm.cu
     src/kernels/gemm/gemm_bf16_tc.cu
     src/kernels/attention/attention.cu
+    src/kernels/attention/attention128.cu
     src/kernels/deltanet/deltanet.cu
     src/kernels/hc/hc.cu
     src/kernels/indexer/indexer.cu
@@ -96,8 +98,16 @@ if(TORCH_CUDA)
     src/kernels/vision/vision.cu
     src/kernels/sampling/argmax.cu
     src/kernels/sampling/bounded_argmax.cu
+    src/kernels/block_draft/block_draft.cu
+    src/model/block_draft.cpp
     src/model/draft.cpp
     src/kernels/sampling/sample.cu
+    src/kernels/window/window.cu
+    src/kernels/window/window_attention.cu
+    src/kernels/window/chunk_attention.cu
+    src/kernels/window/chunk_q4.cu
+    src/kernels/window/chunk_q8.cu
+    src/kernels/window/window_q4.cu
     src/model/model.cpp
     src/model/vision.cpp
     src/model/weights.cpp

@@ -208,10 +208,9 @@ struct Engine {
     std::vector<std::unique_ptr<runtime::Generator>> generators;
     Engine(const char* path, const char* context, const char* draft_file, const char* vocab_file, int n,
            const runtime::PrefixOptions& prefix = {}) {
-        std::ifstream in(vocab_file);
-        for (long id; in >> id;)
-            vocab.push_back(static_cast<int32_t>(id));
-        variants[0].head_rows = std::min<int>(81920, static_cast<int>(vocab.size()));
+        const model::DraftVocab list = model::read_draft_vocab(vocab_file);
+        variants[0].head_rows = std::min<int>(81920, static_cast<int>(list.ids.size()));
+        vocab = model::head_ids(variants, list);  // as the C API: the list's rows, then its extra ones
         std::vector reserve{model::Draft::reservation(path, draft_file, variants, largest(context), n)};
         prefix.reserve(reserve);
         s = std::make_unique<Slots>(path, context, n, false, reserve);

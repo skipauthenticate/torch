@@ -8,7 +8,7 @@ add_executable(gguf_test unit/gguf_test.cpp)
 target_link_libraries(gguf_test PRIVATE torch_core)
 add_test(NAME gguf COMMAND gguf_test ${fixtures}/tiny.gguf)
 
-foreach(name budget ple_rows window_policy swaps tokenizer_export prefix_index config sha256)
+foreach(name budget ple_rows window_policy draft_vocab swaps tokenizer_export prefix_index config sha256)
   add_executable(${name}_test unit/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE torch_core)
   add_test(NAME ${name} COMMAND ${name}_test)
@@ -45,7 +45,11 @@ add_test(NAME inspect_header_only
          COMMAND sh -c "head -c 600 \"$0\" > \"$1\" && \"$2\" inspect --header-only \"$1\" && ! \"$2\" inspect \"$1\""
                  ${fixtures}/tiny.gguf ${cut} $<TARGET_FILE:torch>)
 
-set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
+# --check opens the model as loading does, so tiny.gguf (shard 1 of 2, under another name) is refused for that.
+add_test(NAME inspect_check COMMAND torch inspect --check ${fixtures}/tiny.gguf)
+set_tests_properties(inspect_check PROPERTIES PASS_REGULAR_EXPRESSION "so the other shards cannot be found")
+
+set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy draft_vocab swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only inspect_check PROPERTIES LABELS unit)
 
 if(TORCH_FUZZ)
   add_executable(gguf_fuzz fuzz/gguf_fuzz.cpp)
@@ -62,7 +66,8 @@ target_compile_options(torch_engine_stub PRIVATE -Wall -Wextra $<$<BOOL:${TORCH_
 
 # GPU kernels against their CPU references (synthetic data; the Orin only).
 if(TORCH_CUDA)
-  foreach(name gemv gemm norm hc expand deltanet attention moe ple argmax bounded_argmax gate sample indexer vision)
+  foreach(name gemv gemm norm hc expand deltanet attention attention128 moe ple argmax bounded_argmax gate sample indexer
+               vision window block_draft)
     add_executable(${name}_test parity/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE torch_engine)
     add_test(NAME ${name} COMMAND ${name}_test)
@@ -79,6 +84,8 @@ if(TORCH_CUDA)
 
   add_executable(copy_window_test model/copy_window_test.cpp)
   target_link_libraries(copy_window_test PRIVATE torch_engine)
+  add_executable(block_draft_check model/block_draft_check.cpp)
+  target_link_libraries(block_draft_check PRIVATE torch_engine)
   add_executable(repeat_prefill_test model/repeat_prefill_test.cpp)
   target_link_libraries(repeat_prefill_test PRIVATE torch_engine)
   add_executable(batch_test model/batch_test.cpp)

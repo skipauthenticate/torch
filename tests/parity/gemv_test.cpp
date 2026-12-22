@@ -910,7 +910,8 @@ int main() {
             check_columns(Type::Q8_0, rows, 2048);
         check_columns(Type::Q8_0, 2048, 4096);
         check_columns(Type::Q8_0, 2049, 4096);
-        check_columns(Type::Q6_K, 37, 6144);  // eight columns of activations past 48 KB of shared memory
+        check_columns(Type::Q8_0, 37, 19968);  // Muse Glimmer's FFN down: 8 columns run as launches of 5 and 3
+        check_columns(Type::Q6_K, 37, 6144);   // eight columns of activations past 48 KB of shared memory
         // Q8_0 at the shapes of a file that stores them so (rows x cols): a hyper-connection mixer's down and up, the
         // PLE block's key and value, the shared expert's down
         for (const auto& [rows, cols] : {std::pair{320, 10240}, {10240, 320}, {10240, 2560}, {2560, 2560}, {2560, 640}})

@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,6 +16,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "model/block_draft.h"
 #include "model/draft.h"
 #include "model/model.h"
 #include "model/vision.h"
@@ -184,14 +184,10 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         std::vector<int32_t> vocab;
         if (o->draft) {
             variants[0].head_rows = o->draft_head_rows;
-            if (o->draft_vocab) {
-                std::ifstream in(o->draft_vocab);
-                if (!in)
-                    throw Error(std::string("Cannot read ") + o->draft_vocab + ".");
-                for (long id; in >> id;)
-                    vocab.push_back(static_cast<int32_t>(id));
-            }
+            if (o->draft_vocab)  // the list's rows, then its extra ones (model::DraftVocab)
+                vocab = model::head_ids(variants, model::read_draft_vocab(o->draft_vocab));
             opt.reserve.push_back(model::Draft::reservation(opt.model, o->draft, variants, opt.context, opt.slots));
+            opt.taps = model::Draft::taps(o->draft);
         }
         const char* vision = !abi1 && !abi2 && !abi3 ? o->vision : nullptr;
         const int vision_tokens = vision && o->vision_max_tokens > 0 ? o->vision_max_tokens : kVisionTokens;
@@ -337,7 +333,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                 r.checkpoints.emplace_back(static_cast<size_t>(p->checkpoints[i]),
                                            static_cast<PrefixKind>(p->checkpoint_kinds[i]));
         const torch_engine_on_allowed allowed = abi8 ? p->allowed : nullptr;  // one token at a time
-        r.spec = p->speculative && !allowed ? kSpecDrafts : 0;
+        const bool block = !e->drafts.empty() && e->drafts[0]->block();
+        r.spec = p->speculative && !allowed ? (block ? model::BlockDraft::kDrafts : kSpecDrafts) : 0;
         r.copy_depth = r.spec ? model::kMaxColumns - 1 : 0;
         // Long copied passages, checked up to copy_window_limit() positions at once (the generator decides when), for
         // every speculative request of an ABI 3 caller: TORCH_ENGINE_SPECULATIVE_BUFFERED no longer differs.

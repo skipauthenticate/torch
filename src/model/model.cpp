@@ -38,6 +38,7 @@
 #include "kernels/sampling/argmax.h"
 #include "kernels/sampling/bounded_argmax.h"
 #include "kernels/sampling/sample.h"
+#include "kernels/window/window.h"
 #include "model/weights.h"
 #include "runtime/direct_io.h"
 #include "runtime/expert_store.h"
@@ -162,11 +163,11 @@ struct State {
     }
 };
 
-// A chunk's product workspace (Buffers::q8_columns): Q8 columns of hc * n_embd values, and room for a BF16 PLE key
-// projection's (hc * n_embd rows of n_embd values) packed weights.
+// A chunk's product workspace (Buffers::q8_columns): Q8 columns of hc * n_embd values (a dense model's: of its FFN
+// width), and room for a BF16 PLE key projection's (hc * n_embd rows of n_embd values) packed weights.
 size_t chunk_workspace_bytes(const Config& c, int chunk) {
     const int HCD = c.hc * c.n_embd;
-    const size_t q8 = kernels::q8_columns_bytes(HCD / 32, chunk);
+    const size_t q8 = kernels::q8_columns_bytes((c.dense() ? c.n_ff : HCD) / 32, chunk);
     return c.ple_ngram > 0 ? std::max(q8, kernels::gemm_bf16_workspace_bytes(HCD, c.n_embd)) : q8;
 }
 
@@ -206,6 +207,9 @@ struct Buffers {
     // and its routed experts: the routes' buckets, each slot's input re-laid, the gate and up products (the gate's
     // becomes h), h quantized and re-laid, and the device table of the experts' matrices ([3][n_expert]).
     uint8_t* q8_columns = nullptr;
+    // A dense model's block input (mixed) as Q8 columns, which its tiled products read (Matrix::tiles); q8_columns then
+    // holds the second product's input (the attention output, or h), for windows too.
+    uint8_t* q8_mixed = nullptr;
     uint8_t *route_buckets = nullptr, *q8_routes = nullptr, *q8_h_routes = nullptr;
     float *gate_routes = nullptr, *up_routes = nullptr;
     const uint8_t** expert_table = nullptr;
@@ -230,12 +234,14 @@ struct Buffers {
         const size_t CC = static_cast<size_t>(c.conv_channels());
         const size_t HV = static_cast<size_t>(c.ssm_v_heads), DS = static_cast<size_t>(c.ssm_head_dim);
         const size_t V = HV * DS, K = static_cast<size_t>(c.n_expert_used), FF = static_cast<size_t>(c.n_ff_expert);
-        const size_t SH = static_cast<size_t>(c.n_ff_shared), N = static_cast<size_t>(chunk);
+        // shared_g, shared_u and shared_h are a dense model's FFN (Impl::dense_ffn)
+        const size_t SH = static_cast<size_t>(c.dense() ? c.n_ff : c.n_ff_shared), N = static_cast<size_t>(chunk);
         pos = d.cols<int32_t>(1);
         res = d.cols<float>(HCD), mixed = d.cols<float>(E), inject = d.cols<float>(static_cast<size_t>(c.hc));
         out = d.cols<float>(E), embd = d.cols<float>(E), ple_embd = d.cols<float>(E), ple_x = d.cols<float>(HCD);
         q8 = d.cols<BlockQ8>(E / 32), q8_x = d.cols<BlockQ8>(std::max(V, HD) / 32), q8_wide = d.cols<BlockQ8>(HCD / 32);
         q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, chunk));
+        q8_mixed = c.dense() ? d.take<uint8_t>(kernels::q8_columns_bytes(c.n_embd / 32, chunk)) : nullptr;
         logits = d.take<float>(static_cast<size_t>(c.n_vocab));  // the head runs for the chunk's last column only
         argmax = d.take<kernels::ArgmaxResult>(1),
         argmax_scratch = d.take<kernels::ArgmaxResult>(kernels::kArgmaxBlocks);
@@ -313,7 +319,12 @@ struct Buffers {
             idx_k_raw = d.cols<float>(kernels::kIndexDim);
             idx_q = d.cols<float>(kernels::kIndexHeads * kernels::kIndexDim);
         }
-        if (sparse) {
+        if (c.dense()) {
+            attn_scratch = d.take<float>(static_cast<size_t>(
+                kernels::window_attention_scratch_floats(context, c.sliding_window, kernels::kWindowMaxColumns)));
+            q8_columns = d.take<uint8_t>(chunk_workspace_bytes(c, kMaxColumns));  // one each for the whole window
+            q8_mixed = d.take<uint8_t>(kernels::q8_columns_bytes(c.n_embd / 32, kMaxColumns));
+        } else if (sparse) {
             idx_scores = d.take<float>(static_cast<size_t>(kernels::index_score_floats(context, kMaxColumns)));
             cells.blocks = d.take<int32_t>(kMaxColumns * kernels::kIndexTopBlocks);
             cells.info = d.take<int32_t>(kMaxColumns * 4);
@@ -325,7 +336,7 @@ struct Buffers {
         }
         router = d.cols<float>(static_cast<size_t>(c.n_expert)), weights = d.cols<float>(K);
         ids = d.cols<int32_t>(K), h = d.cols<float>(K * FF), y = d.cols<float>(K * E);
-        const size_t SH = static_cast<size_t>(c.n_ff_shared);
+        const size_t SH = static_cast<size_t>(c.dense() ? c.n_ff : c.n_ff_shared);  // as lay_out_chunk
         shared_g = d.cols<float>(SH), shared_u = d.cols<float>(SH), shared_h = d.cols<float>(SH);
         shared_y = d.cols<float>(E), shared_gate = d.cols<float>(1);
         key = d.cols<float>(HCD), key_n = d.cols<float>(HCD), value = d.cols<float>(E), query = d.cols<float>(HCD);
@@ -518,6 +529,16 @@ struct Model::Impl {
     int initial_columns = 0;             // ordinary prompt positions or the distinct text tokens
     std::future<double> chunk_ple_read;  // the chunk's PLE rows into chunk_ple (ms), joined by ple_rows_in
     int32_t* chunk_pos = nullptr;        // [chunk_cap]
+    // A dense model's window_attention ancestors for a chain of kWindowMaxColumns columns, then those of the current
+    // tree chunk (prefill with parent; device).
+    uint64_t* chain = nullptr;
+    bool tree_chunk = false;  // the chunk being enqueued is a tree: its attention reads the tree's ancestors
+    // Options::taps: [tap_cap][tap_layers.size()][n_embd] F32 on the GPU, the copied residuals (Model::taps).
+    std::vector<int> tap_layers;
+    float* tap_rows = nullptr;
+    int tap_cap = 0, tap_from = 0;    // rows held; a chunk copies its columns at position tap_from and later
+    int tap_first = 0;                // the column the running window or chunk copies from
+    int tap_pos0 = 0, tap_count = 0;  // the rows the last window or chunk copied
     // The routed experts of a chunk's layer: their route counts, and each pass's experts and matrix table on the host,
     // a ring of kTableRing (a pass's copies to the GPU read them after the host has moved on).
     static constexpr int kTableRing = 4;
@@ -534,6 +555,7 @@ struct Model::Impl {
     // A check that meets a wrong token replays them over the columns before it (keep_columns).
     static constexpr int kCopyColumns = 256;  // the widest checked chunk
     uint8_t* kept = nullptr;
+    bool checks = false;  // copied passages are checked (Options::logits and fast_prefill off)
     std::vector<float*> kept_qkv, kept_alpha, kept_beta, shared_inputs;
     std::vector<uint16_t*> kept_raw;
     bool keeping = false;  // the chunk being enqueued is a checked one
@@ -750,8 +772,8 @@ struct Model::Impl {
                             " positions, under 2^31 halves per layer.");
             if (o.lend_from > 0)
                 throw Error("Paged KV cannot lend the KV cache's tail to experts.");
-            for (const int n : contexts)
-                if (n % kernels::kKvPageRows != 0 || !sparse_attention(cfg, n))
+            for (const int n : contexts)  // (a dense model's attention reads pages at any context)
+                if (n % kernels::kKvPageRows != 0 || !(sparse_attention(cfg, n) || cfg.dense()))
                     throw Error("Paged KV needs contexts that are multiples of " +
                                 std::to_string(kernels::kKvPageRows) + " and above " +
                                 std::to_string(cfg.indexer_top_k) + " tokens.");
@@ -789,14 +811,14 @@ struct Model::Impl {
         }
         const std::string each = n_slots > 1 ? " x " + std::to_string(n_slots) + " slots" : "";
         std::vector<Reservation> reservations = {
-            {"weights other than routed experts", Weights::base_bytes(cfg, file)},
+            {cfg.dense() ? "weights" : "weights other than routed experts", Weights::base_bytes(cfg, file)},
             {"KV cache and indexer keys (" + sizes + (n_slots > 1 && !mixed ? " slots" : "") +
                  (paged ? ", K/V paged from " + std::to_string(kv_rows) + " positions" : "") + ")",
              all_kv + pool_bytes},
             {"DeltaNet state and its window copy, activations",
              all_states - all_kv + n_slots * slot_host + dry.used() + HostBuffers::bytes(cfg)},
             {"expert staging (" + std::to_string(runtime::kGateSlots) + " slots), map and tables",
-             runtime::ExpertStore::fixed_bytes(cfg, file)},
+             cfg.dense() ? 0 : runtime::ExpertStore::fixed_bytes(cfg, file)},
             {"CUDA context and allocator slack", kCudaContext},
         };
         chunk_cap = o.prefill_columns;
@@ -812,15 +834,25 @@ struct Model::Impl {
                                         runtime::PrefillReads::bytes(cfg, file, o.prefill_staging)});
             reservations.push_back(
                 {"session state after a prefill (sessions" + each + ")", n_slots * snapshot_bytes()});
-            if (!o.logits && !o.fast_prefill)  // the requests that check copied passages (copy_window_limit)
+            if (!o.logits && !o.fast_prefill && !cfg.dense())  // the requests that check copied passages
                 reservations.push_back({"a checked copy's layer inputs", lay_out_kept(nullptr)});
         }
+        tap_layers = o.taps;
+        for (const int il : tap_layers)
+            if (il < 0 || il >= cfg.n_layer || !cfg.dense() || n_slots > 1)
+                throw Error("Taps are the residual entering one of a dense model's " + std::to_string(cfg.n_layer) +
+                            " layers, with one slot.");
+        tap_cap = tap_layers.empty() ? 0 : std::max(kMaxColumns, std::min(chunk_cap, kTapRows));
+        const uint64_t tap_bytes =
+            sizeof(float) * static_cast<uint64_t>(tap_cap) * tap_layers.size() * static_cast<uint64_t>(cfg.n_embd);
+        if (tap_bytes > 0)
+            reservations.push_back({"block drafter taps (" + std::to_string(tap_cap) + " positions)", tap_bytes});
         for (const Reservation& r : o.reserve) {
             reservations.push_back(r);
             reserved_later += r.bytes;
         }
         budget = plan_budget(mem_available(), kFreeFloor, std::move(reservations));
-        const Placement placement = place(o);
+        const Placement placement = cfg.dense() ? Placement{} : place(o);  // a dense model has no experts to place
 
         int least = 0, greatest = 0;
         TORCH_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
@@ -902,6 +934,11 @@ struct Model::Impl {
                 TORCH_CUDA_CHECK(cudaMemcpy(s.mrope, &s.mrope_host, sizeof(kernels::Mrope), cudaMemcpyHostToDevice));
             }
         }
+        if (tap_cap > 0) {
+            TORCH_CUDA_CHECK(cudaMalloc(&d, sizeof(float) * static_cast<size_t>(tap_cap) * tap_layers.size() *
+                                                static_cast<size_t>(cfg.n_embd)));
+            tap_rows = static_cast<float*>(d);
+        }
         if (chunk_cap > 0) {
             DeviceLayout chunk_dry(nullptr, 0, chunk_cap);
             chunk.lay_out(chunk_dry, cfg, context, chunk_cap);
@@ -935,7 +972,10 @@ struct Model::Impl {
                 s->snapshot = static_cast<uint8_t*>(d);
             }
             shared_inputs = {chunk.win_qkv[0], chunk.win_alpha[0], chunk.win_beta[0]};
-            if (!o.logits && !o.fast_prefill) {
+            checks = !o.logits && !o.fast_prefill;
+            if (checks && cfg.dense()) {
+                lay_out_kept(nullptr);  // a dense model's layers keep no inputs: K/V rows are indexed by position
+            } else if (checks) {
                 TORCH_CUDA_CHECK(cudaMalloc(&d, lay_out_kept(nullptr)));
                 kept = static_cast<uint8_t*>(d);
                 lay_out_kept(kept);
@@ -947,13 +987,24 @@ struct Model::Impl {
         }
 
         weights = std::make_unique<Weights>(cfg, file, direct, pool);
-        store = std::make_unique<runtime::ExpertStore>(cfg, weights->layers, direct, placement.resident);
-        ple = std::make_unique<runtime::PleRows>(cfg, file, direct,
-                                                 std::max(kMaxColumns, std::min(chunk_cap, kPleBatch)));
-        if (chunk_cap >= kReadAheadColumns && o.prefill_staging > 0)
-            prefill_reads = std::make_unique<runtime::PrefillReads>(weights->layers, direct, o.prefill_staging);
-        if (!o.resident)
-            top_up(placement, o.resident_total);
+        if (cfg.dense()) {
+            tile_products();
+            uint64_t bits[kernels::kWindowMaxColumns];  // a chain: column t sees columns 0 .. t
+            for (int t = 0; t < kernels::kWindowMaxColumns; ++t)
+                bits[t] = (uint64_t{2} << t) - 1;
+            TORCH_CUDA_CHECK(cudaMalloc(&d, 2 * sizeof bits));
+            chain = static_cast<uint64_t*>(d);
+            TORCH_CUDA_CHECK(cudaMemcpy(chain, bits, sizeof bits, cudaMemcpyHostToDevice));
+        }
+        if (!cfg.dense()) {  // a dense model's weights are all in the arena, and it has no PLE table
+            store = std::make_unique<runtime::ExpertStore>(cfg, weights->layers, direct, placement.resident);
+            ple = std::make_unique<runtime::PleRows>(cfg, file, direct,
+                                                     std::max(kMaxColumns, std::min(chunk_cap, kPleBatch)));
+            if (chunk_cap >= kReadAheadColumns && o.prefill_staging > 0)
+                prefill_reads = std::make_unique<runtime::PrefillReads>(weights->layers, direct, o.prefill_staging);
+            if (!o.resident)
+                top_up(placement, o.resident_total);
+        }
         // Build the optional index only out of surplus memory. Do not displace
         // experts, caller reservations, or the free-memory margin.
         static_assert(kMaxColumns == kernels::kOutputColumns);
@@ -975,6 +1026,8 @@ struct Model::Impl {
                 budget.available_after_load = mem_available();
             }
         }
+        if (o.lend_from > 0 && cfg.dense())
+            throw Error("Lending the KV cache's tail needs a model with experts.");
         if (o.lend_from > 0)
             lend(o.lend_from);
         swaps_per_window = o.swaps_per_window;
@@ -984,9 +1037,10 @@ struct Model::Impl {
         fast_prefill = o.fast_prefill || (fast && std::string(fast) == "1");
         const char* lend = std::getenv("TORCH_LEND_CHUNK");
         // the lent experts are the last prompt's, and the chunk is any slot's
-        lend_chunk_on = o.lend_chunk && n_slots == 1 && chunk_device != nullptr && !(lend && std::string(lend) == "0");
+        lend_chunk_on = o.lend_chunk && n_slots == 1 && chunk_device != nullptr &&
+                        !(lend && std::string(lend) == "0") && store != nullptr;
         const char* full = std::getenv("TORCH_SWAP_WHEN_FULL");
-        if (o.swap_when_full && o.lend_from == 0 && !(full && std::string(full) == "0"))
+        if (o.swap_when_full && o.lend_from == 0 && !(full && std::string(full) == "0") && store)
             store->on_full([this](std::span<const runtime::ExpertStore::Staged> s) { swap_staged(s, true); });
         residency.n_layer = cfg.n_layer, residency.n_expert = cfg.n_expert;
         const size_t pairs = static_cast<size_t>(cfg.n_layer) * static_cast<size_t>(cfg.n_expert);
@@ -1277,6 +1331,10 @@ struct Model::Impl {
                 cudaEventDestroy(e);
         if (chunk_device)
             cudaFree(chunk_device);
+        if (tap_rows)
+            cudaFree(tap_rows);
+        if (chain)
+            cudaFree(chain);
         if (chunk_host)
             cudaFreeHost(chunk_host);
         if (kept)
@@ -1362,14 +1420,63 @@ struct Model::Impl {
         s.window_open = false;
         TORCH_CUDA_CHECK(cudaMemsetAsync(states + s.state_offset, 0, s.st.state_bytes, stream));
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
-        store->before_window();  // swaps still queued land first
-        if (!pass_stamp)
-            store->clear_stamps();
+        if (store) {
+            store->before_window();  // swaps still queued land first
+            if (!pass_stamp)
+                store->clear_stamps();
+        }
         if (!lend_regions.empty() && lend_mark > lend_step) {  // the new sequence starts below the lent tail again
             const int moved_to = lend_mark;
             lend_mark = lend_step;
             tenants_now += lend_range(lend_step, moved_to);
         }
+    }
+
+    // A dense model's Q8_0 product matrices, and its Q4_K ones whose super-blocks are uniform (one scale and one min:
+    // the model's own INT4 grid), re-laid in place into tensor-core tiles, once (kernels/window), which its windows and
+    // chunks then multiply with the window kernels. Other matrices keep gemv_q8 and gemm_q8. token_embd stays as read:
+    // the CPU reads its rows.
+    void tile_products() {
+        void* scratch = nullptr;
+        TORCH_CUDA_CHECK(cudaMalloc(&scratch, kernels::kTileScratchBytes));
+        auto tile = [&](Matrix& m) {
+            auto* w = const_cast<uint8_t*>(m.data);
+            auto* s = static_cast<uint8_t*>(scratch);
+            if (m.type == Type::Q8_0 && kernels::window_q8_fits(m.rows, m.cols)) {
+                kernels::tile_q8_0(w, m.rows, m.cols, s, kernels::kTileScratchBytes, stream);
+                m.tiles = true;
+            } else if (m.type == Type::Q4_K && kernels::window_q4_fits(m.rows, m.cols)) {
+                m.tiles = kernels::tile_q4_k(w, m.rows, m.cols, s, kernels::kTileScratchBytes, stream);
+            }
+        };
+        for (Layer& L : weights->layers)
+            for (Matrix* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo, &L.ffn_gate, &L.ffn_up, &L.ffn_down})
+                tile(*m);
+        tile(weights->output);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaFree(scratch));
+    }
+
+    // x (n values a column) quantized to Q8 and re-laid as Q8 columns for the window kernels: the block input into
+    // q8_mixed, anything else into q8_columns.
+    kernels::Q8Columns q8_columns_of(const float* x, int n, int columns, bool quantized) {
+        BlockQ8* xq = q8_of(x);
+        if (!quantized)
+            kernels::quantize_q8(x, int64_t{n} * columns, xq, stream);
+        const kernels::Q8Columns xc =
+            kernels::q8_columns_at(x == ops->mixed ? ops->q8_mixed : ops->q8_columns, n / 32, columns);
+        kernels::q8_to_columns(xq, xc, stream);
+        return xc;
+    }
+
+    // Columns g .. g + n - 1 of x: the window kernels take up to kWindowMaxColumns at a time.
+    static kernels::Q8Columns column_slice(kernels::Q8Columns x, int g, int n) {
+        x.q += size_t{32} * static_cast<size_t>(g), x.d += g, x.sum += g, x.columns = n;
+        return x;
+    }
+    static kernels::Q8Blocks column_slice(kernels::Q8Blocks x, int g, int n) {
+        x.q += size_t{32} * static_cast<size_t>(g), x.s += g, x.e += g, x.columns = n;
+        return x;
     }
 
     // y = m . x: BF16 weights take x as F32, quantized weights take it quantized to Q8 (gemv.h).
@@ -1387,12 +1494,14 @@ struct Model::Impl {
     // With `columns`, x and every y are column 0's pointers of a window, laid out column after column (the matrices'
     // multi-column launches read each weight row once for all columns).
     void products(const float* x, std::initializer_list<Product> list, bool quantized = false, int columns = 1,
-                  kernels::Q8Columns xc = {}) {
-        Product bf16[4], q8[4];
+                  kernels::Q8Columns xc = {}, kernels::Q8Blocks xb = {}) {
+        Product bf16[4], q8[4], tiled[4];
         kernels::Q8Part parts[4];
-        int nb = 0, nq = 0, np = 0;
+        int nb = 0, nq = 0, np = 0, nt = 0;
         for (const Product& p : list)
-            (p.m->type == Type::BF16 ? bf16[nb++] : q8[nq++]) = p;
+            (p.m->tiles ? tiled[nt++] : p.m->type == Type::BF16 ? bf16[nb++] : q8[nq++]) = p;
+        if (nt > 0)
+            window_products(x, {tiled, static_cast<size_t>(nt)}, quantized, columns, xc, xb);
         BlockQ8* xq = nq > 0 ? q8_of(x) : nullptr;
         if (nq > 0 && !quantized)
             kernels::quantize_q8(x, int64_t{q8[0].m->cols} * columns, xq, stream);
@@ -1453,6 +1562,50 @@ struct Model::Impl {
                 });
             }
         });
+    }
+
+    // Products of tiled matrices (Matrix::tiles) that read the same x, those of one format in one launch per
+    // kWindowMaxColumns columns (a chunk's in one launch): Q8_0 from x as Q8 columns (xc, when given), Q4_K from x
+    // in blocks of 256 (xb, when given). Each format's activations are written in turn into the same buffer.
+    void window_products(const float* x, std::span<const Product> list, bool quantized, int columns,
+                         kernels::Q8Columns xc, kernels::Q8Blocks xb) {
+        const int n = list[0].m->cols;
+        for (const bool q4 : {false, true}) {
+            kernels::WindowPart parts[kernels::kWindowMaxParts];
+            int count = 0;
+            for (const Product& p : list)
+                if ((p.m->type == Type::Q4_K) == q4)
+                    parts[count++] = {p.m->data, p.m->rows, p.y};
+            if (count == 0)
+                continue;
+            if (!q4 && xc.q == nullptr)
+                xc = q8_columns_of(x, n, columns, quantized);
+            if (q4 && xb.q == nullptr) {
+                xb = kernels::q8_blocks_at(x == ops->mixed ? ops->q8_mixed : ops->q8_columns, n / 32, columns);
+                kernels::quantize_q8_blocks(x, nullptr, n, columns, xb, stream);
+            }
+            stage(kDense, [&] {
+                if (columns > kernels::kWindowMaxColumns) {  // a chunk: every column in one launch
+                    if (q4)
+                        kernels::chunk_q4(parts, count, n, xb, stream);
+                    else
+                        kernels::chunk_q8(parts, count, n, xc, stream);
+                    return;
+                }
+                groups(
+                    columns,
+                    [&](int g, int width) {
+                        kernels::WindowPart at[kernels::kWindowMaxParts];
+                        for (int i = 0; i < count; ++i)
+                            at[i] = {parts[i].w, parts[i].rows, parts[i].y + int64_t{g} * parts[i].rows};
+                        if (q4)
+                            kernels::window_q4(at, count, n, column_slice(xb, g, width), stream);
+                        else
+                            kernels::window_q8(at, count, n, column_slice(xc, g, width), stream);
+                    },
+                    kernels::kWindowMaxColumns);
+            });
+        }
     }
 
     // The window kernels take 1 to kMaxColumns columns: a prefill chunk runs them on its columns in groups of that many
@@ -2020,6 +2173,205 @@ struct Model::Impl {
             matvec(L.shared_down, c.shared_h, c.shared_y, false, columns);
     }
 
+    // Muse Glimmer (Config::dense(), docs/glimmer.md) over the columns of *ops: the embedding's RMS norm starts the
+    // residual; each block is attention and a SwiGLU FFN, each between two RMS norms, the norm after a block, its
+    // residual add and the next norm in one launch (add_rms_norm). Leaves each column's output norm in mixed.
+    // Options::taps: columns tap_first .. columns - 1 of the residual entering layer il, when il is a tap layer, into
+    // tap rows 0 .. columns - tap_first - 1 (Model::taps).
+    void copy_taps(int il, int columns) {
+        const auto it = std::find(tap_layers.begin(), tap_layers.end(), il);
+        if (it == tap_layers.end() || columns <= tap_first)
+            return;
+        const size_t E = static_cast<size_t>(cfg.n_embd), T = tap_layers.size();
+        const size_t k = static_cast<size_t>(it - tap_layers.begin());
+        TORCH_CUDA_CHECK(cudaMemcpy2DAsync(
+            tap_rows + k * E, sizeof(float) * T * E, ops->res + static_cast<size_t>(tap_first) * E, sizeof(float) * E,
+            sizeof(float) * E, static_cast<size_t>(columns - tap_first), cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void dense_layers(int columns) {
+        const int E = cfg.n_embd;
+        const Buffers& c = *ops;
+        layer_ = -1;
+        kernels::rms_norm(c.embd, E, nullptr, 0, nullptr, 0, c.res, E, E, columns, cfg.eps, stream);
+        kernels::rms_norm(c.res, E, weights->layers[0].attn_norm, 0, nullptr, 0, c.mixed, E, E, columns, cfg.eps,
+                          stream);
+        mark(dMixers);
+        for (int il = 0; il < cfg.n_layer; ++il) {
+            const Layer& L = weights->layers[static_cast<size_t>(il)];
+            layer_ = il;
+            copy_taps(il, columns);
+            dense_attention(L, il, columns);
+            kernels::add_rms_norm(c.res, c.out, L.post_attn_norm, cfg.post_eps, L.ffn_norm, cfg.eps, c.mixed, E,
+                                  columns, stream);
+            mark(dMixers);
+            dense_ffn(L, columns);
+            const float* next =
+                il + 1 < cfg.n_layer ? weights->layers[static_cast<size_t>(il) + 1].attn_norm : weights->output_norm;
+            kernels::add_rms_norm(c.res, c.out, L.post_ffn_norm, cfg.post_eps, next, cfg.eps, c.mixed, E, columns,
+                                  stream);
+            mark(dMixers);
+            each_column(columns, [&] { dump("residual", layer_, b.res, E); });
+        }
+        layer_ = -1;
+    }
+
+    // q, k, v and the gate from mixed; the QK norms, and on sliding blocks the rotation; each sequence's K/V rows; the
+    // gated attention over the block's window or the whole context; Wo into out.
+    void dense_attention(const Layer& L, int il, int columns) {
+        const int D = cfg.head_dim, H = cfg.n_head, HKV = cfg.n_head_kv;
+        const int64_t HD = int64_t{H} * D, KV = int64_t{HKV} * D;
+        const size_t l = static_cast<size_t>(il);
+        const Buffers& c = *ops;
+        float* gate = c.q + columns * HD;  // q's buffer holds every column's q, then every column's gate
+        products(c.mixed, {{&L.wq, c.q}, {&L.wk, c.k}, {&L.wv, c.v}, {&L.wg, gate}}, false, columns);
+        mark(dDense);
+        const int window = L.sliding ? cfg.sliding_window : 0;
+        // a Q8_0-tiled output product reads the attention output as Q8 columns, which the attention writes too
+        const kernels::Q8Columns o8 = L.wo.tiles && L.wo.type == Type::Q8_0
+                                          ? kernels::q8_columns_at(c.q8_columns, static_cast<int>(HD / 32), columns)
+                                          : kernels::Q8Columns{};
+        stage(kAttention, [&] {
+            for (const Segment& seg : segs) {  // each sequence's caches (a chunk is one segment from column 0)
+                const State& st = seg.slot->st;
+                const int f = seg.first;
+                kernels::qk_norm_rope_store_128(c.q + f * HD, L.q_norm, c.k + f * KV, L.k_norm, c.v + f * KV,
+                                                st.k_cache[l], st.v_cache[l], H, HKV, L.sliding, c.pos + f,
+                                                cfg.rope_base, cfg.eps, seg.width, stream, st.pages);
+                if (seg.width >= kernels::kChunkAttentionColumns) {  // a prompt chunk: one launch, the windows' bits
+                    kernels::chunk_attention(c.q + f * HD, gate + f * HD, st.k_cache[l], st.v_cache[l], st.pages,
+                                             c.pos + f, seg.width, window, c.attn + f * HD,
+                                             o8.q ? column_slice(o8, f, seg.width) : o8, stream);
+                    continue;
+                }
+                groups(
+                    seg.width,
+                    [&](int at, int n) {  // each group a chain (column t sees the group's columns up to t), or a tree
+                        const int g = f + at;
+                        kernels::window_attention(c.q + g * HD, gate + g * HD, st.k_cache[l], st.v_cache[l], st.pages,
+                                                  c.pos + g, tree_chunk ? chain + kernels::kWindowMaxColumns : chain, n,
+                                                  window, context, c.attn_scratch, c.attn + g * HD,
+                                                  o8.q ? column_slice(o8, g, n) : o8, stream);
+                    },
+                    kernels::kWindowMaxColumns);
+            }
+        });
+        mark(dAttention);
+        each_column(columns, [&] { dump("attn", layer_, b.attn, static_cast<int>(HD)); });
+        products(c.attn, {{&L.wo, c.out}}, false, columns, o8);
+        mark(dDense);
+        each_column(columns, [&] { dump("attn_out", layer_, b.out, cfg.n_embd); });
+    }
+
+    // h = silu(W_gate x) * (W_up x) from mixed into shared_h (n_ff wide for a dense model), then W_down h into out.
+    void dense_ffn(const Layer& L, int columns) {
+        const int E = cfg.n_embd, FF = cfg.n_ff;
+        const Buffers& c = *ops;
+        const Matrix &gm = L.ffn_gate, &um = L.ffn_up, &dm = L.ffn_down;
+        const auto q8_tiles = [](const Matrix& m) { return m.tiles && m.type == Type::Q8_0; };
+        // Tiled matrices take h straight as the down product's activations: Q8_0 with SwiGLU and h's quantization in
+        // the gate and up products' launch, Q4_K with SwiGLU in h's quantization.
+        kernels::Q8Columns h{};
+        kernels::Q8Blocks h4{};
+        if (q8_tiles(gm) && q8_tiles(um) && q8_tiles(dm)) {
+            const kernels::Q8Columns x = q8_columns_of(c.mixed, E, columns, false);
+            h = kernels::q8_columns_at(c.q8_columns, FF / 32, columns);
+            stage(kDense, [&] {
+                if (columns > kernels::kWindowMaxColumns) {  // a chunk: every column in one launch
+                    kernels::chunk_swiglu_q8(gm.data, um.data, FF, E, x, h, stream);
+                    return;
+                }
+                groups(
+                    columns,
+                    [&](int g, int n) {
+                        kernels::window_swiglu_q8(gm.data, um.data, FF, E, column_slice(x, g, n), column_slice(h, g, n),
+                                                  stream);
+                    },
+                    kernels::kWindowMaxColumns);
+            });
+        } else if (gm.tiles || um.tiles || !kernels::gemv_q8_groups(gm.type) || !kernels::gemv_q8_groups(um.type) ||
+                   (prefilling && columns > kMaxColumns && kernels::gemm_q8_can_run(gm.type, E, columns) &&
+                    kernels::gemm_q8_can_run(um.type, E, columns))) {
+            // a chunk on the tensor cores, or formats the grouped launch does not take: the products, then SwiGLU
+            products(c.mixed, {{&gm, c.shared_g}, {&um, c.shared_u}}, false, columns);
+            if (dm.tiles && dm.type == Type::Q4_K) {
+                h4 = kernels::q8_blocks_at(c.q8_columns, FF / 32, columns);
+                kernels::quantize_q8_blocks(c.shared_g, c.shared_u, FF, columns, h4, stream);
+            } else {
+                kernels::swiglu(c.shared_g, c.shared_u, c.shared_h, FF * columns, stream);
+            }
+        } else {  // SwiGLU in the products' launch
+            kernels::quantize_q8(c.mixed, int64_t{E} * columns, c.q8, stream);
+            stage(kDense, [&] {
+                groups(columns, [&](int g, int n) {
+                    const kernels::Q8Part parts[2] = {{gm.type, gm.data, FF, c.shared_h + int64_t{g} * FF},
+                                                      {um.type, um.data, FF, nullptr}};
+                    kernels::gemv_q8_group(parts, 2, E, c.q8 + int64_t{g} * (E / 32), true, stream, n);
+                });
+            });
+        }
+        mark(dGateUp);
+        products(c.shared_h, {{&dm, c.out}}, false, columns, h, h4);
+        mark(dDown);
+        each_column(columns, [&] { dump("ffn_out", layer_, b.out, E); });
+    }
+
+    // The head's logits from mixed (the output norm): the product, then the logit scale and softcap.
+    void dense_logits(const float* mixed, float* logits, int columns) {
+        matvec(weights->output, mixed, logits, false, columns);
+        kernels::logit_softcap(logits, int64_t{cfg.n_vocab} * columns, cfg.logit_scale, cfg.softcap, stream);
+    }
+
+    void enqueue_dense(int columns) {
+        const Buffers& c0 = cols[0];
+        tap_first = 0;  // a window copies every column
+        const size_t n = static_cast<size_t>(columns);
+        mark(dOther);  // the timeline's start
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.pos, hb.pos, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(c0.embd, hb.embd, sizeof(float) * n * static_cast<size_t>(cfg.n_embd),
+                                         cudaMemcpyHostToDevice, stream));
+        mark(dCopies);
+        dense_layers(columns);
+        dense_logits(c0.mixed, c0.logits, columns);
+        mark(dHead);
+        each_column(columns, [&] { dump("logits", layer_, b.logits, cfg.n_vocab); });
+        kernels::argmax(c0.logits, cfg.n_vocab, c0.argmax_scratch, c0.argmax, stream, columns);
+        copy_results();
+        mark(dOther);
+    }
+
+    // A dense model's prefill chunk: enqueue_chunk_work's results, from the layers' output norms.
+    void enqueue_dense_chunk(Slot& s, int n, std::span<kernels::ArgmaxResult> scores) {
+        const size_t N = static_cast<size_t>(n), V = static_cast<size_t>(cfg.n_vocab);
+        // taps from tap_from on, the chunk's last kTapRows at most
+        tap_first = std::min(n, std::max({0, tap_from - chunk_pos[0], n - kTapRows}));
+        tap_pos0 = chunk_pos[0] + tap_first, tap_count = tap_layers.empty() ? 0 : n - tap_first;
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.pos, chunk_pos, sizeof(int32_t) * N, cudaMemcpyHostToDevice, stream));
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.embd, chunk_embd, sizeof(float) * N * static_cast<size_t>(cfg.n_embd),
+                                         cudaMemcpyHostToDevice, stream));
+        dense_layers(n);
+        if (!scores.empty()) {  // every column's scores, in the region the layers are done with (as Qwen's chunks)
+            float* logits = chunk.xn;
+            auto* scratch = reinterpret_cast<kernels::ArgmaxResult*>(logits + N * V);
+            auto* best = scratch + N * kernels::kArgmaxBlocks;
+            dense_logits(chunk.mixed, logits, n);
+            kernels::argmax(logits, cfg.n_vocab, scratch, best, stream, n);
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(scores.data(), best, scores.size_bytes(), cudaMemcpyDeviceToHost, stream));
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(s.argmax, best + n - 1, sizeof(*best), cudaMemcpyDeviceToHost, stream));
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk_last.logits, logits + (N - 1) * V, sizeof(float) * V,
+                                             cudaMemcpyDeviceToDevice, stream));
+            return;
+        }
+        ops = &chunk_last, b = chunk_last;  // only the last column feeds the head
+        dense_logits(chunk_last.mixed, chunk_last.logits, 1);
+        kernels::argmax(chunk_last.logits, cfg.n_vocab, chunk_last.argmax_scratch, chunk_last.argmax, stream, 1);
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(s.argmax, chunk_last.argmax, sizeof(kernels::ArgmaxResult),
+                                         cudaMemcpyDeviceToHost, stream));
+        if (want_logits)
+            TORCH_CUDA_CHECK(
+                cudaMemcpyAsync(s.logits, chunk_last.logits, sizeof(float) * V, cudaMemcpyDeviceToHost, stream));
+    }
+
     // Runs `f` once per window column with `b` pointing at that column's buffers, columns in order. Each op of the
     // forward runs over all columns before the next op starts (op-major), so a multi-column kernel can replace the
     // loop with one launch; ops on sequence state (attention, DeltaNet, the PLE ring) see the columns in order.
@@ -2052,6 +2404,8 @@ struct Model::Impl {
     // part 0 stops before the first PLE block and part 1 starts there (run() reads the PLE rows between the two);
     // -1 is the whole window.
     void enqueue(int columns, int part = -1) {
+        if (cfg.dense())
+            return enqueue_dense(columns);
         const int E = cfg.n_embd;
         const Buffers& c0 = cols[0];
         const size_t n = static_cast<size_t>(columns);
@@ -2128,8 +2482,15 @@ struct Model::Impl {
             each_column(columns, [&] { dump("logits", layer_, b.logits, cfg.n_vocab); });
             kernels::argmax(c0.logits, cfg.n_vocab, c0.argmax_scratch, c0.argmax, stream, columns);
         }
-        const size_t V = static_cast<size_t>(cfg.n_vocab), HCD = static_cast<size_t>(cfg.hc) * static_cast<size_t>(E);
-        for (const Segment& g : segs) {  // each sequence's results
+        copy_results();
+        mark(dOther);
+    }
+
+    // Each sequence's results of the window: its columns' argmax, logits (Options::logits) and residuals.
+    void copy_results() {
+        const size_t V = static_cast<size_t>(cfg.n_vocab);
+        const size_t HCD = static_cast<size_t>(cfg.hc) * static_cast<size_t>(cfg.n_embd);
+        for (const Segment& g : segs) {
             const Buffers& at = cols[static_cast<size_t>(g.first)];
             const size_t w = static_cast<size_t>(g.width);
             TORCH_CUDA_CHECK(cudaMemcpyAsync(g.slot->argmax, at.argmax, sizeof(kernels::ArgmaxResult) * w,
@@ -2141,7 +2502,6 @@ struct Model::Impl {
                 TORCH_CUDA_CHECK(cudaMemcpyAsync(g.slot->residual, at.res, sizeof(float) * w * HCD,
                                                  cudaMemcpyDeviceToDevice, stream));
         }
-        mark(dOther);
     }
 
     // Draws columns first .. first + n - 1 of the last window (sample_columns), the later columns conditional on the
@@ -2279,7 +2639,9 @@ struct Model::Impl {
     }
 
     void commit(Slot& s, int n) {
-        if (eager) {
+        if (cfg.dense()) {
+            // nothing to settle: a dense model's K/V rows are indexed by position
+        } else if (eager) {
             enqueue_commit(s, n);
         } else {
             const bool replay = n < s.window || unwritten(s.window);
@@ -2532,6 +2894,7 @@ struct Model::Impl {
             }
         }
         const Slot& lead = *segs[0].slot;  // swaps and KV lending follow one sequence (Options::slots 1)
+        tap_pos0 = static_cast<int>(lead.window_start), tap_count = tap_layers.empty() ? 0 : columns;
         if (pass_stamp)
             *pass_stamp = static_cast<int32_t>(pass_count++);
         window_stamp.store(pass_stamp ? pass_count : static_cast<uint32_t>(lead.window_start) + 1,
@@ -2554,11 +2917,12 @@ struct Model::Impl {
             return g.slot->window_start + static_cast<size_t>(g.width) > dump_from;
         });
         const bool split = !(eager && dumped) && first_ple() > 0 && first_ple() < cfg.n_layer;
-        if (!split)
+        if (!split && ple)
             read_ple();
 
         const auto t_bw = Clock::now();
-        store->before_window();  // the last window's swaps have landed and its staging buffers are free
+        if (store)
+            store->before_window();  // the last window's swaps have landed and its staging buffers are free
         {
             const std::lock_guard lock(swap_mutex);
             swapped_in_window = 0;
@@ -2625,12 +2989,13 @@ struct Model::Impl {
         TORCH_CUDA_CHECK(cudaGetLastError());
         if (dstage_times && !eager)
             collect_window(timelines[key], columns);
-        store->check();
+        if (store)
+            store->check();
         for (const Segment& g : segs)
             g.slot->window_open = true;
         times.gpu += ms(Clock::now() - gpu_start);
         const auto t_sw = Clock::now();
-        if (swaps_per_window > 0)
+        if (swaps_per_window > 0 && store)
             swap_missed();
         hs[4] += ms(Clock::now() - t_sw);
         ++hs_windows;
@@ -2678,7 +3043,8 @@ struct Model::Impl {
     // kMaxColumns gives. The chunk is kept whole: each DeltaNet layer commits its convolution history right after it,
     // the PLE ring at the end. Prompt processing scores the last column. A copied passage needs scores at every column.
     void prefill(Slot& s, std::span<const int32_t> tokens, std::span<int32_t> predictions,
-                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr) {
+                 std::span<const float* const> rows = {}, const kernels::SamplingParams* draws = nullptr,
+                 std::span<const int32_t> parent = {}) {
         const auto start = Clock::now();
         if (dstage_times && std::any_of(dstage_windows.begin(), dstage_windows.end(), [](int w) { return w > 0; }))
             report_windows();  // the windows of the previous request
@@ -2697,9 +3063,11 @@ struct Model::Impl {
                 throw Error("Token id " + std::to_string(tokens[t]) + " is outside the vocabulary of " +
                             std::to_string(cfg.n_vocab) + ".");
         full_check(s, tokens.size());
-        const bool checking = !predictions.empty();
+        const bool checking = !predictions.empty(), tree = !parent.empty();
         if (checking && (predictions.size() != tokens.size() || n > copy_window_limit()))
             throw Error("The copy window exceeds the prompt workspace.");
+        if (tree && (!checking || !rows.empty() || !cfg.dense() || parent.size() != tokens.size()))
+            throw Error("A tree of candidates is a checked chunk of a dense model's text tokens, one parent each.");
         if (draws && (!checking || draws->repetition_penalty != 1.0f || draws->presence_penalty != 0.0f ||
                       draws->frequency_penalty != 0.0f))
             throw Error("A chunk draws only checked positions, without penalties.");
@@ -2715,6 +3083,13 @@ struct Model::Impl {
         std::vector<int32_t>& history = s.history;
         const Matrix& te = weights->token_embd;
         initial_columns = rows.empty() && !checking ? pack_initial(tokens) : n;
+        int32_t tree_pos[kernels::kWindowMaxColumns];  // a tree's: each token at the position after its parent's
+        uint64_t anc[kernels::kWindowMaxColumns];
+        if (tree) {
+            kernels::window_tree(parent.data(), n, static_cast<int>(window_start), tree_pos, anc);
+            TORCH_CUDA_CHECK(cudaMemcpyAsync(chain + kernels::kWindowMaxColumns, anc, sizeof(uint64_t) * tokens.size(),
+                                             cudaMemcpyHostToDevice, stream));
+        }
         for (int t = 0; t < n; ++t) {
             const size_t ts = static_cast<size_t>(t);
             float* row = chunk_embd + ts * static_cast<size_t>(E);
@@ -2727,7 +3102,7 @@ struct Model::Impl {
                 if (initial_columns == n)
                     dequant_row(te.type, te.data + static_cast<uint64_t>(token) * te.row_bytes(), E, row);
             }
-            chunk_pos[t] = static_cast<int32_t>(window_start) + t;
+            chunk_pos[t] = tree ? tree_pos[t] : static_cast<int32_t>(window_start) + t;
         }
         // The PLE rows (each distinct row once) are read while the GPU runs the layers before the PLE layer;
         // ple_rows_in() waits for them there.
@@ -2739,8 +3114,9 @@ struct Model::Impl {
         ple_ready = {};
         if (reuse && n >= 4096)
             ple_ready = ready.emplace().get_future();
-        chunk_ple_read = std::async(
-            std::launch::async, [this, &history, first = window_start, n, reuse, signal = std::move(ready)]() mutable {
+        if (ple)
+            chunk_ple_read = std::async(std::launch::async, [this, &history, first = window_start, n, reuse,
+                                                             signal = std::move(ready)]() mutable {
                 // Destroy the promise on the worker even on an error. The future for
                 // the whole read then reports the original exception to ple_rows_in.
                 auto notify = std::move(signal);
@@ -2751,7 +3127,8 @@ struct Model::Impl {
                     notify->set_value(0);
                 return ms(Clock::now() - ple_start);
             });
-        store->before_window();
+        if (store)
+            store->before_window();
         reclaim_chunk();  // the chunk's buffers are written below
         // The unused residual columns hold the state before a proposed continuation.
         auto* undo = reinterpret_cast<uint8_t*>(chunk.res + static_cast<size_t>(n) * cfg.hc * E);
@@ -2768,22 +3145,23 @@ struct Model::Impl {
             chunk.win_alpha[l] = keeping && kept_alpha[l] ? kept_alpha[l] : shared_inputs[1];
             chunk.win_beta[l] = keeping && kept_beta[l] ? kept_beta[l] : shared_inputs[2];
         }
-        prefilling = true;
+        prefilling = true, tree_chunk = tree;
         try {
             enqueue_chunk(s, n, scores);
         } catch (...) {
-            keeping = false;
+            keeping = false, tree_chunk = false;
             prefilling = false, ops = &cols[0], b = cols[0];
             if (chunk_ple_read.valid())
                 chunk_ple_read.wait();  // its thread writes chunk_ple
             throw;
         }
         prefilling = false, ops = &cols[0], b = cols[0];
-        keeping = false;
+        keeping = false, tree_chunk = false;
         const auto gpu_start = Clock::now();
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
-        store->check();
+        if (store)
+            store->check();
         times.gpu += ms(Clock::now() - gpu_start);
         if (stage_times)
             collect_stages();
@@ -2806,26 +3184,46 @@ struct Model::Impl {
             std::transform(scores.begin(), scores.end(), predictions.begin(),
                            [](const auto& best) { return best.index; });
             // A sampled request: each column's own draw, at the position after its token (sample()'s), from the
-            // chunk's logits, kMaxColumns at a time through the windows' scratch and mapped ints.
+            // chunk's logits, kMaxColumns at a time through the windows' scratch and mapped ints (the group's later
+            // inputs, read but not counted, its positions, its draws).
             int32_t *in = s.sampling_host + cfg.n_vocab, *dev = s.sampling_device + cfg.n_vocab;
             for (int g = 0; draws && g < n; g += kMaxColumns) {
                 const int count = std::min(kMaxColumns, n - g);
-                std::copy_n(tokens.begin() + g + 1, count - 1, in);  // the group's later inputs (read, not counted)
-                in[kMaxColumns] = static_cast<int32_t>(window_start) + g + 1;
+                std::copy_n(tokens.begin() + g + 1, count - 1, in);
+                for (int j = 0; j < count; ++j)
+                    in[kMaxColumns + j] = chunk_pos[g + j] + 1;
                 kernels::sample_columns(chunk.xn + static_cast<size_t>(g) * cfg.n_vocab, cfg.n_vocab, count, nullptr,
-                                        dev, *draws, dev + kMaxColumns, cols[0].sample_scratch, dev + kMaxColumns + 1,
-                                        stream);
+                                        dev, *draws, dev + kMaxColumns, cols[0].sample_scratch, dev + 2 * kMaxColumns,
+                                        stream, true);
                 TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));  // the next group rewrites the mapped ints
-                std::copy_n(in + kMaxColumns + 1, count, predictions.begin() + g);
+                std::copy_n(in + 2 * kMaxColumns, count, predictions.begin() + g);
             }
             TORCH_CUDA_CHECK(cudaGetLastError());
-            // The copied tokens that are right: the columns before the first wrong one stay (keep_columns).
-            const int right = static_cast<int>(
-                std::mismatch(tokens.begin() + 1, tokens.end(), predictions.begin()).first - tokens.begin() - 1);
+            // The checked tokens that are right stay (keep_columns): from token 0 on, each one's child (a chain: the
+            // next token) that is its prediction, none after a predicted end of sequence (the generator accepts no
+            // draft after one).
+            const auto child = [&, eos = static_cast<int32_t>(cfg.eos_token)](int at) {
+                const int32_t next = predictions[static_cast<size_t>(at)];
+                for (int c = at + 1; next != eos && c < (tree ? n : std::min(n, at + 2)); ++c)
+                    if ((!tree || parent[static_cast<size_t>(c)] == at) && tokens[static_cast<size_t>(c)] == next)
+                        return c;
+                return 0;
+            };
+            std::vector<int32_t> path{0};
+            while (const int c = child(path.back()))
+                path.push_back(c);
+            const int right = static_cast<int>(path.size()) - 1;
             const bool match = right == n - 1;
             if (!match) {
                 restore_state(s, undo, window_start);
-                keep_columns(s, tokens.first(static_cast<size_t>(right) + 1));
+                std::vector<int32_t> path_tokens(path.size());
+                for (size_t i = 0; i < path.size(); ++i) {  // path[i] >= i: each read comes before its overwrite
+                    path_tokens[i] = tokens[static_cast<size_t>(path[i])];
+                    predictions[i] = predictions[static_cast<size_t>(path[i])];
+                }
+                if (tree)
+                    keep_path(s, path, static_cast<int>(window_start));
+                keep_columns(s, path_tokens);
             }
             if (dstage_times)
                 std::fprintf(stderr, "Copied passage of %d positions at %zu: %d right, %.0f ms\n", n, window_start,
@@ -2863,7 +3261,7 @@ struct Model::Impl {
     }
 
     int copy_window_limit() const noexcept {
-        if (!chunk_cap || fast_prefill || want_logits || !kept)
+        if (!chunk_cap || fast_prefill || want_logits || !checks)
             return 0;
         const uint64_t per_residual = sizeof(float) * static_cast<uint64_t>(cfg.hc) * cfg.n_embd;
         const uint64_t undo_cols = (snapshot_bytes() + per_residual - 1) / per_residual;
@@ -2918,6 +3316,26 @@ struct Model::Impl {
         restore_state(s, s.snapshot, static_cast<size_t>(s.snapshot_at));
     }
 
+    // A tree chunk's kept path (prefill with parent): the K/V rows and taps of tokens path[i] move to position p + i.
+    void keep_path(const Slot& s, const std::vector<int32_t>& path, int p) {
+        std::vector<uint16_t*> caches;
+        for (size_t l = 0; l < s.st.k_cache.size(); ++l)
+            if (s.st.k_cache[l])
+                caches.push_back(s.st.k_cache[l]), caches.push_back(s.st.v_cache[l]);
+        const int n = static_cast<int>(path.size());
+        for (size_t at = 0; at < caches.size(); at += kernels::kKeepCaches)
+            kernels::kv_keep_path(caches.data() + at,
+                                  static_cast<int>(std::min<size_t>(kernels::kKeepCaches, caches.size() - at)),
+                                  s.st.pages, p, path.data(), n, cfg.n_head_kv, stream);
+        const size_t row = tap_layers.size() * static_cast<size_t>(cfg.n_embd);  // a tap row's floats
+        for (int i = std::max(1, tap_first); tap_rows && i < n; ++i)             // in order, as kv_keep_path
+            if (path[static_cast<size_t>(i)] != i)
+                TORCH_CUDA_CHECK(
+                    cudaMemcpyAsync(tap_rows + static_cast<size_t>(i - tap_first) * row,
+                                    tap_rows + static_cast<size_t>(path[static_cast<size_t>(i)] - tap_first) * row,
+                                    sizeof(float) * row, cudaMemcpyDeviceToDevice, stream));
+    }
+
     // After restore_state() took a checked chunk back: the state after its first columns only. Every DeltaNet layer's
     // convolution and recurrence run again over its kept inputs, from the state before the chunk (the chunk's own
     // kernels and order, so bitwise the state a chunk of these tokens leaves), each attention layer pools its kept
@@ -2943,7 +3361,8 @@ struct Model::Impl {
                                           cfg.n_rot, cfg.rope_base, cfg.eps, n, stream, s.mrope);
             }
         }
-        kernels::ple_commit(st.ple_history, chunk.ple_x, cfg.hc * cfg.n_embd, chunk.pos, n, stream);
+        if (ple)
+            kernels::ple_commit(st.ple_history, chunk.ple_x, cfg.hc * cfg.n_embd, chunk.pos, n, stream);
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
         s.parity ^= 1;  // as after a chunk: the states are in state_out
@@ -3055,6 +3474,8 @@ struct Model::Impl {
     }
 
     void enqueue_chunk_work(Slot& s, int n, std::span<kernels::ArgmaxResult> scores) {
+        if (cfg.dense())
+            return enqueue_dense_chunk(s, n, scores);
         const int E = cfg.n_embd;
         const size_t N = static_cast<size_t>(n);
         TORCH_CUDA_CHECK(cudaMemcpyAsync(chunk.pos, chunk_pos, sizeof(int32_t) * N, cudaMemcpyHostToDevice, stream));
@@ -3256,13 +3677,17 @@ const Budget& Model::budget() const noexcept {
 DecodeTimes Model::decode_times() const noexcept {
     const std::lock_guard on(impl_->gpu);
     DecodeTimes t = impl_->times;
-    t.expert_reads = impl_->store->read_ms();
-    t.ple_hedged = impl_->ple->hedged_reads();
+    if (impl_->store) {
+        t.expert_reads = impl_->store->read_ms();
+        t.ple_hedged = impl_->ple->hedged_reads();
+    }
     return t;
 }
 
 ExpertStats Model::expert_stats() const {
     const std::lock_guard on(impl_->gpu);
+    if (!impl_->store)
+        return {};  // a dense model
     const auto [hits, misses] = impl_->store->hits_and_misses();
     return {impl_->budget.resident + impl_->budget.added + impl_->tenants_now,
             impl_->budget.experts,
@@ -3278,7 +3703,8 @@ RouteCounts Model::route_counts() const {
     RouteCounts c;
     c.n_layer = impl_->cfg.n_layer;
     c.n_expert = impl_->cfg.n_expert;
-    c.counts = impl_->store->read_route_counts();
+    if (impl_->store)
+        c.counts = impl_->store->read_route_counts();
     return c;
 }
 
@@ -3301,13 +3727,13 @@ int Model::window_columns() const noexcept {
 }
 
 bool Model::prefill(std::span<const int32_t> tokens, std::span<int32_t> predictions, std::span<const float* const> rows,
-                    const kernels::SamplingParams* draws) noexcept {
+                    const kernels::SamplingParams* draws, std::span<const int32_t> parent) noexcept {
     auto& s = impl_->at(slot_);
     return no_throw(s, true, [&] {
         const bool contended = impl_->own_chunk(s);
         std::unique_lock on(impl_->gpu);
         const auto start = std::chrono::steady_clock::now();
-        impl_->prefill(s, tokens, predictions, rows, draws);
+        impl_->prefill(s, tokens, predictions, rows, draws, parent);
         const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         on.unlock();
         impl_->chunk_done(contended, took);
@@ -3453,6 +3879,22 @@ const Weights& Model::weights() const noexcept {
 
 CUstream_st* Model::stream() const noexcept {
     return impl_->stream;
+}
+
+const float* Model::taps() const noexcept {
+    return impl_->tap_rows;
+}
+
+int Model::taps_position() const noexcept {
+    return impl_->tap_pos0;
+}
+
+int Model::taps_count() const noexcept {
+    return impl_->tap_count;
+}
+
+void Model::set_taps_from(int position) noexcept {
+    impl_->tap_from = position;
 }
 
 const float* Model::residual(int column) const noexcept {

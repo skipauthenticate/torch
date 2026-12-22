@@ -64,10 +64,11 @@ int64_t sampling_scratch_floats(int vocab, int columns);
 // sampled[i] = the token drawn from column i's distribution (logits is [columns][vocab]). counts is [vocab] int32 of
 // the history before the window, or nullptr when no penalty is set; drafts[0 .. columns - 2] are the inputs of columns
 // 1 .. columns - 1 (nullptr for one column). *position is the position of the token drawn from column 0 (column i
-// draws at *position + i), in device memory so a captured graph can replay it. One block per column.
+// draws at *position + i), in device memory so a captured graph can replay it; with each_position, position[i] is
+// column i's (a tree of candidates, whose columns share positions). One block per column.
 void sample_columns(const float* logits, int vocab, int columns, const int32_t* counts, const int32_t* drafts,
                     const SamplingParams& params, const int32_t* position, float* scratch, int32_t* sampled,
-                    cudaStream_t stream);
+                    cudaStream_t stream, bool each_position = false);
 
 // The accept step for a window of `columns` columns whose inputs are [t0, drafts[0], ... drafts[columns - 2]]: the
 // longest prefix of drafts equal to the sampled tokens is accepted, so with k accepted drafts *accepted = k + 1 columns

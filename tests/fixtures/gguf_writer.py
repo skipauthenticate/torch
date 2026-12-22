@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 
 ALIGNMENT = 32
-U16, I32, U32, F32, STRING, ARRAY = 2, 5, 4, 6, 8, 9  # the value types this writer uses
-SCALAR = {U16: "<H", I32: "<i", U32: "<I", F32: "<f"}
+U16, I32, U32, F32, BOOL, STRING, ARRAY = 2, 5, 4, 6, 7, 8, 9  # the value types this writer uses
+SCALAR = {U16: "<H", I32: "<i", U32: "<I", F32: "<f", BOOL: "<?"}
 
 
 def string(s: str) -> bytes:

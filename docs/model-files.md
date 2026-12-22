@@ -175,6 +175,24 @@ experts) against UD-Q6_K_XL's 3.36 (2.53 and 0.83), counted as in
 [performance.md](performance.md#qwen4-35b-a3b). The price is quality: on the parity prompts its mean KL from
 UD-Q8_K_XL is 0.0547, against UD-Q6_K_XL's 0.0126 ([development.md](development.md#model-parity)).
 
+## Muse Glimmer 1.5 30B
+
+Repository [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF), revision
+`3fd47b68` (`3fd47b689ebdc2e160b537717cae869a85e1811a`), the model files at the repository's root and the block
+drafter in `dflash/`. Repository license: Apache-2.0 (card metadata), as the base model's
+(`meta-models/Muse-Glimmer-1.5-30B`). Two choices, one file each: Q8_0, and UD-Q4_K_XL at about half the bytes read
+per token. Both use the same drafter. [glimmer.md](glimmer.md) gives what their headers hold and how the engine runs
+them.
+
+| File | Bytes | sha256 (verified) |
+| --- | ---: | --- |
+| `Muse-Glimmer-1.5-30B-Q8_0.gguf` | 29,612,982,336 | `3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f` |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` | 15,686,273,120 | `638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa` |
+| `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2,959,526,912 | `39f9f578c3a57b6280387c65c9f7092ec25d9c72239a3656506bd666c2d2e164` |
+
+Each sha256 is the repository's LFS id at that revision and the sha256 of the file downloaded to the Orin
+(2026-12-19 and 2026-12-20). The repository's vision encoder is not used: the engine reads the text model only.
+
 ## The tokenizer
 
 `torch inspect --header-only --export-tokenizer DIR shard1` writes `DIR/tokenizer.json` (Hugging Face `tokenizers`
@@ -224,7 +242,8 @@ About 85 GB of free NVMe space for a Qwen3.8-Flash-Next file: the two shards (83
 Building that draft layer also needs 5.2 GB for its BF16 intermediate, which make_draft.py keeps to resume and to
 quantize from. Qwen4-35B-A3B UD-Q6_K_XL needs 52.2 GB and UD-Q8_K_XL 62.3 GB: their draft layer is in shard 1. The
 GSQ-RCO IQ3_XXS file needs 37.3 GB, 21.8 GB of it UD-Q6_K_XL's shard 2. The installer adds each Qwen4 file's vision
-encoder (0.9 GB) and the draft file (2.0 GB).
+encoder (0.9 GB) and the draft file (2.0 GB). Muse Glimmer 1.5 needs 32.6 GB with the Q8_0 file and 18.6 GB with
+UD-Q4_K_XL, the drafter (2.96 GB) included.
 
 ## Verifying
 

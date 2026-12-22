@@ -23,6 +23,7 @@
 #include "core/budget.h"
 #include "core/error.h"
 #include "core/placement.h"
+#include "model/block_draft.h"
 #include "model/draft.h"
 #include "model/model.h"
 #include "model/vision.h"
@@ -94,15 +95,15 @@ constexpr const char* kUsage =
     "                  it holds the experts the prompt routed most that are not resident; the output is unchanged)\n"
     "  --draft FILE    load the draft layer (tools/make_draft.py) and run it after every window: the KV-only\n"
     "                  pass at prompt positions, --draft-depth drafts at generated ones (M4 R3; the model's output\n"
-    "                  is unchanged)\n"
+    "                  is unchanged); or a block drafter (Muse Glimmer 1.5's DFlash-2 file), with --spec only\n"
     "  --draft-depth D drafts per generated token (default 3)\n"
-    "  --spec D        generate speculatively: windows of the last token and up to D drafts (1-7) from the first\n"
-    "                  draft variant, keeping the longest prefix the model agrees with (greedy; the same tokens as\n"
-    "                  without)\n"
+    "  --spec D        generate speculatively: windows of the last token and up to D drafts (1-7; 1-15 with a\n"
+    "                  block drafter) from the first draft variant, keeping the longest prefix the model agrees\n"
+    "                  with (greedy; the same tokens as without)\n"
     "  --spec-policy P how many drafts a window verifies: fixed (all D), adaptive (the width that maximises\n"
     "                  expected tokens per millisecond, learned online; drafts all D first) or adaptive-stop (also\n"
     "                  stops drafting early; default adaptive-stop) or adaptive-tight (also stops once a draft would\n"
-    "                  not be verified)\n"
+    "                  not be verified); with a block drafter every window verifies all its drafts\n"
     "                  In quiet greedy runs with prefill, adaptive policies can check longer passages from the\n"
     "                  prompt. D limits the draft model. The full model checks every copied token.\n"
     "  --carry-policy  with --then, the adaptive policy keeps what it learned from the request before (one process)\n"
@@ -168,16 +169,6 @@ int parse_count(const char* text, const char* option, int lo) {
     return static_cast<int>(v);
 }
 
-std::vector<int32_t> read_vocab(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    if (!in)
-        throw Error("Cannot read " + path.string() + ".");
-    std::vector<int32_t> ids;
-    for (long id; in >> id;)
-        ids.push_back(static_cast<int32_t>(id));
-    return ids;
-}
-
 // The calibration shipped for a pinned model file, by the name of its shard 1, in the source tree next to this
 // binary's build folder or where scripts/install.sh puts it; empty for any other file. The same map as CALIBRATIONS
 // in server/torch_server/__main__.py: keep them in step.
@@ -225,8 +216,10 @@ std::vector<model::DraftVariant> parse_variants(std::string_view list) {
 }
 
 std::string variant_name(const model::DraftVariant& v) {
+    const int extra = v.counted_rows > 0 ? v.head_rows - v.counted_rows : 0;  // rows the probability does not count
     return std::string(v.pooled_hnorm ? "pooled" : "stream") + ":" +
-           (v.head_rows ? std::to_string(v.head_rows) : std::string("full"));
+           (v.head_rows ? std::to_string(v.head_rows - extra) : std::string("full")) +
+           (extra ? "+" + std::to_string(extra) : std::string());
 }
 
 // Acceptance of one draft variant over the generated positions whose drafts all have a true token to compare with.
@@ -325,7 +318,8 @@ int run(int argc, char** argv) {
     bool windows_chosen = false, variants_given = false;
     std::filesystem::path draft_path, report_path;
     std::vector<model::DraftVariant> variants{{}};
-    std::vector<int32_t> vocab;
+    model::DraftVocab vocab;
+    std::filesystem::path vocab_path;
     std::filesystem::path vision_path;
     std::vector<Rgb> images;
     int vision_max_tokens = 0;
@@ -422,8 +416,6 @@ int run(int argc, char** argv) {
                 check_kv = true;
             } else if (arg == "--spec") {
                 spec = parse_count(value(), "--spec", 1);
-                if (spec >= model::kMaxColumns)
-                    throw Error("--spec takes 1 to " + std::to_string(model::kMaxColumns - 1) + " drafts.");
             } else if (arg == "--swap") {
                 options.swaps_per_window = parse_count(value(), "--swap", 0);
             } else if (arg == "--carry-policy") {
@@ -471,7 +463,8 @@ int run(int argc, char** argv) {
                 variants = parse_variants(value());
                 variants_given = true;
             } else if (arg == "--draft-vocab") {
-                vocab = read_vocab(value());
+                vocab_path = value();
+                vocab = model::read_draft_vocab(vocab_path);
             } else if (arg == "--acceptance-report") {
                 report_path = value();
             } else if (arg == "--vision") {
@@ -512,18 +505,23 @@ int run(int argc, char** argv) {
         const bool drafting = !draft_path.empty();
         if (spec > 0 && (!drafting || variants.size() != 1))
             throw Error("--spec needs --draft and one --draft-variants variant.");
+        if (drafting)
+            options.taps = model::Draft::taps(draft_path);
+        const int most_drafts = options.taps.empty() ? model::kMaxColumns - 1 : model::BlockDraft::kDrafts;
+        if (spec > most_drafts || (!options.taps.empty() && (spec == 0 || check_kv)))
+            throw Error("--spec takes 1 to " + std::to_string(most_drafts) +
+                        " drafts; a block drafter runs with --spec only.");
         if (spec > 0)
             draft_depth = spec;
         // As the server: quiet runs read prompts in the widest chunks unless their windows were chosen, and
         // speculative runs on a pinned model file draft from the shipped vocabulary.
         if (quiet && options.prefill_columns == 0 && !windows_chosen)
             options.prefill_columns = model::kMaxPrefillColumns;
-        if (spec > 0 && !variants_given && vocab.empty())
+        if (spec > 0 && !variants_given && vocab.ids.empty())
             if (const std::filesystem::path dir = shipped_calibration(options.model); !dir.empty()) {
-                vocab = read_vocab(dir / "draft-vocab.txt");
-                variants[0].head_rows = static_cast<int>(std::min<size_t>(vocab.size(), 81920));  // as the server
-                std::printf("draft head: %s from %s\n", variant_name(variants[0]).c_str(),
-                            (dir / "draft-vocab.txt").c_str());
+                vocab_path = dir / "draft-vocab.txt";
+                vocab = model::read_draft_vocab(vocab_path);
+                variants[0].head_rows = static_cast<int>(std::min<size_t>(vocab.ids.size(), 81920));  // as the server
             }
         if (check_kv && (!drafting || variants.size() != 1))
             throw Error("--check-draft-kv needs one draft variant.");
@@ -533,6 +531,9 @@ int run(int argc, char** argv) {
             throw Error("--then cannot be combined with --route-counts or --acceptance-report.");
         turns.insert(turns.begin(), prompt);
         // with --check-draft-kv, a second copy of the variant takes the fresh pass
+        const std::vector<int32_t> head = model::head_ids(variants, vocab);  // the list's rows, then its extra ones
+        if (!vocab_path.empty() && drafting)
+            std::printf("draft head: %s from %s\n", variant_name(variants[0]).c_str(), vocab_path.c_str());
         const std::vector<model::DraftVariant> draft_variants =
             check_kv ? std::vector{variants[0], variants[0]} : variants;
         if (drafting)
@@ -554,7 +555,7 @@ int run(int argc, char** argv) {
         const CancelOnInterrupt interrupts(m);
         std::unique_ptr<model::Draft> draft;
         if (drafting)
-            draft = std::make_unique<model::Draft>(m, draft_path, draft_variants, vocab, options.context);
+            draft = std::make_unique<model::Draft>(m, draft_path, draft_variants, head, options.context);
         std::unique_ptr<model::Vision> vision;
         if (!vision_path.empty())
             vision = std::make_unique<model::Vision>(vision_path, m.config().n_embd, vision_max_tokens, m.stream());

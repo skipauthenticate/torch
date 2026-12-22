@@ -360,6 +360,13 @@ Both draft layers gave the same tokens; the installer passes the Q8_0 file. On r
   matrices take 1,363 ms instead of 1,728 and the prompt 4.50 s instead of 4.88, and the README command's prompts run
   at 877 tok/s instead of 814 (911 instead of 843 with `--fast-prefill`). Qwen3.8 IQ3_S's Q4_K and Q5_K rows of 2,560
   and 6,144 values gain the same formula: on a 4,096-token prompt its dense matrices take 2,273 ms instead of 2,448.
+  The routed experts' IQ formats also take the prompt kernels of Q6_K experts: the down rows of 512 values the one
+  in which every lane holds one unit of a row, gate, up and SwiGLU one launch. One layer's experts over 4,096
+  columns (synthetic weights, 8 routes a column) take 25.4 ms instead of 36.7 in IQ3_S, 27.0 instead of 37.1 in
+  IQ3_XXS, 28.5 instead of 39.5 in IQ2_S, 28.5 instead of 39.2 in IQ2_XS, 25.3 instead of 36.7 in IQ2_XXS and 28.0
+  instead of 46.6 in IQ1_M (Q6_K: 27.6). On review-1 (one session on 2026-12-20, the same tokens) the experts take
+  1,080 ms instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s
+  instead of 876 (1,032 instead of 911 with `--fast-prefill`; the release gates of 0.9.0 and 0.8.20).
 - **Repetition**: on repetition-3 both files copy 42.5 tokens a window, and this file's window takes 117.6 ms against
   107.0. On repetition-1 and -2 its answers leave the copied passage (15.9 and 4.0 tokens a window).
 - **Fused expert launches**: the experts now run in `moe_gate_up` and `moe_down` as Q6_K's do
@@ -1141,10 +1148,29 @@ cover separate ranges. Neither method requires a previous request.
 
 ### Matrix reads for Qwen4
 
-In a short check, a group of 32 threads can handle two adjacent
-weight rows. The two rows use the same group of input values. Each
-row retains the original arithmetic order. Torch uses this calculation
-for selected eight-bit matrices with 2,048 or 4,096 inputs per row.
+In a short check, a group of 32 threads handles two adjacent weight
+rows. The two rows use the same group of input values. Each row retains
+the original arithmetic order. Eight-bit matrices with 2,048 or 4,096
+inputs per row (any multiple of 1,024) use one calculation for groups
+of two to eight tokens. Only the blocks that fit on the GPU at once
+run. Each block copies the token inputs once, then works through its
+share of the rows. An earlier calculation for these matrices slowed
+down at three, four, seven and eight tokens.
+
+I timed each launch alone with `torch_bench_kernels` on synthetic
+weights in pinned memory, as the engine holds them. I ran two passes
+in opposite orders on the Jetson AGX Orin. The table gives the mean
+times in microseconds and the change in a group's kernel time. The
+outputs matched the one-token calculation byte for byte.
+
+| Tokens in the group | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ssm_out`, `attn_output` (41 a group), before | 61.5 | 65.7 | 72.7 | 57.6 | 57.3 | 82.4 | 80.9 |
+| After | 55.5 | 56.2 | 56.7 | 57.7 | 58.5 | 59.4 | 67.5 |
+| Output head, before | 3,082 | 3,123 | 3,477 | 3,101 | 3,178 | 3,464 | 3,665 |
+| After | 3,065 | 3,061 | 3,058 | 3,060 | 3,068 | 3,090 | 3,103 |
+| Kernel time of a group, ms | -0.26 | -0.45 | -1.07 | -0.04 | -0.06 | -1.32 | -1.11 |
+
 For the prompt mixer with 8,192 inputs, each group can read its inputs
 directly. No other group needs the temporary copy.
 

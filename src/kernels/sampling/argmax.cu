@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "kernels/common.cuh"
 #include "kernels/sampling/argmax.h"
 
@@ -36,8 +38,8 @@ __device__ void block_best(float& v, int& i) {
     }
 }
 
-__global__ void __launch_bounds__(kThreads) stripes(const float* x, int n, ArgmaxResult* scratch) {
-    x += int64_t{blockIdx.y} * n, scratch += blockIdx.y * kArgmaxBlocks;  // the window column
+__global__ void __launch_bounds__(kThreads) stripes(const float* x, int n, int stride, ArgmaxResult* scratch) {
+    x += int64_t{blockIdx.y} * stride, scratch += blockIdx.y * kArgmaxBlocks;  // the window column
     float v = -INFINITY;
     int i = INT32_MAX;
     for (int j = blockIdx.x * kThreads + threadIdx.x; j < n; j += gridDim.x * kThreads) {
@@ -67,7 +69,7 @@ __global__ void __launch_bounds__(kThreads) prob_kernel(const float* x, int n, c
         sum += expf(x[j] - peak);
     sum = block_sum(sum);
     if (threadIdx.x == 0)
-        *prob = 1.0f / sum;
+        *prob = 1.0f / (best->index >= n ? sum + 1.0f : sum);
 }
 
 __global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, const uint32_t* allowed) {
@@ -76,18 +78,30 @@ __global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, con
         x[i] = -INFINITY;
 }
 
+// logits[i] = tanhf((logits[i] * scale) * inv_cap) * cap, the reference's order of roundings.
+__global__ void softcap_kernel(float* logits, int64_t n, float scale, float inv_cap, float cap) {
+    for (int64_t i = int64_t{blockIdx.x} * kThreads + threadIdx.x; i < n; i += int64_t{gridDim.x} * kThreads)
+        logits[i] = tanhf(logits[i] * scale * inv_cap) * cap;
+}
+
 }  // namespace
 
 void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream) {
     disallow_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, n, allowed);
 }
 
+void logit_softcap(float* logits, int64_t n, float scale, float cap, cudaStream_t stream) {
+    const int64_t blocks = std::min<int64_t>((n + kThreads - 1) / kThreads, 1024);
+    softcap_kernel<<<static_cast<int>(blocks), kThreads, 0, stream>>>(logits, n, scale, 1.0f / cap, cap);
+}
+
 void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, cudaStream_t stream) {
     prob_kernel<<<1, kThreads, 0, stream>>>(x, n, best, prob);
 }
 
-void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cudaStream_t stream, int columns) {
-    stripes<<<dim3(kArgmaxBlocks, columns), kThreads, 0, stream>>>(x, n, scratch);
+void argmax(const float* x, int n, ArgmaxResult* scratch, ArgmaxResult* out, cudaStream_t stream, int columns,
+            int stride) {
+    stripes<<<dim3(kArgmaxBlocks, columns), kThreads, 0, stream>>>(x, n, stride > 0 ? stride : n, scratch);
     final_pass<<<columns, kThreads, 0, stream>>>(scratch, out);
 }
 

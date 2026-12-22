@@ -1,5 +1,5 @@
 // `torch inspect`: what a GGUF file contains. Prints its split, metadata and bytes per tensor format and, on request,
-// every tensor, as text or as JSON.
+// every tensor, as text or as JSON; or checks that the engine reads the model.
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -13,6 +13,10 @@
 #include "formats/types.h"
 #include "gguf/gguf.h"
 #include "gguf/tokenizer_export.h"
+#include "model/config.h"
+#if defined(TORCH_ENGINE)
+#include "model/weights.h"
+#endif
 
 namespace torch {
 namespace {
@@ -22,11 +26,14 @@ using gguf::ValueType;
 constexpr const char* kUsage =
     "usage: torch inspect [--tensors] [--header-only] [--json] FILE...\n"
     "       torch inspect [--header-only] --export-tokenizer DIR FILE\n"
+    "       torch inspect [--header-only] --check FILE...\n"
     "\n"
     "  --tensors           also list every tensor: name, format, shape, size and file offset\n"
     "  --header-only       accept a file that stops after its tensor table, such as the first 11 MiB of shard 1\n"
     "  --json              print one JSON object per file\n"
-    "  --export-tokenizer  write DIR/tokenizer.json and DIR/chat_template.jinja from shard 1's header\n";
+    "  --export-tokenizer  write DIR/tokenizer.json and DIR/chat_template.jinja from shard 1's header\n"
+    "  --check             read the model's config and bind its weights' names and shapes as loading does, without\n"
+    "                      the GPU (a build without CUDA reads the config only)\n";
 
 constexpr uint64_t kMaxArrayShown = 64;  // longer arrays (the tokenizer's) are shown by element type and length
 constexpr uint64_t kTextArrayItems = 8;  // text output shows the first few elements of an array
@@ -312,10 +319,25 @@ void print_json(const char* path, const gguf::File& f, bool list_tensors) {
     std::fputs(json.c_str(), stdout);
 }
 
+// --check: the loader's own reading of the file, which fails where loading would, before any GPU time.
+void print_check(const char* path, bool header_only) {
+    const gguf::File f = gguf::File::open_model(path, header_only);
+    const model::Config c = model::Config::read(f);
+    std::printf("%s: %d layers, embedding %d, vocabulary %s", path, c.n_layer, c.n_embd,
+                with_commas(c.n_vocab).c_str());
+#if defined(TORCH_ENGINE)
+    const uint64_t bytes = model::Weights::base_bytes(c, f);
+    std::printf("; every weight binds by name and shape, %s bytes besides routed experts\n",
+                with_commas(bytes).c_str());
+#else
+    std::printf("; config read (this build has no engine to bind the weights)\n");
+#endif
+}
+
 }  // namespace
 
 int inspect(int argc, char** argv) {
-    bool list_tensors = false, header_only = false, json = false;
+    bool list_tensors = false, header_only = false, json = false, check = false;
     const char* export_dir = nullptr;
     std::vector<const char*> paths;
     for (int i = 0; i < argc; ++i) {
@@ -326,6 +348,8 @@ int inspect(int argc, char** argv) {
             header_only = true;
         } else if (arg == "--json") {
             json = true;
+        } else if (arg == "--check") {
+            check = true;
         } else if (arg == "--export-tokenizer" && i + 1 < argc) {
             export_dir = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
@@ -338,7 +362,8 @@ int inspect(int argc, char** argv) {
             paths.push_back(argv[i]);
         }
     }
-    if (paths.empty() || (export_dir != nullptr && (paths.size() != 1 || list_tensors || json))) {
+    if (paths.empty() || (export_dir != nullptr && (paths.size() != 1 || list_tensors || json || check)) ||
+        (check && (list_tensors || json))) {
         std::fputs(kUsage, stderr);
         return 2;
     }
@@ -359,6 +384,10 @@ int inspect(int argc, char** argv) {
 
     for (size_t i = 0; i < paths.size(); ++i) {
         try {
+            if (check) {
+                print_check(paths[i], header_only);
+                continue;
+            }
             const gguf::File f = gguf::File::open(paths[i], header_only);
             if (i > 0 && !json)
                 std::printf("\n");

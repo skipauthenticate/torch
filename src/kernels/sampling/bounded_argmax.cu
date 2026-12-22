@@ -517,10 +517,12 @@ void split_head(const uint8_t* q8_row, int row, int rows, uint8_t* out) {
     }
 }
 
-void head_argmax(const uint8_t* head, int rows, int used, const BlockQ8* x, void* input, float* work, float* estimates,
-                 ArgmaxResult* scratch, ArgmaxResult* out, float* prob, int columns, cudaStream_t stream) {
-    if (used < 1 || used > rows || columns < 1 || columns > kOutputColumns)
-        throw Error("head_argmax takes 1 to " + std::to_string(kOutputColumns) + " columns of at most its rows.");
+void head_argmax(const uint8_t* head, int rows, int used, int counted, const BlockQ8* x, void* input, float* work,
+                 float* estimates, ArgmaxResult* scratch, ArgmaxResult* out, float* prob, int columns,
+                 cudaStream_t stream) {
+    if (used < 1 || used > rows || counted < 1 || counted > used || columns < 1 || columns > kOutputColumns)
+        throw Error("head_argmax takes 1 to " + std::to_string(kOutputColumns) +
+                    " columns of at most its rows, counting at most the rows it scores.");
     const Planes p = planes(head, rows);
     auto* in = static_cast<Input*>(input);
     prepare_input<<<(columns + 1) / 2, 128, 0, stream>>>(in, nullptr, x, columns * kUnits);
@@ -529,11 +531,11 @@ void head_argmax(const uint8_t* head, int rows, int used, const BlockQ8* x, void
         head_bounds<5, 2>, head_bounds<6, 2>, head_bounds<7, 2>, head_bounds<8, 2>};
     const int rows_per_block = (kThreads / kWarp) * (columns <= 3 ? 1 : 2);
     kernels[columns - 1]<<<blocks_for(used, rows_per_block), kThreads, 0, stream>>>(p, in, used, work, estimates);
-    argmax(work, used, scratch, out, stream, columns);
+    argmax(work, counted, scratch, out, stream, columns, used);  // the refine threshold comes from the counted rows
     head_first<<<columns, kWarp, 0, stream>>>(p, in, used, out);
     head_refine<<<dim3(blocks_for(used, kThreads), columns), kThreads, 0, stream>>>(p, in, used, out, work, estimates);
     argmax(work, used, scratch, out, stream, columns);
     for (int c = 0; c < columns; c++)
-        argmax_prob(estimates + int64_t{c} * used, used, out + c, prob + c, stream);
+        argmax_prob(estimates + int64_t{c} * used, counted, out + c, prob + c, stream);
 }
 }  // namespace torch::kernels

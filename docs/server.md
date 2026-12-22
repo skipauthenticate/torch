@@ -43,6 +43,11 @@ sends `minimal` and `low` as low, `medium` and `high` as high, `xhigh` as xhigh,
 tokenizer marks `<think>`, `<tool_call>` and the other tags as special, so a malformed tool call that comes back as
 `content` comes back without its tags.
 
+**Muse Glimmer 1.5** ([docs/glimmer.md](glimmer.md)) always reasons: its chat template has no thinking switch, so
+thinking off (`reasoning_effort` `none`, `enable_thinking` false) renders its lowest effort, low ("Reasoning strength:
+8"). `minimal` and `low` give low, `medium` medium, `high` high and `xhigh` xhigh; without an effort the template's
+default, xhigh, applies.
+
 `--fast-prefill` (off by default) runs the prompt's BF16 products on the Orin's tensor cores with the activations
 rounded to BF16, instead of the default exact kernels. On the nine 4,096-token benchmark prompts (2026-11-14) the time
 to the first token falls from 16.9 to 13.0 s on code review and from 18.4 to 14.4 s on prose and repetition. What it
@@ -242,6 +247,10 @@ work as usual over the tokens that remain. The official client's `parse()` takes
   `finish_reason` `length` and no content; a model that ends its turn without closing its reasoning gives no content
   either (`finish_reason` `stop`).
 - With `tool_choice` `required` or a named function the answer is the call: `response_format` does not apply.
+- Muse Glimmer: its template writes a `json_schema`'s schema into the system message, and one grammar covers the
+  whole reply (`MessagesConstraint`): its messages to `self` and `commentary`, and with tools its calls, are free text,
+  and its message to `user` is the JSON. It reasons as without `response_format`, one token at a time; the two
+  bullets above on tags and thinking are the Qwen models'.
 
 ## Sessions
 

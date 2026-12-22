@@ -25,6 +25,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/sampling/argmax.h"
 #include "kernels/sampling/bounded_argmax.h"
+#include "model/block_draft.h"
 #include "model/config.h"
 #include "model/model.h"
 #include "model/weights.h"
@@ -144,6 +145,11 @@ struct Host {
     }
 };
 
+// The head rows a variant's drafts' probability counts (DraftVariant::counted_rows).
+int counted(const DraftVariant& v) {
+    return v.counted_rows > 0 ? v.counted_rows : v.head_rows;
+}
+
 int max_head_rows(const std::vector<DraftVariant>& variants) {
     int rows = 0;
     for (const DraftVariant& v : variants)
@@ -203,6 +209,9 @@ struct Draft::Impl {
           vocab(std::move(ids)) {
         if (variants.empty())
             throw Error("Give at least one draft variant.");
+        for (const DraftVariant& v : variants)
+            if (v.counted_rows < 0 || v.counted_rows > v.head_rows)
+                throw Error("A draft variant counts at most the head rows it scores (and none without head rows).");
         const int rows = max_head_rows(variants);
         if (rows > static_cast<int>(vocab.size()) || rows > cfg.n_vocab)
             throw Error("A draft head of " + std::to_string(rows) +
@@ -520,7 +529,7 @@ struct Draft::Impl {
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
         if (dv.head_rows > 0 && split) {
-            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, counted(dv), b.q8, b.head_input, b.logits,
                                  b.logits + dv.head_rows, b.scratch, b.best, b.prob, 1, stream);
         } else {
             if (dv.head_rows > 0 && planar)
@@ -528,7 +537,7 @@ struct Draft::Impl {
             else
                 matvec(rows, b.mixed, b.logits, true);
             kernels::argmax(b.logits, rows.rows, b.scratch, b.best, stream);
-            kernels::argmax_prob(b.logits, rows.rows, b.best, b.prob, stream);
+            kernels::argmax_prob(b.logits, dv.head_rows > 0 ? counted(dv) : rows.rows, b.best, b.prob, stream);
         }
         TORCH_CUDA_CHECK(
             cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult), cudaMemcpyDeviceToHost, stream));
@@ -773,7 +782,7 @@ struct Draft::Impl {
         mix(w->head_hc_norm, w->head_hc_down, w->head_hc_up, nullptr, b.out, b.inject, J);
         const Matrix rows = dv.head_rows > 0 ? Matrix{head.type, dv.head_rows, head.cols, head.data} : tw.output;
         if (dv.head_rows > 0 && split) {
-            kernels::head_argmax(head.data, head.rows, dv.head_rows, b.q8, b.head_input, b.logits,
+            kernels::head_argmax(head.data, head.rows, dv.head_rows, counted(dv), b.q8, b.head_input, b.logits,
                                  b.logits + static_cast<size_t>(J) * static_cast<size_t>(dv.head_rows), b.scratch,
                                  b.best, b.prob, J, stream);
         } else {
@@ -784,7 +793,8 @@ struct Draft::Impl {
             for (int c = 0; c < J; ++c) {
                 const float* logits = b.logits + static_cast<size_t>(c) * static_cast<size_t>(rows.rows);
                 kernels::argmax(logits, rows.rows, b.scratch, b.best + c, stream);
-                kernels::argmax_prob(logits, rows.rows, b.best + c, b.prob + c, stream);
+                kernels::argmax_prob(logits, dv.head_rows > 0 ? counted(dv) : rows.rows, b.best + c, b.prob + c,
+                                     stream);
             }
         }
         TORCH_CUDA_CHECK(cudaMemcpyAsync(hb.best, b.best, sizeof(kernels::ArgmaxResult) * static_cast<size_t>(J),
@@ -857,6 +867,11 @@ struct Draft::Impl {
 
 Reservation Draft::reservation(const std::filesystem::path& model, const std::filesystem::path& file,
                                const std::vector<DraftVariant>& variants, int context, int slots) {
+    if (!taps(file).empty()) {
+        if (slots != 1 || variants.size() != 1)
+            throw Error("A block drafter drafts for one slot, as one variant.");
+        return BlockDraft::reservation(file);
+    }
     const gguf::File main = gguf::File::open_model(model, true), draft = gguf::File::open(file);
     const Config c = Config::read(main);
     const gguf::TensorInfo* out = main.tensor("output.weight");
@@ -870,15 +885,51 @@ Reservation Draft::reservation(const std::filesystem::path& model, const std::fi
                                                 Host::bytes(c, full_columns(slots)))};
 }
 
-Draft::Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
-             std::vector<int32_t> vocab, int context)
-    : impl_(std::make_unique<Impl>(trunk, file, std::move(variants), std::move(vocab), context)) {}
+std::vector<int> Draft::taps(const std::filesystem::path& file) {
+    const auto arch = gguf::File::open(file, true).get<std::string>("general.architecture");
+    return arch && *arch == "dflash" ? BlockDraft::taps(file) : std::vector<int>{};
+}
 
-Draft::Draft(const Draft& first, const Model& trunk) : impl_(std::make_unique<Impl>(*first.impl_, trunk)) {}
+Draft::Draft(const Model& trunk, const std::filesystem::path& file, std::vector<DraftVariant> variants,
+             std::vector<int32_t> vocab, int context) {
+    const std::vector<int> layers = taps(file);
+    if (layers.empty()) {
+        impl_ = std::make_unique<Impl>(trunk, file, std::move(variants), std::move(vocab), context);
+        return;
+    }
+    if (!trunk.taps() || variants.size() != 1)
+        throw Error("A block drafter needs its trunk loaded with Options::taps = Draft::taps(file), and one variant.");
+    trunk_ = &trunk;
+    tap_floats_ = layers.size() * static_cast<size_t>(trunk.config().n_embd);
+    block_ = std::make_unique<BlockDraft>(trunk.weights().token_embd, trunk.weights().output, trunk.stream(), file);
+}
+
+Draft::Draft(const Draft& first, const Model& trunk) {
+    if (first.block_)
+        throw Error("A block drafter drafts for one slot.");
+    impl_ = std::make_unique<Impl>(*first.impl_, trunk);
+}
 
 Draft::~Draft() = default;
 
+void Draft::commit(int position, int n) {
+    // positions before the first the trunk copied (Model::set_taps_from) are never read: they are left out
+    const int from = std::max(position, trunk_->taps_position()), at = from - trunk_->taps_position();
+    if (position + n <= from)
+        return;
+    if (at + position + n - from > trunk_->taps_count())
+        throw Error("A block drafter commits positions the trunk's last window or chunk copied the taps of.");
+    const auto on = trunk_->draft_lock();
+    block_->commit(trunk_->taps() + static_cast<size_t>(at) * tap_floats_, from, position + n - from);
+}
+
 int Draft::prefill(int variant, int position, int columns) {
+    if (block_) {  // all the chunk's positions but its last
+        if (variant != 0 || columns < 1)
+            throw Error("A block drafter has one variant and commits whole chunks.");
+        commit(position, columns - 1);
+        return columns - 1;
+    }
     // Use whole tiles. Do not cross the end of the first ring or overwrite the row that
     // needs the next chunk's first token. A checkpoint may also need that row intact.
     const int n = (columns - 1) / 64 * 64;
@@ -894,7 +945,31 @@ int Draft::prefill(int variant, int position, int columns) {
 }
 
 void Draft::run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
-                const std::function<bool(int, float)>& more) {
+                const std::function<bool(int, float)>& more, std::vector<int32_t>* parent) {
+    if (block_) {
+        if (variant != 0 || next.empty() || depth < 0 || depth > BlockDraft::kDrafts)
+            throw Error("A block drafter has one variant and drafts 0 to 15 tokens after one or more positions.");
+        const int n = static_cast<int>(next.size());
+        commit(position, n);
+        out.clear();
+        if (parent)
+            parent->clear();
+        if (depth == 0)
+            return;
+        BlockDraft::Lattice lattice;
+        {
+            const auto on = trunk_->draft_lock();
+            block_->draft(next.back(), position + n, lattice);
+        }
+        if (parent)
+            return lattice.tree(BlockDraft::kTreeColumns - 1, depth, out, *parent);
+        for (const Drafted& d : lattice.greedy()) {
+            out.push_back(d);
+            if (static_cast<int>(out.size()) == depth || (more && !more(static_cast<int>(out.size()), d.prob)))
+                break;
+        }
+        return;
+    }
     Impl::Job job{impl_.get(), variant, position, next, depth, &out, &more};
     impl_->check(job);
     if (impl_->full_cols == 1) {
@@ -906,6 +981,12 @@ void Draft::run(int variant, int position, std::span<const int32_t> next, int de
 }
 
 void Draft::checkpoint_rows(int end, int variants, std::vector<std::span<uint8_t>>& out) const {
+    if (block_) {
+        if (variants != 1)
+            throw Error("A block drafter has one variant.");
+        block_->checkpoint_rows(end, out);
+        return;
+    }
     const int ring = ring_rows(impl_->context);
     if (end < 1 || end > impl_->context || variants < 0 || variants > static_cast<int>(impl_->variants.size()))
         throw Error("The draft checkpoint exceeds its cache.");
@@ -921,6 +1002,8 @@ void Draft::checkpoint_rows(int end, int variants, std::vector<std::span<uint8_t
 }
 
 int Draft::first_kv_difference(int a, int b, int rows, int first) const {
+    if (block_)
+        throw Error("A block drafter has one variant.");
     if (a < 0 || b < 0 || a >= static_cast<int>(impl_->variants.size()) ||
         b >= static_cast<int>(impl_->variants.size()) || rows < 0 || rows > ring_rows(impl_->context) || first < 0 ||
         first > impl_->context - rows)

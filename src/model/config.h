@@ -1,8 +1,9 @@
 // The model's hyperparameters, read from the GGUF metadata of shard 1 and checked against what the kernels support.
 //
-// The engine supports the qwen4exp models docs/model-files.md lists (Qwen3.8-Flash-Next, Qwen4-35B-A3B), so instead of
-// handling every value a qwen4exp file could hold, Config::read refuses a file whose shape differs from theirs in any
-// way a kernel depends on. The values are listed in docs/architecture.md ("The model").
+// The engine supports the models docs/model-files.md lists: the qwen4exp ones (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and
+// Muse Glimmer 1.5 (muse-glimmer). Instead of handling every value such a file could hold, Config::read refuses a file
+// whose shape differs from theirs in any way a kernel depends on. The values are listed in docs/architecture.md ("The
+// model") and docs/glimmer.md.
 #pragma once
 
 #include <array>
@@ -45,6 +46,16 @@ struct Config {
     int ple_layer = 0, ple_ngram = 0, ple_heads_per_ngram = 0, ple_dim = 0, ple_conv = 0;
     uint32_t ple_eos = 0;  // fills the n-gram window before the first token and after an end of sequence
     std::vector<uint64_t> ple_multipliers, ple_head_offsets, ple_head_vocab;
+
+    // Muse Glimmer: a dense transformer whose layers are all attention, over a sliding window (sliding[il]) or the
+    // whole context, each followed by a SwiGLU FFN of n_ff, with sandwich norms (eps post_eps after each block), and a
+    // head that scales and soft-caps the logits. The qwen4exp fields it has no use for stay 0, hc is 1 (one residual
+    // stream) and full_attention_interval 1 (no recurrent layer).
+    int n_ff = 0;
+    int sliding_window = 0;  // positions a sliding layer's query sees, its own included
+    std::vector<bool> sliding;
+    float post_eps = 0, logit_scale = 0, softcap = 0;
+    bool dense() const noexcept { return n_ff > 0; }
 
     uint32_t eos_token = 0;
     // Tokens a sampler may draw: the vocabulary without its trailing unused ids (tokenizer.ggml.token_type 5), the

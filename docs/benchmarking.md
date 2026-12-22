@@ -28,6 +28,20 @@ python3 bench/speed_table.py --torch build/torch --model Qwen4-35B-A3B-UD-Q6_K_X
     --draft mtp-Qwen4-35B-A3B-Q8_0.gguf
 ```
 
+Their text is `bench/speed/prompts.json`, one user message each. For another model, `bench/speed/make_tokens.py`
+writes the same nine requests with that model's chat template and tokenizer, rendered as the server renders a chat
+request with thinking off, and `--prompts` runs them (without `--draft`, one token at a time):
+
+```sh
+build/torch inspect --header-only --export-tokenizer tokenizer MODEL-00001-of-00002.gguf
+python3 bench/speed/make_tokens.py --tokenizer tokenizer --out speed-MODEL   # needs server/requirements.txt
+python3 bench/speed_table.py --torch build/torch --model MODEL-00001-of-00002.gguf --prompts speed-MODEL
+```
+
+With Qwen4-35B-A3B's tokenizer it writes the files of `bench/speed/` byte for byte, and exits 1 if it does not. With
+Qwen3.8-Flash-Next's, each prompt is 4,096 tokens: the length the texts were cut to. A template that writes today's
+date gets 2026-12-19 instead, so a model's files are the same on any day.
+
 It runs the nine prompts in one `torch run` process after a warm-up request (`prose-3`), twice, with `--context 262144
 --prefill 4096 --quiet -n 256 --draft DRAFT --draft-variants stream:40960 --draft-vocab
 calibration/85a51187-Qwen4-UD-Q6_K_XL/draft-vocab.txt --spec 5 --spec-policy adaptive-stop`. Then it prints the median
@@ -41,8 +55,9 @@ shipped vocabulary. Earlier versions need them given:
 
 - `--prefill 4096` reads the prompt in chunks. Without it the prompt goes one token at a time (about 45 tok/s instead
   of 1,000), and the long copy checks are off: repetition runs at about a third of the speed.
-- `--draft-variants stream:40960 --draft-vocab VOCAB` gives the draft head the 40,960 rows of the shipped list. Without
-  it every draft step reads the full 540 MB head, and code review and prose are about a fifth slower.
+- `--draft-variants stream:40960 --draft-vocab VOCAB` gives the draft head the 40,960 rows of the shipped list, and the
+  extra rows it lists after them. Without it every draft step reads the full 540 MB head, and code review and prose
+  are about a fifth slower.
 - One process with a warm-up: a fresh process per prompt is 2-5% slower.
 
 The power mode matters too. TideBreaker34 ran `bench/speed_table.py` with Torch 0.8.16 in both modes on another

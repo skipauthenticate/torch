@@ -1,6 +1,7 @@
 # Development
 
-How to build the engine, run its tests, and find your way around the code.
+How to build the engine, run its tests, and find your way around the code. To bring up a new model, follow
+[adding-a-model.md](adding-a-model.md).
 
 ## Toolchain
 
@@ -57,7 +58,7 @@ The unit tests:
 | `dequant` | The CPU reference dequantization of all 16 formats against the numpy reference's values in `tests/fixtures/quant_blocks.bin` |
 | `gguf` | The reader on `tests/fixtures/tiny.gguf`, and on truncated and corrupt headers the test builds |
 | `tokenizer_export` | `torch inspect --export-tokenizer` on small headers the test builds: JSON escapes, the added tokens' flags, unused ids left out, and the files it refuses |
-| `inspect_json`, `inspect_header_only` | `torch inspect` on the fixture, and on a copy of it cut inside the tensor data |
+| `inspect_json`, `inspect_header_only`, `inspect_check` | `torch inspect` on the fixture, on a copy of it cut inside the tensor data, and `--check`, which opens the fixture as loading does and refuses it (shard 1 of 2 under another name) |
 
 With the sanitizers:
 
@@ -107,7 +108,8 @@ TORCH_DUMP_STAGES=router,...` writes the named stages' values per position and l
 - `--draft FILE` loads the draft layer (`tools/make_draft.py OUT --experts iq4` builds it). `--draft-variants
   stream:40960 --draft-vocab VOCAB` picks one RMS per stream and a 40,960-row head subset; `bench/draft_acceptance.py
   vocab` writes VOCAB.
-- `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7).
+- `--spec D` then generates speculatively, with windows of the last token and up to D drafts (1 to 7; 1 to 15 with
+  Muse Glimmer's block drafter).
   `--spec-policy fixed|adaptive|adaptive-stop|adaptive-tight` chooses how many a window verifies (default adaptive-stop).
   With `--quiet`, exact prefill and greedy selection, adaptive policies can also check a longer copy from the prompt.
   The draft limit applies to model predictions. Torch checks every copied position with the full model.
@@ -135,6 +137,21 @@ window's time. The M4 runs use `--placement calib-spec.txt` and ARGS `--draft DR
 calib-spec.txt --placement calib.txt` with ARGS up to `adaptive-stop`. `build/torch_bench_kernels MODEL --json FILE`
 times every kernel of a token in GB/s against the 180 GB/s ceiling, and `bench/kernel_gates.py FILE` checks that result
 against the decode gates.
+
+`bench/tune_kernels.py MODEL --save RUN.json` is the tuning harness for any model the engine can read the tensor table
+of. It runs `torch_bench_kernels MODEL --matrices` at verify-window widths 1 to 16, 24, 32, 48 and 64 (`--widths`) and
+on prompt chunks of 256 to 4,096 columns (`--chunks`). Every 2-D weight a token multiplies, deduplicated by format and
+shape, is timed alone on the kernel its format takes: `gemv_q8` or `gemv_bf16` in windows (more than 8 columns in
+launches of 8), `gemm_q8` in prompt chunks (the window kernel where `gemm_q8` cannot run). The forward pass runs some of
+them otherwise (matrices that read one input in one grouped launch, a mixer's own kernels), so a case is the matrix's
+own cost, not its launch in the model; for the Qwen files, `torch_bench_kernels MODEL` without `--matrices` times the
+forward pass's own launches at 1 to 8 columns. Each case shows GB/s, TOPS and its share of its roofline: its bytes at
+the 204.8 GB/s peak (streaming reaches about 180) or its operations at the 85 TOPS int8 tensor-core peak, whichever
+takes longer. The bytes count the weights once, so a window or chunk split into launches of 8 shows what the split
+costs. Each width's total is the time of one window over every matrix, with the tokens a second it gives when the
+draft's tokens are all accepted. `--baseline OLD.json` adds each case's change in time per launch against a saved run,
+and `--compare OLD.json NEW.json` compares two saved runs without a GPU. A matrix whose kernel refuses a width is listed
+as failing. The harness only times: the bitwise checks stay in ctest.
 
 ### Model parity
 
@@ -273,6 +290,58 @@ close to all-GPU as memory allows and adds two spreads that stay on the GPU. **T
 against the old references were known**: short prompts 0.00196 (IQ3_S) and 0.00272 (UD-IQ3_XXS), long prompts 0.00192
 and 0.00345, both above the thresholds the old rule gives long prompts (0.00172 and 0.00196).
 
+**Muse Glimmer 1.5.** `tests/model/reference-glimmer-q8_0.json` holds the five prompts, each after
+`<|begin_of_text|>`, from the second implementation (commit `cd2112da`) on the Q8_0 file: `make_reference.py` against
+its server with every layer on the GPU, flash attention on, a context of 66,560 and the file read with direct I/O
+(`-lm dio`). Its server is built with fast math. Measured on the Orin on 2026-12-20 (Torch's row on 2026-12-21):
+
+| Pair | Greedy tokens agreeing | Mean KL | Largest top-5 gap |
+| --- | ---: | ---: | ---: |
+| Reference, prompt batches of 512 vs 8 | 140 positions compared | 0.00013 | 0.19 |
+| Reference, flash attention on vs off | 160 positions compared | 0.00013 | 0.71 |
+| Torch vs the reference | 157 of 160 (3 near-ties) | 0.00017 | 0.79 |
+
+```sh
+python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --ref tests/model/reference-glimmer-q8_0.json --max-mean-kl 0.00026
+```
+
+Its threshold is 0.00026.
+
+Long prompts are checked the same way, outside the repository: a 4,222-token prompt (Torch's model source and a
+question) beside the five, and a 16,226-token one, Torch reading each prompt in chunks of 4,096 (`--prefill 4096`).
+There two greedy runs of the reference part early, so its spreads are scored on reference A's own continuation
+(`make_reference.py --forced`), at every position: flash attention off gives 0.00085 over the six prompts (0.00407 on
+the 4,222-token one) and 0.00053 over the long one, prompt batches of 8 give 0.00087 and 0.00125. The thresholds are
+twice the larger: 0.00174 and 0.00250. Torch gives 0.00046 and 0.00046 (2026-12-21). This rule was set after Torch's
+numbers with exact attention were known (0.00073 and 0.00190); its attention now rounds as a flash attention kernel
+does ([architecture.md](architecture.md)).
+
+`tests/model/reference-glimmer-ud-q4_k_xl.json` holds the same five prompts from the same server and options on the
+UD-Q4_K_XL file. There the reference's GPU runs barely part (teacher-forced: flash attention off 0.000085, prompt
+batches of 8 0.000093), and Torch is further off: 0.00039, its greedy token the reference's at 156 of 160 positions
+and a near-tie at the other 4. Torch takes a Q4_K product's input in blocks of 256 values, as the reference's CPU
+path does, and its GPU path in blocks of 32; yet the reference's two paths differ from each other as much as Torch
+differs from either. Measured on 2026-12-21, the CPU path with every layer on the CPU (`--device none -ngl 0`),
+teacher-forced on the GPU run's tokens:
+
+| Pair | Five prompts (160 positions) | 4,222-token prompt (32 positions) |
+| --- | ---: | ---: |
+| Reference, CPU vs GPU | 0.00040 | 0.00198 |
+| Torch vs the reference's GPU path | 0.00039 | 0.00131 |
+| Torch vs the reference's CPU path | 0.00049 | 0.00203 |
+
+So this file's thresholds are twice the reference's CPU-vs-GPU spread: 0.00080 on the five and 0.00133 on the six
+prompts (0.00066 over their 192 positions), against the GPU reference. They were set after Torch's numbers were known;
+Torch gives 0.00039 and 0.00054. For scale, Torch on this file against Torch on the Q8_0 file: mean KL 0.0217 over the
+six prompts, the same greedy token at 178 of 192 positions. The 16,226-token prompt is checked on the Q8_0 file only:
+the CPU path takes more than 15 minutes for it, so it has no spread here.
+
+```sh
+python3 tests/model/parity.py compare --torch build/torch --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --ref tests/model/reference-glimmer-ud-q4_k_xl.json --max-mean-kl 0.0008
+```
+
 ### Model parity with images
 
 `tests/model/reference-qwen4-ud-q6_k_xl-images.json` holds three prompts with images, from
@@ -331,10 +400,25 @@ cmp logits-max.bin logits-256.bin && cmp logits-max.bin logits-0.bin
 
 ### On the shared Orin
 
-The development board is shared with other work. Every build or run that uses the GPU or more than ~2 GB of memory
-holds the board's GPU lock (a `flock` on a shared lock file); builds run at `nice -n 10` with `-j 4`, or with `-j 1`
-outside the lock. Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source
-machine's modification times, and the build on the board can then skip files that changed.
+The development board is shared with other work, a server among it. Each kind of job takes its own `flock`:
+
+- A build takes the build lock (one at a time, `nice -n 10`, `-j 4`, only the targets it needs) and holds the quiet
+  lock shared. A single-file compile (one compiler process, no `-j`) takes a lock of its own instead, so a kernel
+  iteration never waits behind full builds; at most one runs beside the one full build.
+- A timed run holds the quiet lock alone, so no build runs beside it, and each engine process holds the board's GPU
+  lock. While it waits for the quiet lock it holds the build locks, so new builds queue behind it instead of keeping the
+  quiet lock busy, and once it has the locks it checks again that the server is idle before stopping it. A long run that
+  times nothing, such as training, keeps every build out the same way for its whole length.
+- A kernel microbenchmark on synthetic weights (`torch_bench_kernels`, `bench/tune_kernels.py`: they read only the GGUF
+  header) needs no model, so it runs beside the server without stopping it: once the server is listening (its model
+  loaded) and has had no connection and an idle GPU for 20 s, and no stop of the server is running. A stop that finds
+  such runs queued lets them go first: it keeps new builds from starting until no run is left or 10 minutes pass, and
+  only then waits for the server to go idle, still keeping builds out until it holds the quiet lock; runs queued after
+  that wait for it. A run holds the quiet lock, stays under about 6 GiB and 300 s, never takes the GPU lock the server
+  holds, and is killed the moment a request arrives; then it runs again.
+
+Copy the tree to the board with `rsync -rlpD --checksum` rather than `-a`: `-a` keeps the source machine's
+modification times, and the build on the board can then skip files that changed.
 
 `tools/check_orin.sh` runs everything a milestone must pass on the board, from the development machine:
 `TORCH_ORIN=user@host TORCH_MODEL=/path/on/board/MODEL-00001-of-00002.gguf TORCH_GPU_LOCK=/path/to/lock
@@ -421,9 +505,19 @@ curl -L -r 0-11534335 -o shard1-head.gguf \
 build/torch inspect --header-only shard1-head.gguf
 ```
 
+`--check` reads the model's config and binds every weight by name and shape as loading does, without the GPU, so a file
+the loader refuses fails in under a second (0.02 s on the Orin) instead of at the start of a run (a build without CUDA
+reads the config only):
+
+```sh
+build/torch inspect --check MODEL-00001-of-0000N.gguf
+```
+
 `--export-tokenizer DIR` writes the tokenizer and chat template from the same file ([model-files.md](model-files.md),
 "The tokenizer"); `tests/tools/tokenizer_export_test.py DIR` checks them (`pip install --no-deps --require-hashes -r
-server/requirements.txt`).
+server/requirements.txt`). For another model, `tests/tools/tokenizer_export_test.py --against BASE/tokenizer.json DIR`
+compares the export with the base model's own tokenizer: the vocabulary, every id's decoding, and the ids of the test's
+texts and chats (rendered with DIR's template) and of the speed prompts.
 
 The format table it prints matches [model-files.md](model-files.md) (checked on 2026-11-03):
 
@@ -445,6 +539,25 @@ The format table it prints matches [model-files.md](model-files.md) (checked on 
     F16             1             81,920     0.000
     total       1,223     54,806,499,840    51.043
 ```
+
+`tools/model_report.py SHARD1` (Python 3 alone) reads the same header and works out what the model asks of the
+engine: its architecture keys and tokenizer, its tensors by role, the formats the engine does and does not dequantize
+(from `src/formats/types.h`), the bytes a generated token reads, the KV bytes a token adds in full, sliding and
+recurrent blocks, whether weights and KV fit in `--memory` GiB at `--context` tokens, the decode roofline for windows
+of 1 to 16 tokens at `--bandwidth` GB/s and the prompt FLOPs a token. It reads the other shards when they are beside
+shard 1 and says which are not. `--values` also reads every 1-D tensor of the whole file (the norm weights, mostly) and
+prints each role's range, or its one value: whether a norm is stored as a weight or as 1 + weight, or is a constant
+scale. It lists the control and user-defined tokens with their ids (the reserved ones left out), and `--template FILE`
+writes the chat template, for a tokenizer the export does not take yet. For the supported files it gives the figures of
+[performance.md](performance.md#qwen4-35b-a3b) (2026-12-19):
+
+| File | Weights but the n-gram table | Read per token: dense and head, routed experts | KV a token |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next IQ3_S | 51.04 GiB | 5.12 GB: 4.14, 0.98 | 24,576 + 768 indexer bytes |
+| Qwen4 UD-Q6_K_XL | 28.35 GiB | 3.36 GB: 2.53, 0.83 | 20,480 + 640 |
+| Qwen4 GSQ-RCO IQ3_XXS | 14.46 GiB | 2.27 GB: 1.89, 0.38 | 20,480 + 640 |
+
+`tests/tools/model_report_test.py` checks it on a made-up header.
 
 ## Where things are
 

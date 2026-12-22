@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -219,8 +220,8 @@ int main() try {
                 const auto ref = top.download();
                 const auto ref_prob = exact_prob.download();
                 TORCH_CUDA_CHECK(cudaMemset(best.get(), 0xff, best.bytes()));
-                kernels::head_argmax(head.get(), head_rows, used, q.get(), input.get(), work.get(), estimates.get(),
-                                     scratch.get(), best.get(), prob.get(), n, nullptr);
+                kernels::head_argmax(head.get(), head_rows, used, used, q.get(), input.get(), work.get(),
+                                     estimates.get(), scratch.get(), best.get(), prob.get(), n, nullptr);
                 const auto got = best.download();
                 const auto got_prob = prob.download();
                 for (int c = 0; c < n; c++) {
@@ -231,6 +232,54 @@ int main() try {
                 }
             }
         }
+    }
+    // Extra rows (counted < used: a head's rows past its list's): a counted winner has the row, score and probability
+    // of a head of the counted rows alone, bit for bit; an extra winner is the exact winner, and its probability counts
+    // it once on top of the counted rows' estimates.
+    {
+        const auto hw = random_weights(head_rows * bytes);
+        std::vector<uint8_t> split(hw.size());
+        for (int row = 0; row < head_rows; row++)
+            kernels::split_head(hw.data() + row * bytes, row, head_rows, split.data());
+        DeviceBuffer<uint8_t> plain(hw), head(split);
+        x.upload(activations(width * 8, 40u));
+        kernels::quantize_q8(x.get(), width * 8, q.get(), nullptr);
+        constexpr int n = 8;
+        kernels::gemv_q8(Type::Q8_0, plain.get(), head_rows, width, q.get(), output.get(), nullptr, n);
+        kernels::argmax(output.get(), head_rows, tmp.get(), top.get(), nullptr, n);
+        const auto ref = top.download();
+        std::vector<int> winners;
+        for (int c = 0; c < n; c++)
+            winners.push_back(ref[c].index);
+        std::sort(winners.begin(), winners.end());
+        const int counted = std::max(1, winners[n / 2]);  // about half the columns won by an extra row
+        std::vector<uint8_t> split_counted(static_cast<size_t>(counted) * bytes);  // a head of the counted rows only
+        for (int row = 0; row < counted; row++)
+            kernels::split_head(hw.data() + row * bytes, row, counted, split_counted.data());
+        DeviceBuffer<uint8_t> head_counted(split_counted);
+        kernels::head_argmax(head_counted.get(), counted, counted, counted, q.get(), input.get(), work.get(),
+                             estimates.get(), scratch.get(), best.get(), prob.get(), n, nullptr);
+        const auto alone = best.download();
+        const auto alone_prob = prob.download();
+        kernels::head_argmax(head.get(), head_rows, head_rows, counted, q.get(), input.get(), work.get(),
+                             estimates.get(), scratch.get(), best.get(), prob.get(), n, nullptr);
+        const auto got = best.download();
+        const auto got_prob = prob.download();
+        const auto est = estimates.download();
+        int extra = 0;
+        for (int c = 0; c < n; c++) {
+            CHECK(std::memcmp(&got[c], &ref[c], sizeof(ref[c])) == 0);
+            if (got[c].index < counted) {
+                CHECK(std::memcmp(&got[c], &alone[c], sizeof(got[c])) == 0 && got_prob[c] == alone_prob[c]);
+                continue;
+            }
+            double sum = 1.0;
+            for (int i = 0; i < counted; i++)
+                sum += std::exp(double{est[static_cast<size_t>(c * head_rows + i)]} - double{got[c].value});
+            CHECK(std::abs(double{got_prob[c]} - 1.0 / sum) <= 1e-4 / sum);
+            extra++;
+        }
+        CHECK(extra > 0 && extra < n);
     }
     check_q6k();
     return test::test_exit_code();

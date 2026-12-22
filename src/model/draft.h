@@ -17,6 +17,12 @@
 // position, exactly as a full cache. Past it, a ring row may still hold a draft written ahead of the last accepted
 // position (the oldest position of the window loses its row) until that position is computed again; drafts are
 // verified, so only acceptance can change.
+//
+// A block drafter file (architecture `dflash`, BlockDraft) runs instead of the draft layer: the trunk then copies its
+// taps (Options::taps = Draft::taps(file)), run() commits the taps of the positions it extends over (all of them
+// before any draft) and drafts BlockDraft::kDrafts tokens in one pass, and prefill() commits all of a prompt chunk's
+// positions but the last.
+// One slot and one variant.
 #pragma once
 
 #include <cstdint>
@@ -33,15 +39,32 @@ namespace torch::model {
 inline constexpr int kDraftWindow = 16384;  // positions the draft layer attends to at most
 
 class Model;
+class BlockDraft;
 
 // How the draft layer runs: how hnorm normalizes the 4-stream hidden state, and which rows of the output head the
 // draft argmax scores. Each variant keeps its own K/V cache.
 struct DraftVariant {
     bool pooled_hnorm = false;  // one RMS over all hc x n_embd values, instead of one per stream
     int head_rows = 0;          // the first head_rows ids of the draft vocabulary; 0: the full head
+    // The drafts' probability counts the first counted_rows head rows (0: all head_rows) and the drafted row: rows
+    // past them can win a draft, but leave the probability of every other draft as a head without them gives it.
+    int counted_rows = 0;
 };
 
-// A drafted token and the draft layer's softmax probability for it (over the rows its variant scores).
+// A draft vocabulary file (calibration/<model>/draft-vocab.txt): one token id a line, most frequent first, then
+// optionally the line "+" and extra ids, one a line. A variant with head rows scores the first head_rows ids, then the
+// extra ones, and counts the first head_rows only (counted_rows): an extra row can win a draft, and the probability of
+// every other draft is the one a head without the extra rows gives.
+struct DraftVocab {
+    std::vector<int32_t> ids, extra;
+};
+// Throws Error when the file cannot be read or holds any other line (a sign, a second "+", a blank line).
+DraftVocab read_draft_vocab(const std::filesystem::path& path);
+// The head's ids for `variants` (Draft's vocab argument): with extra ids, each variant with head rows gets them on top
+// and counts its own; those variants must then share one head_rows. Throws Error otherwise.
+std::vector<int32_t> head_ids(std::vector<DraftVariant>& variants, const DraftVocab& vocab);
+
+// A drafted token and the draft layer's softmax probability for it (over the rows its variant counts).
 struct Drafted {
     int32_t token;
     float prob;
@@ -54,6 +77,8 @@ public:
     // cannot be read or is not the supported one.
     static Reservation reservation(const std::filesystem::path& model, const std::filesystem::path& file,
                                    const std::vector<DraftVariant>& variants, int context, int slots = 1);
+    // The trunk blocks whose input a block drafter file reads, for Options::taps; empty for a draft layer file.
+    static std::vector<int> taps(const std::filesystem::path& file);
 
     // Loads the draft file for `trunk`, whose sequence it drafts from. vocab: token ids, most frequent first, at least
     // as many as the largest head_rows. Throws Error when the file or the vocabulary is not usable, or memory is short.
@@ -77,8 +102,11 @@ public:
     // more(drafted, prob), when given, is called after each draft (drafted counts from 1) and ends the drafting by
     // returning false: fewer drafts are returned, and the K/V rows of the positions not reached keep their old
     // contents (a later call at those positions rewrites them).
+    // A block drafter given `parent` drafts a tree instead (BlockDraft::Lattice::tree): out holds up to
+    // BlockDraft::kTreeColumns - 1 drafts within D positions, and parent[i] the index in out of the draft before draft
+    // i, or -1 for the first position's.
     void run(int variant, int position, std::span<const int32_t> next, int depth, std::vector<Drafted>& out,
-             const std::function<bool(int, float)>& more = nullptr);
+             const std::function<bool(int, float)>& more = nullptr, std::vector<int32_t>* parent = nullptr);
 
     // A single slot, text only, before the model lends its chunk. Write the draft K/V of the
     // positions whose next token is in this chunk. Return the number written, zero for the
@@ -88,12 +116,20 @@ public:
     // The first of the first `rows` K/V ring rows (at most min(context, kDraftWindow)) in which variants a and b
     // differ (keys or values, bitwise), or -1 when they are equal: for tests. Waits for the GPU.
     int first_kv_difference(int a, int b, int rows, int first = 0) const;
-    // The ring rows before position end-1. The last row depends on the next request's first new token.
+    // The ring rows before position end-1. The last row depends on the next request's first new token. A block
+    // drafter's: those of every position before end, all committed, so a restored prefix needs no run().
     void checkpoint_rows(int end, int variants, std::vector<std::span<uint8_t>>& out) const;
 
+    bool block() const noexcept { return block_ != nullptr; }  // a block drafter
+
 private:
+    void commit(int position, int n);  // a block drafter's positions from the trunk's taps
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    const Model* trunk_ = nullptr;  // a block drafter's
+    size_t tap_floats_ = 0;         // a position's taps
+    std::unique_ptr<BlockDraft> block_;
 };
 
 }  // namespace torch::model

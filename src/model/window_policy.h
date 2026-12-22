@@ -44,10 +44,11 @@ std::span<const int32_t> matching_reply_tail(std::span<const int32_t> history, i
 class WindowPolicy {
 public:
     static constexpr int kBuckets = 8;
-    static constexpr int kDepths = 3;  // acceptance is learned for the first draft, the second, the third and later
+    static constexpr int kDepths = 3;      // acceptance is learned for the first draft, the second, the third and later
+    static constexpr int kMaxDrafts = 15;  // a block drafter's (BlockDraft::kDrafts); the draft layer's windows take 7
 
     // seed_costs[d] is the expected milliseconds of a window of d drafts, for d = 0 .. max_drafts (one more than
-    // max_drafts entries, all positive); max_drafts is at most 7, the window having at most 8 columns. With `tight`,
+    // max_drafts entries, all positive); max_drafts is at most kMaxDrafts. With `tight`,
     // more() also stops once width() would not verify every draft so far (a draft that is drafted and then not
     // verified costs a full draft pass for nothing).
     WindowPolicy(int max_drafts, std::vector<double> seed_costs, bool tight = false);

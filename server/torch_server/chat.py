@@ -4,10 +4,12 @@ The template comes from the model file (`torch inspect --export-tokenizer`) and 
 the settings its ids depend on (tests/tools/tokenizer_export_test.py pins them). Text goes out through an id -> bytes
 table and an incremental UTF-8 decoder, so a character split across tokens is never cut, and the token ids of
 `<think>` and `</think>` split reasoning from the answer, as those of `<tool_call>` and `</tool_call>` find tool calls.
+Muse Glimmer's template writes messages with recipients instead (GlimmerOutput, docs/glimmer.md).
 """
 import codecs
 import datetime
 import functools
+import html
 import json
 import re
 import secrets
@@ -25,6 +27,10 @@ END_IDS = (248044, 248046)  # <|endoftext|>, <|im_end|>: both end a turn
 NAME = r"[^\s<>=]{1,256}"  # what <function=NAME> and <parameter=KEY> can carry
 FUNCTION = re.compile(rf"\s*<function=({NAME})>(.*)</function>\s*", re.S)
 PARAMETER = re.compile(rf"<parameter=({NAME})>")
+# Muse Glimmer's call: <atem:function_calls>, one <atem:invoke name="NAME">, <atem:parameter name="KEY">VALUE</...> each
+ATEM = re.compile(r'\s*<atem:function_calls>\s*<atem:invoke name="([^"]{1,1536})">(.*)</atem:invoke>\s*'
+                  r'</atem:function_calls>\s*', re.S)
+ATEM_PARAMETER = re.compile(r'<atem:parameter name="([^"]{1,1536})">')
 JSON_TYPES = {"integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
               "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
               "boolean": lambda v: isinstance(v, bool), "null": lambda v: v is None,
@@ -81,8 +87,6 @@ class Chat:
         d = Path(tokenizer_dir)
         self.tokenizer_file = d / "tokenizer.json"
         self.tokenizer = Tokenizer.from_file(str(self.tokenizer_file))
-        self.system_start = self.encode("<|im_start|>system\n")
-        self.system_end = self.encode("<|im_end|>\n")
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                             extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = _tojson
@@ -90,7 +94,16 @@ class Chat:
         env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
         source = (d / "chat_template.jinja").read_text(encoding="utf-8")
         self.template = env.from_string(source)
-        self.tool_format = "<function=" in source  # the call format the parser reads
+        self.glimmer = "<atem:function_calls>" in source  # Muse Glimmer's messages (GlimmerOutput)
+        self.tool_format = "<function=" in source or self.glimmer  # a call format the parser reads
+        self.end_ids, self.defaults = END_IDS, {"temperature": 1.0, "top_p": 0.95, "top_k": 20}  # the card's sampling
+        self.system_start, self.system_end = self.encode("<|im_start|>system\n"), self.encode("<|im_end|>\n")
+        if self.glimmer:
+            self.start, self.message, self.eom, eot, end = (self.tokenizer.token_to_id(t) for t in (
+                "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"))
+            self.end_ids, self.defaults = (end, eot), {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+            self.system_start = self.encode("<|begin_of_text|><|start|>system<|message|>")
+            self.system_end = [eot]
         # id -> bytes of text: BPE tokens through the byte-level alphabet, added tokens as their UTF-8 unless special
         # (control tokens never become text), unused padding ids as nothing
         data = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
@@ -102,7 +115,8 @@ class Chat:
         for t in data["added_tokens"]:
             self.bytes.extend([b""] * (t["id"] + 1 - len(self.bytes)))
             self.bytes[t["id"]] = b"" if t["special"] else t["content"].encode()
-        self.added = [t["content"] for t in data["added_tokens"]]
+        # added tokens' text in a tool result is quoted (prompt()); Muse Glimmer's template breaks every "<|" itself
+        self.added = [] if self.glimmer else [t["content"] for t in data["added_tokens"]]
         self.image_token = self.tokenizer.token_to_id("<|image_pad|>")  # an image's placeholder in a rendered prompt
 
     @functools.cached_property
@@ -112,7 +126,8 @@ class Chat:
         data = json.loads(self.tokenizer_file.read_text(encoding="utf-8"))
         return Tokenizer.from_str(json.dumps(data | {"added_tokens": []}))
 
-    def render(self, messages, enable_thinking, reasoning_effort, add_generation_prompt, tools=None):
+    def render(self, messages, enable_thinking, reasoning_effort, add_generation_prompt, tools=None,
+               response_format=None):
         # preserve_thinking stays unset: every assistant turn keeps its think block, so a conversation renders the
         # same ids up to each turn's stable point (false would re-render earlier turns once a user message comes)
         kwargs = {"enable_thinking": enable_thinking}
@@ -120,6 +135,12 @@ class Chat:
             kwargs["reasoning_effort"] = reasoning_effort
         if tools:
             kwargs["tools"] = tools
+        if self.glimmer:  # its template starts with the token the file's add_bos_token asks for
+            kwargs["bos_token"] = "<|begin_of_text|>"
+            if not enable_thinking:  # it always reasons, and its template has no switch: off is its least effort
+                kwargs["reasoning_effort"] = "low"
+            if response_format:  # its template writes a json_schema's schema into the system message
+                kwargs["response_format"] = response_format
         try:
             return self.template.render(messages=messages, add_generation_prompt=add_generation_prompt, **kwargs)
         except TemplateError as e:
@@ -167,11 +188,19 @@ class Chat:
 
     def call_start(self, name, after_think):
         """The ids a forced call starts with: up to its function's name, or (name None) up to where the model writes
-        one; after_think: they follow the model's </think>, so the template's gap comes first."""
+        one; after_think: they follow the model's </think>, so the template's gap comes first. Muse Glimmer's (a name,
+        and no reasoning first) continue its generation prompt as the template writes a call message."""
+        if self.glimmer:
+            invoke = f'<atem:invoke name="{html.escape(name)}">\n'
+            return self.encode(f" to={name}<|message|><atem:function_calls>\n{invoke}")
         text = "<tool_call>\n<function" + (f"={name}>\n" if name else "")  # "=" merges with a name's first letters
         return self.encode((self.call_gap if after_think else "") + text)
 
-    def prompt(self, messages, enable_thinking, reasoning_effort, tools=None):
+    def output(self, thinking, stop_strings, tools=None, parallel=True):
+        """The parser of one answer's ids (Output, or GlimmerOutput for Muse Glimmer's template)."""
+        return (GlimmerOutput if self.glimmer else Output)(self, thinking, stop_strings, tools, parallel)
+
+    def prompt(self, messages, enable_thinking, reasoning_effort, tools=None, response_format=None):
         """(ids, stable): the conversation with the generation prompt, and how many of its ids a later turn will share:
         the common prefix with the same messages rendered without the generation prompt.
 
@@ -189,8 +218,8 @@ class Chat:
             pieces = text.split(mark)
             return self.encode(pieces[0]) + [i for q, p in zip(quoted, pieces[1:]) for i in q + self.encode(p)]
 
-        ids = encode(self.render(sent, enable_thinking, reasoning_effort, True, tools))
-        bare = encode(self.render(sent, enable_thinking, reasoning_effort, False, tools))
+        ids = encode(self.render(sent, enable_thinking, reasoning_effort, True, tools, response_format))
+        bare = encode(self.render(sent, enable_thinking, reasoning_effort, False, tools, response_format))
         return ids, common_prefix(ids, bare)
 
     def expand_images(self, ids, stable, sizes):
@@ -257,6 +286,34 @@ def _value(raw, schema):
     return v
 
 
+def parse_atem(text, tools):
+    """Muse Glimmer's call message (one <atem:function_calls> block) to (name, arguments), or None, by parse_call's
+    rules. The template writes names as HTML attributes (escaped) and values as they are, but lists and objects as
+    JSON."""
+    m = ATEM.fullmatch(text)
+    name = html.unescape(m[1]) if m else ""
+    if not re.fullmatch(NAME, name):
+        return None
+    properties = (tools.get(name) or {}).get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+    args, rest = {}, m[2].strip()
+    while rest:
+        p = ATEM_PARAMETER.match(rest)
+        if not p:
+            return None
+        for end in re.finditer("</atem:parameter>", rest):
+            after = rest[end.end() :].lstrip()
+            q = ATEM_PARAMETER.match(after)
+            if not after or q and (not properties or html.unescape(q[1]) in properties):
+                break
+        else:
+            return None
+        key = html.unescape(p[1])
+        args[key] = _value(rest[p.end() : end.start()], properties.get(key))
+        rest = after
+    return name, args
+
+
 def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
@@ -319,6 +376,7 @@ class Output:
         self.dropped = ""  # the whitespace before it
         self.block, self.depth, self.blocks = None, 0, []  # the open block's ids, <tool_call>s open in it, the texts
         self.calls = None  # [{"id", "type", "function": {"name", "arguments"}}] when the tail parsed
+        self.parse = parse_call
 
     def feed(self, token):
         """One generated id: {"reasoning": text, "content": text} to send now (possibly empty)."""
@@ -382,7 +440,7 @@ class Output:
         if self.block is None:  # after a call
             if token == TOOL_CALL:
                 self.block, self.depth = [], 0
-            elif token not in END_IDS and self._bytes(token).strip():
+            elif token not in self.chat.end_ids and self._bytes(token).strip():
                 self.stopped = True  # text after a call, which the template asks the model not to write
                 return
         elif token == END_TOOL_CALL and not self.depth and self.chat.decode(self.block).rstrip().endswith("</function>"):
@@ -409,10 +467,79 @@ class Output:
     def _calls(self):
         """Parses the complete blocks into `calls`; returns the content that adds: nothing, or when no block is complete
         or one is not a call, the text from the first <tool_call> on as written."""
-        calls = [parse_call(b, self.tools) for b in self.blocks]
+        calls = [self.parse(b, self.tools) for b in self.blocks]
         if not calls or None in calls:
             return self.dropped + self.chat.decode(self.tail)  # never a call from text that is not one
         self.calls = [{"id": "call_" + secrets.token_hex(12), "type": "function",
                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
                       for name, args in calls]
         return ""
+
+
+class GlimmerOutput(Output):
+    """Output for Muse Glimmer's messages. The generation prompt ends with <|start|>assistant; the model writes
+    messages ` to=RECIPIENT<|message|>TEXT`, each closed by <|eom|> (another one follows, after <|start|>assistant) or
+    <|eot|> (the turn ends). Text to self is the reasoning; to commentary or user, the content (consecutive messages a
+    blank line apart); to anything else, with tools, a call: one <atem:function_calls> block, parsed at finish() as
+    Output parses <tool_call> blocks (a message that is not a call is content, as written). After a call only another
+    call may come: any other message ends the answer, as does the first call without parallel calls."""
+
+    def __init__(self, chat, thinking, stop_strings, tools=None, parallel=True):
+        super().__init__(chat, False, stop_strings, tools, parallel)
+        self.parse = parse_atem
+        self.header = b""  # the open header's bytes: the prompt ended inside one
+        self.header_tokens = 0
+        self.messages = 0  # content messages begun
+
+    def feed(self, token):
+        out = {"reasoning": "", "content": ""}
+        if self.stopped:
+            return out
+        self.tokens += 1
+        c = self.chat
+        if token == c.start:
+            self.header, self.header_tokens = b"", 1
+        elif self.header is not None and token != c.message:
+            self.header += self._bytes(token)
+            self.header_tokens += 1
+        elif token == c.message:
+            m = re.search(rb"to=(\S+)", self.header or b"")
+            to = m[1].decode("utf-8", "replace") if m else "user"
+            self.header = None
+            if self.tail is not None and (not self.tools or to in ("self", "commentary", "user")):
+                self.stopped = True  # a message after a call
+            elif to == "self":
+                self.reasoning = True
+                self.reasoning_tokens += self.header_tokens + 1
+            elif to in ("commentary", "user") or not self.tools:
+                if self.messages:
+                    out["content"] = self._content("\n\n")
+                self.messages += 1
+            else:  # a call: nothing is sent until finish(); the content before it cannot start a stop string any more
+                out["content"] = self._content(self.decoders["content"].decode(b"", final=True))
+                if not self.stopped:
+                    kept = self.pending.rstrip()
+                    out["content"] += kept
+                    self.text["content"] += kept
+                    self.pending = ""
+                    self.tail = [] if self.tail is None else self.tail
+                    self.block = []
+        elif token == c.eom or token in c.end_ids:
+            if self.reasoning:
+                out["reasoning"] = self.decoders["reasoning"].decode(b"", final=True)
+                self.text["reasoning"] += out["reasoning"]
+                self.reasoning = False
+                self.reasoning_tokens += 1
+            if self.block is not None:
+                self.blocks.append(c.decode(self.block))
+                self.block, self.stopped = None, not self.parallel
+        elif self.block is not None:
+            self.block.append(token)
+            self.tail.append(token)
+        elif self.reasoning:
+            self.reasoning_tokens += 1
+            out["reasoning"] = self.decoders["reasoning"].decode(self._bytes(token))
+            self.text["reasoning"] += out["reasoning"]
+        else:
+            out["content"] = self._content(self.decoders["content"].decode(self._bytes(token)))
+        return out

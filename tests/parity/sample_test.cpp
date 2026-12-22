@@ -322,6 +322,41 @@ void check_statistics(const std::string& name, const SamplingParams& base, int v
                 worst_accept_z, identical ? "yes" : "NO", ok ? "ok" : "FAIL");
 }
 
+// Each column at its own position (a tree of candidates): the draws equal each column drawn alone at that position,
+// and positions p, p + 1, ... equal the window's *position.
+void check_each_position() {
+    constexpr int kVocab = 3000, kColumns = 8;
+    const Window w = make_window(kVocab, kColumns, 21);
+    DeviceBuffer<float> dl(w.logits.size());
+    DeviceBuffer<int32_t> dc(w.counts.size()), dd(w.drafts.size());
+    upload_all(w, dl, dc, dd);
+    DeviceBuffer<float> scratch(static_cast<size_t>(kernels::sampling_scratch_floats(kVocab, kColumns)));
+    SamplingParams p;
+    p.seed = 5;
+    const std::vector<int32_t> tree{50, 51, 51, 52, 50, 53, 52, 54}, chain{50, 51, 52, 53, 54, 55, 56, 57};
+    bool same = true;
+    for (const auto& positions : {tree, chain}) {
+        DeviceBuffer<int32_t> dpos(positions), sampled(kColumns), one(1);
+        kernels::sample_columns(dl.get(), kVocab, kColumns, nullptr, dd.get(), p, dpos.get(), scratch.get(),
+                                sampled.get(), nullptr, true);
+        const std::vector<int32_t> got = sampled.download();
+        for (int c = 0; c < kColumns; ++c) {
+            DeviceBuffer<int32_t> at(std::vector<int32_t>{positions[static_cast<size_t>(c)]});
+            kernels::sample_columns(dl.get() + static_cast<size_t>(c) * kVocab, kVocab, 1, nullptr, nullptr, p,
+                                    at.get(), scratch.get(), one.get(), nullptr);
+            same = same && one.download()[0] == got[static_cast<size_t>(c)];
+        }
+        if (positions == chain) {
+            DeviceBuffer<int32_t> first(std::vector<int32_t>{chain[0]}), window(kColumns);
+            kernels::sample_columns(dl.get(), kVocab, kColumns, nullptr, dd.get(), p, first.get(), scratch.get(),
+                                    window.get(), nullptr);
+            same = same && window.download() == got;
+        }
+    }
+    CHECK(same);
+    std::printf("%-52s %s\n", "each column at its own position", same ? "ok" : "FAIL");
+}
+
 // ---- Timing ------------------------------------------------------------------------------------------------------
 
 void time_window(const std::string& name, const SamplingParams& p, int columns) {
@@ -360,6 +395,7 @@ int main() {
         check_greedy();
         check_certain_and_impossible();
         check_vocab_used();
+        check_each_position();
         SamplingParams plain;
         plain.temperature = 1.3f;
         check_statistics("temperature 1.3", plain, 400, 30000);

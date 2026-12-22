@@ -116,6 +116,13 @@ int main() {
     CHECK(json.find("\"normalizer\": {\"type\": \"NFC\"}") != std::string::npos);
     CHECK(read_text(dir / "chat_template.jinja") == "{{ messages }}\n");
 
+    // Muse Glimmer's split: no normalizer, and a word that is a vocabulary entry stays whole
+    gguf::export_tokenizer(File::parse(tokenizer_header("inkling2", {"a", "<|begin_of_text|>"}, {1, 3})), dir);
+    const std::string inkling = read_text(dir / "tokenizer.json");
+    CHECK(inkling.find("\"normalizer\": null") != std::string::npos);
+    CHECK(inkling.find("\\\\p{N}{1,3}") != std::string::npos);
+    CHECK(inkling.find("\"ignore_merges\": true") != std::string::npos);
+
     CHECK(refuses(tokenizer_header("custom", {"a"}, {1}), dir));                             // another pre-tokenizer
     CHECK(refuses(tokenizer_header("qwen35", {"a", "b"}, {1}), dir));                        // types do not match
     CHECK(refuses(tokenizer_header("qwen35", {"a", "<x>", "b"}, {1, 3, 1}), dir));           // normal after added

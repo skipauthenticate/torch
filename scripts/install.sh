@@ -15,9 +15,10 @@ usage() {
     cat <<'EOF'
 usage: scripts/install.sh [options]
 
-  --quant NAME             the model file: IQ3_S or UD-IQ3_XXS (Qwen3.8-Flash-Next), or Qwen4-UD-Q6_K_XL or
-                           Qwen4-IQ3_XXS (Qwen4-35B-A3B) (docs/model-files.md); default: the one installed last
-                           (PREFIX/share/torch/quant), else IQ3_S
+  --quant NAME             the model file: IQ3_S or UD-IQ3_XXS (Qwen3.8-Flash-Next), Qwen4-UD-Q6_K_XL or
+                           Qwen4-IQ3_XXS (Qwen4-35B-A3B), or Glimmer-Q8_0 or Glimmer-UD-Q4_K_XL (Muse Glimmer 1.5
+                           30B) (docs/model-files.md); default: the one installed last (PREFIX/share/torch/quant),
+                           else IQ3_S
   --accept-model-licenses  accept the model repositories' licenses (printed first) without a prompt
   --prefix DIR             where to install (default ~/.local): bin/, lib/, include/ and share/torch/
   --models DIR             where the model's shards are or go (default PREFIX/share/torch/models); shards
@@ -62,7 +63,8 @@ fi
 FOLDER=$QUANT BUILD_DRAFT=1  # the shards' folder in the repository; a Qwen3.8 file's draft layer is built here
 VISION=""                    # the vision encoder, at the repository's root: images in prompts (Qwen4)
 NGRAM=""                     # the repository's n-gram table file that is shard 2 (Qwen4 GSQ-RCO)
-DRAFT_FILE=""                # a draft-layer file in the repository's MTP/ folder, at DRAFT_REVISION (Qwen4)
+DRAFT_FILE=""                # a draft-layer file in the repository's DRAFT_DIR/ folder, at DRAFT_REVISION
+DRAFT_DIR=MTP                # (Qwen4's multi-token-prediction block in MTP/, Muse Glimmer's block drafter in dflash/)
 DRAFT_REPO=""                # the repository of that file when it is not the model's
 case "$QUANT" in
     IQ3_S)
@@ -98,9 +100,18 @@ case "$QUANT" in
         SMOKE_IDS=760,6511,314,9338,369,11751,13,248046,198,248044,248044,27,596,523,420,1787
         SMOKE_IMAGE_PROMPT=248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,248053,248056,248054,22365,1834,5898,279,1379,39332,11,321,1204,1599,30,248046,198,248045,74455,198,248068,248069
         SMOKE_IMAGE_IDS=27775,383,279,3498,9207,11,2972,38867,332,5898,279,1379,39332,11,440,264 ;;
+    Glimmer-Q8_0 | Glimmer-UD-Q4_K_XL)  # text only; the DFlash-2 block drafter is a file of its own in dflash/
+        GGUF_REPO=unsloth/Muse-Glimmer-1.5-30B-GGUF GGUF_LICENSE=Apache-2.0 FOLDER="" BUILD_DRAFT=0
+        GGUF_REVISION=3fd47b689ebdc2e160b537717cae869a85e1811a
+        DRAFT_FILE=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf DRAFT_DIR=dflash DRAFT_REVISION=$GGUF_REVISION
+        SHARDS=("Muse-Glimmer-1.5-30B-${QUANT#Glimmer-}.gguf")
+        # "What is the capital of France? Answer in one word." in its chat template, reasoning effort low; both files
+        # begin the same reasoning: " to=self<|message|>What is capital of France? Answer in one word.\n\nWe need"
+        SMOKE_PROMPT=200000,200022,15651,200023,4662,583,315,3224,4263,4625,7475,1565,29328,618,24227,101712,17553,71234,368,111198,67059,38,220,837,34,25,2974,25,1675,1574,8048,4282,38,220,837,34,25,738,25,451,1574,34956,300,9762,38,220,36,1574,7533,290,10116,41712,393,1789,3623,4568,25,392,2540,1217,1566,35538,341,7935,14479,335,25,392,13929,811,1217,1941,130639,26001,18870,2467,290,43910,917,6639,6050,24,4414,12485,4298,328,290,1941,3020,537,1867,7935,13915,335,25,392,1556,1217,12485,511,1352,290,43910,4651,24,2203,486,262,13544,3495,537,113026,4097,511,110118,393,290,46103,22383,39,641,702,1161,393,853,55985,18870,537,10453,20276,1574,15,14757,73965,38,392,2540,706,392,13929,811,706,392,1556,4205,200008,200022,1556,200023,3668,373,290,7963,323,11698,43,10505,310,1085,2918,26,200008,200022,140680
+        SMOKE_IDS=328,19669,200023,3668,373,7963,323,11698,43,10505,310,1085,2918,1574,2991,1657 ;;
     *)
-        echo "install.sh: --quant takes IQ3_S, UD-IQ3_XXS, Qwen4-UD-Q6_K_XL or Qwen4-IQ3_XXS, not $QUANT (from" \
-            "$QUANT_FROM)." >&2
+        echo "install.sh: --quant takes IQ3_S, UD-IQ3_XXS, Qwen4-UD-Q6_K_XL, Qwen4-IQ3_XXS, Glimmer-Q8_0 or" \
+            "Glimmer-UD-Q4_K_XL, not $QUANT (from $QUANT_FROM)." >&2
         exit 2 ;;
 esac
 SHARD1=${SHARDS[0]}
@@ -295,12 +306,12 @@ curl_auth() {  # the token reaches curl through a file descriptor, never the com
     fi
 }
 # a shard is in the quant's folder, the vision encoder at the repository's root, an n-gram table shard under its
-# repository name, a draft file in MTP/ of its repository at its revision
+# repository name, a draft file in DRAFT_DIR/ of its repository at its revision
 shard_url() {
     local at="${FOLDER:+$FOLDER/}$1" revision=$GGUF_REVISION repo=$GGUF_REPO
     [ "$1" != "$VISION" ] || at=$1
     [ -z "$NGRAM" ] || [ "$1" != "${SHARDS[1]}" ] || at=$NGRAM
-    [ "$1" != "$DRAFT_FILE" ] || at=MTP/$1 revision=$DRAFT_REVISION repo=${DRAFT_REPO:-$GGUF_REPO}
+    [ "$1" != "$DRAFT_FILE" ] || at=$DRAFT_DIR/$1 revision=$DRAFT_REVISION repo=${DRAFT_REPO:-$GGUF_REPO}
     echo "${HF_ENDPOINT:-https://huggingface.co}/$repo/resolve/$revision/$at"
 }
 part_bytes() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
@@ -350,7 +361,7 @@ fi
 
 # ---- draft layer ----------------------------------------------------------------------------------------------------
 if step draft && [ "$BUILD_DRAFT" = 0 ]; then
-    echo "draft layer: the multi-token-prediction block in ${DRAFT_FILE:-$SHARD1}"
+    echo "draft layer: ${DRAFT_FILE:-the multi-token-prediction block in $SHARD1}"
 elif step draft; then
     draft="$SHARE/draft/draft-iq4.gguf"
     if [ -f "$draft" ] && [ -f "$SHARE/verified/draft-iq4.gguf" ]; then

@@ -21,6 +21,10 @@ constexpr int32_t kNormal = 1, kControl = 3, kUserDefined = 4, kUnused = 5;
 // control tokens that are not special there (they stay in decoded text).
 constexpr std::string_view kQwen35Split =
     R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+// What `inkling2` stands for in Muse Glimmer's tokenizer.json: the o200k split. Its BPE has no normalizer and keeps
+// a word that is itself a vocabulary entry whole (ignore_merges).
+constexpr std::string_view kInkling2Split =
+    R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 constexpr std::array<std::string_view, 6> kControlNotSpecial = {"<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
                                                                 "<|fim_pad|>",    "<|repo_name|>",  "<|file_sep|>"};
 constexpr std::string_view kByteLevel =
@@ -65,9 +69,11 @@ TokenizerCounts export_tokenizer(const File& f, const std::filesystem::path& dir
     const auto model = required<std::string>(f, "tokenizer.ggml.model");
     const auto pre = required<std::string>(f, "tokenizer.ggml.pre");
     // Qwen4's files name the same split "qwen4" (its tokenizer.json has the same pre-tokenizer as qwen35's).
-    if (model != "gpt2" || (pre != "qwen35" && pre != "qwen4"))
+    const bool inkling = pre == "inkling2";
+    if (model != "gpt2" || (pre != "qwen35" && pre != "qwen4" && !inkling))
         throw Error("The tokenizer is " + model + " with pre-tokenizer " + pre +
-                    "; only gpt2 with qwen35 or qwen4 can be exported: use the model files docs/model-files.md lists.");
+                    "; only gpt2 with qwen35, qwen4 or inkling2 can be exported: use the model files "
+                    "docs/model-files.md lists.");
     const auto tokens = required<std::vector<std::string>>(f, "tokenizer.ggml.tokens");
     const auto types = required<std::vector<int32_t>>(f, "tokenizer.ggml.token_type");
     const auto merges = required<std::vector<std::string>>(f, "tokenizer.ggml.merges");
@@ -106,10 +112,11 @@ TokenizerCounts export_tokenizer(const File& f, const std::filesystem::path& dir
         json += ", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": ";
         json += special ? "true}" : "false}";
     }
+    json += inkling ? "\n  ],\n  \"normalizer\": null" : "\n  ],\n  \"normalizer\": {\"type\": \"NFC\"}";
     json +=
-        "\n  ],\n  \"normalizer\": {\"type\": \"NFC\"},\n  \"pre_tokenizer\": {\"type\": \"Sequence\", "
-        "\"pretokenizers\": [{\"type\": \"Split\", \"pattern\": {\"Regex\": ";
-    append_json_string(json, kQwen35Split);
+        ",\n  \"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [{\"type\": \"Split\", \"pattern\": "
+        "{\"Regex\": ";
+    append_json_string(json, inkling ? kInkling2Split : kQwen35Split);
     json += "}, \"behavior\": \"Isolated\", \"invert\": false}, ";
     json += kByteLevel;
     json += "]},\n  \"post_processor\": ";
@@ -118,8 +125,9 @@ TokenizerCounts export_tokenizer(const File& f, const std::filesystem::path& dir
     json += kByteLevel;
     json +=
         ",\n  \"model\": {\"type\": \"BPE\", \"dropout\": null, \"unk_token\": null, \"continuing_subword_prefix\": "
-        "\"\", \"end_of_word_suffix\": \"\", \"fuse_unk\": false, \"byte_fallback\": false, \"ignore_merges\": "
-        "false,\n    \"vocab\": {";
+        "\"\", \"end_of_word_suffix\": \"\", \"fuse_unk\": false, \"byte_fallback\": false, \"ignore_merges\": ";
+    json += inkling ? "true" : "false";
+    json += ",\n    \"vocab\": {";
     for (size_t i = 0; i < vocab; ++i) {
         json += i == 0 ? "\n      " : ",\n      ";
         append_json_string(json, tokens[i]);

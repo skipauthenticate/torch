@@ -73,8 +73,8 @@ std::span<const int32_t> matching_reply_tail(std::span<const int32_t> history, i
 
 WindowPolicy::WindowPolicy(int max_drafts, std::vector<double> seed_costs, bool tight)
     : max_drafts_(max_drafts), tight_(tight), seed_(std::move(seed_costs)) {
-    if (max_drafts < 0 || max_drafts > 7)
-        throw Error("A window has at most 7 drafts; lower max_drafts.");
+    if (max_drafts < 0 || max_drafts > kMaxDrafts)
+        throw Error("A window has at most 15 drafts; lower max_drafts.");
     if (seed_.size() != static_cast<size_t>(max_drafts) + 1)
         throw Error("Give one seed cost per window width, from 0 to max_drafts drafts.");
     for (double c : seed_)

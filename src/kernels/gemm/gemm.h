@@ -12,13 +12,14 @@
 // streaming its own activations through a private cp.async ring (no block-wide barrier in the K loop), and ends with
 // the canonical tree. Measured (Orin, 1,300 MHz, 4,096 columns, Q6_K): 2560x6144 8.70 TOPS, 10240x2560 6.94 TOPS,
 // against 1.6 for gemv_q8 in windows of 8 columns (lab k5q, 2026-11-10). K <= 640 in IQ4_NL or Q2_0, or K <= 512 in
-// Q4_K, Q5_K, Q6_K or Q8_0 (the experts' down projections, the shared expert's, Qwen4's mixer up rows), whole 128-row
-// items: every canonical lane holds at most one unit, so each warp runs its outputs' whole tree in registers, with no
-// tree through shared memory (gemm_short_kernel). Q8_0 rows of 2,048, 4,096 or 8,192 values from 256 columns and an
-// item's rows (Qwen4-35B-A3B's dense matrices and mixers' down rows) take items of 64 rows (32 at 8,192) whose decoded
-// weights stay in shared memory for a whole column range, a quarter of the activation reads, each warp again running
-// its outputs' whole tree in registers (gemm_wide_kernel). Measured (Orin, 4,096 columns, weights in mapped pinned
-// memory, 2026-12-08): 8192x2048 11.2 -> 19.9 TOPS, 2048x4096 12.0 -> 19.8 TOPS, 256x8192 5.4 -> 13.5 TOPS.
+// Q4_K, Q5_K, Q6_K, Q8_0 or IQ1_M to IQ3_S (the experts' down projections, the shared expert's, Qwen4's mixer up rows),
+// whole 128-row items: every canonical lane holds at most one unit, so each warp runs its outputs' whole tree in
+// registers, with no tree through shared memory (gemm_short_kernel). Q8_0 rows of 2,048, 4,096 or 8,192 values from 256
+// columns and an item's rows (Qwen4-35B-A3B's dense matrices and mixers' down rows) take items of 64 rows (32 at 8,192)
+// whose decoded weights stay in shared memory for a whole column range, a quarter of the activation reads, each warp
+// again running its outputs' whole tree in registers (gemm_wide_kernel). Measured (Orin, 4,096 columns, weights in
+// mapped pinned memory, 2026-12-08): 8192x2048 11.2 -> 19.9 TOPS, 2048x4096 12.0 -> 19.8 TOPS, 256x8192 5.4 -> 13.5
+// TOPS.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -68,7 +69,8 @@ inline bool gemm_q8_can_run(Type type, int cols, int columns) {
 
 // y[c * rows + r] = W[r] . x_c for every column c < x.columns, bitwise gemv_q8 on that column. Any number of rows (the
 // kernel's tiles are 16 rows, 64 for wide Q8_0 rows; a short last one costs a whole tile), cols a whole number of the
-// format's blocks that gemm_q8_can_run accepts, and x.units == cols / 32.
+// format's blocks that gemm_q8_fits, or any for Q8_0 (rows past shared memory stream once per 32 columns, at any
+// column count: the block drafter's 16), and x.units == cols / 32.
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream);
 
 // A mixer's up projection and hc_collapse in one launch, for a chunk: w is hc * n_embd Q8_0 rows of `cols` values (the
@@ -124,8 +126,8 @@ void expert_h_columns(const float* g, const float* u, const ExpertBuckets& b, in
 
 // The routed gate and up products and their SwiGLU in one launch: out (as expert_h_columns writes it, from the gate
 // and up products gemm_q8_experts would compute: bitwise) for the real slots of each listed expert, gate[e] and up[e]
-// rows x cols of `type`, x the slots' inputs. Q6_K rows of 2,048 values, rows a multiple of 32; returns false,
-// launching nothing, for other shapes.
+// rows x cols of `type`, x the slots' inputs. Q6_K or IQ1_M to IQ3_S rows of 2,048 values, rows a multiple of 32;
+// returns false, launching nothing, for other formats and shapes.
 bool expert_swiglu_columns(Type type, const uint8_t* const* gate, const uint8_t* const* up, const ExpertBuckets& b,
                            int rows, int cols, const Q8Columns& x, const Q8Columns& out, cudaStream_t stream);
 

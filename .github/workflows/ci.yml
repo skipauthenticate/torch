@@ -64,6 +64,8 @@ jobs:
       - run: python tests/tools/make_draft_test.py
       - run: python tests/tools/run_workloads_test.py
       - run: python tests/tools/release_gates_test.py
+      - run: python tests/tools/model_report_test.py
+      - run: python tests/tools/tune_kernels_test.py
 
   # The tokenizer export on the real header: the first 11 MiB of shard 1 at the pinned revision (docs/model-files.md),
   # fetched by range request and cached by revision. Nothing of the model is in the repository; the goldens are ids
@@ -93,6 +95,8 @@ jobs:
       - run: ./build/torch inspect --header-only --export-tokenizer "$RUNNER_TEMP/tokenizer" ~/gguf-header/shard1-11MiB.gguf
       - run: pip install --no-deps --require-hashes -r server/requirements.txt
       - run: python tests/tools/tokenizer_export_test.py "$RUNNER_TEMP/tokenizer"
+      - run: python tests/tools/tokenizer_export_test.py --against "$RUNNER_TEMP/tokenizer/tokenizer.json" "$RUNNER_TEMP/tokenizer"
+      - run: python tests/tools/speed_tokens_test.py "$RUNNER_TEMP/tokenizer"
 
   # torch_server against the stub engine (tests/server/stub_engine.c, the C API without a model) and the exported
   # tokenizer, on both architectures the server ships for.

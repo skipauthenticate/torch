@@ -296,10 +296,10 @@ void check_expert_h() {
     CHECK(differ == 0 && compared > 0);
 }
 
-// The routed gate, up and SwiGLU in one launch (expert_swiglu_columns), on Qwen4-35B-A3B's Q6_K experts (512 x 2,048)
-// at offsets of 0 to 14 bytes, over a pass's experts with uneven buckets (expert 3 in every column, 10 in none): every
+// The routed gate, up and SwiGLU in one launch (expert_swiglu_columns), on Qwen4-35B-A3B's experts (512 x 2,048) at
+// offsets of 0 to 14 bytes, over a pass's experts with uneven buckets (expert 3 in every column, 10 in none): every
 // real slot's h cells bitwise those of gemm_q8_experts' gate and up and expert_h_columns.
-void check_swiglu(int columns, uint32_t seed) {
+void check_swiglu(Type type, int columns, uint32_t seed) {
     constexpr int kExperts = 12, k = 10, rows = 512, cols = 2048, units = cols / 32;
     const int routes = columns * k;
     std::vector<std::unique_ptr<DeviceBuffer<uint8_t>>> mats;
@@ -307,7 +307,7 @@ void check_swiglu(int columns, uint32_t seed) {
     for (int e = 0; e < 2 * kExperts; ++e) {
         const int offset = 2 * e % 16;
         std::vector<uint8_t> m(static_cast<size_t>(offset), 0);
-        const std::vector<uint8_t> w = random_matrix(Type::Q6_K, rows, cols, seed + static_cast<uint32_t>(e));
+        const std::vector<uint8_t> w = random_matrix(type, rows, cols, seed + static_cast<uint32_t>(e));
         m.insert(m.end(), w.begin(), w.end());
         m.resize(m.size() + 16);
         mats.push_back(std::make_unique<DeviceBuffer<uint8_t>>(m));
@@ -343,12 +343,10 @@ void check_swiglu(int columns, uint32_t seed) {
     kernels::Q8Columns got = kernels::q8_columns_at(got_memory.get(), rows / 32, b.slots + 64);
     want.columns = got.columns = b.slots;
     DeviceBuffer<float> g(static_cast<size_t>(rows) * b.slots), u(static_cast<size_t>(rows) * b.slots);
-    kernels::gemm_q8_experts(Type::Q6_K, dtable.get(), b, kExperts, rows, cols, xg, nullptr, g.get(), nullptr);
-    kernels::gemm_q8_experts(Type::Q6_K, dtable.get() + kExperts, b, kExperts, rows, cols, xg, nullptr, u.get(),
-                             nullptr);
+    kernels::gemm_q8_experts(type, dtable.get(), b, kExperts, rows, cols, xg, nullptr, g.get(), nullptr);
+    kernels::gemm_q8_experts(type, dtable.get() + kExperts, b, kExperts, rows, cols, xg, nullptr, u.get(), nullptr);
     kernels::expert_h_columns(g.get(), u.get(), b, kExperts, want, nullptr);
-    CHECK(kernels::expert_swiglu_columns(Type::Q6_K, dtable.get(), dtable.get() + kExperts, b, rows, cols, xg, got,
-                                         nullptr));
+    CHECK(kernels::expert_swiglu_columns(type, dtable.get(), dtable.get() + kExperts, b, rows, cols, xg, got, nullptr));
     std::vector<int32_t> first(kExperts), count(kExperts);
     TORCH_CUDA_CHECK(cudaMemcpy(first.data(), b.first, sizeof(int32_t) * kExperts, cudaMemcpyDeviceToHost));
     TORCH_CUDA_CHECK(cudaMemcpy(count.data(), b.counts, sizeof(int32_t) * kExperts, cudaMemcpyDeviceToHost));
@@ -365,7 +363,8 @@ void check_swiglu(int columns, uint32_t seed) {
                           std::memcmp(&a[d_base + 4 * i], &c[d_base + 4 * i], 4) != 0 ||
                           std::memcmp(&a[s_base + 2 * i], &c[s_base + 2 * i], 2) != 0;
             }
-    const std::string what = "expert_swiglu_columns Q6_K 512x2048, " + std::to_string(routes) + " routes";
+    const std::string what = "expert_swiglu_columns " + std::string(type_info(static_cast<uint32_t>(type))->name) +
+                             " 512x2048, " + std::to_string(routes) + " routes";
     std::printf("%-44s %s (%zu of %zu cells differ)\n", what.c_str(), differ == 0 && compared > 0 ? "ok" : "FAIL",
                 differ, compared);
     CHECK(differ == 0 && compared > 0);
@@ -529,7 +528,7 @@ int main() {
         // Long Q8_0 mixer rows keep each canonical lane's sum across all 320 weight blocks.
         CHECK(kernels::gemm_q8_fits(6144) && !kernels::gemm_q8_fits(10240));
         CHECK(!kernels::gemm_q8_can_run(Type::Q8_0, 10240, 63) && !kernels::gemm_q8_can_run(Type::Q6_K, 10240, 64));
-        for (const int columns : {64, 65, 257})
+        for (const int columns : {16, 64, 65, 257})  // 16: the block drafter's rows (model/block_draft.cpp)
             check_shape(Type::Q8_0, 320, 10240, columns, 640u + static_cast<uint32_t>(columns));
         for (const auto& [rows, cols] : {std::pair{10240, 320}, {10240, 2560}, {2560, 2560}, {2560, 640}})
             for (const int columns : {9, 300})
@@ -593,6 +592,8 @@ int main() {
         // Exercise both small Q6_K kernels with every two-byte offset in an aligned line.
         check_experts(Type::Q6_K, 512, 2048, false, 11, 712u, false, true);
         check_experts(Type::Q6_K, 2048, 512, true, 5, 713u, false, true);
+        // ... and the fetching block of the IQ formats' down projections
+        check_experts(Type::IQ3_S, 2048, 512, true, 5, 714u, false, true);
         check_bf16(320, 10240, 37, 0.25f, 500u);      // a mixer's down projection, its SiLU
         check_bf16(320, 10240, 70, 0.25f, 501u, 4);   // with its inject rows paired in
         check_bf16(10240, 320, 9, 0.0f, 502u);        // up (the short-row kernel's shape)
@@ -612,8 +613,10 @@ int main() {
             for (bool recompute : {false, true})  // Qwen4's mixer up rows
                 check_collapse(2048, 256, columns, recompute, 900u + static_cast<uint32_t>(columns));
         check_collapse(512, 320, 77, true, 950u);
-        for (const int columns : {37, 5, 300})  // buckets of 1 to 300 slots: short and several passes
-            check_swiglu(columns, 810u + static_cast<uint32_t>(columns));
+        for (const Type t :
+             {Type::Q6_K, Type::IQ3_S, Type::IQ3_XXS, Type::IQ2_S, Type::IQ2_XS, Type::IQ2_XXS, Type::IQ1_M})
+            for (const int columns : {37, 5, 300})  // buckets of 1 to 300 slots: short and several passes
+                check_swiglu(t, columns, 810u + static_cast<uint32_t>(columns));
         check_bf16_tc(320, 10240, 37, 0.25f, 600u);     // --fast-prefill: a mixer's down projection, its SiLU
         check_bf16_tc(320, 10240, 70, 0.25f, 601u, 4);  // with its inject rows paired in
         check_bf16_tc(10240, 320, 9, 0.0f, 602u);       // up

@@ -3,6 +3,89 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-21
+
+### Added
+
+- Muse Glimmer 1.5 30B (`muse-glimmer`, its Q8_0 and UD-Q4_K_XL files), text only, in `torch run`, the C API and the
+  server: a dense forward pass beside the hybrid models' (its 39 sliding-window blocks and 13 full-attention blocks, the
+  attention gate, the norms after each block, the head's softcap), windows of 1 to 8 columns and prompt chunks, each
+  bitwise the one-column result. New kernels (`kernels/window`): Q8_0 matrices, and Q4_K ones whose super-blocks keep
+  one scale and one min, re-laid at load for the int8 tensor cores and multiplied by 1 to 64 columns, or by a whole
+  prompt chunk in one launch (`chunk_q4`, `chunk_q8`: on a 3,235-token chunk's products 47.5 TOPS for UD-Q4_K_XL and
+  26.1 for Q8_0, against 33.8 and 14.9 in slices of 64 columns); attention for 128-dimension heads over the whole
+  context or a window on the F16 tensor cores, a prompt chunk's in one launch (`chunk_attention`: 3,235 columns from
+  position 0 in 6.40 ms with full attention and 5.85 ms with a window, against 8.84 and 8.35). Also the query and key
+  norms with the rotation and the K/V store in one launch, a block's closing norm with the residual add and the next
+  norm in one launch, and the logit softcap. See [docs/glimmer.md](docs/glimmer.md).
+- `scripts/install.sh --quant Glimmer-UD-Q4_K_XL` (or `Glimmer-Q8_0`) installs Muse Glimmer 1.5's file and its block
+  drafter from `unsloth/Muse-Glimmer-1.5-30B-GGUF` at a pinned revision, sha256-checked
+  ([docs/model-files.md](docs/model-files.md#muse-glimmer-15-30b)).
+- `torch inspect --export-tokenizer` writes the `inkling2` tokenizer (Muse Glimmer's).
+- The server reads Muse Glimmer's messages: reasoning, content and tool calls by recipient, its `reasoning_effort`
+  levels, its stop tokens and the model card's sampling defaults; a named `tool_choice` forces a call, and
+  `response_format` gives a JSON answer (one grammar over its messages). Tool results keep their `tool_call_id` and
+  `name`, and calls in the history their `id`, which its template needs to name each result's function.
+- Speculative decoding for Muse Glimmer 1.5 with its DFlash-2 drafter file (`torch run --draft FILE --spec D`, D up to
+  15, and the server's `--draft`; one slot): the model copies the residual entering five of its blocks
+  (`Options::taps`), and the drafter proposes a lattice of tokens a pass from them; each window verifies a tree of its
+  31 likeliest drafts in one checked chunk and keeps the path the model's own predictions accept. The output is
+  unchanged, greedy and sampled; on the UD-Q4_K_XL file and review-1 of the speed prompts, 4.18 tokens a window and
+  31.9 tok/s. See [docs/glimmer.md](docs/glimmer.md).
+- `tools/model_report.py`: what a GGUF model asks of the engine, from its header alone: its tensors by role, the
+  formats the engine does not dequantize, the bytes a generated token reads, KV bytes by block kind, the memory fit at
+  a context, the decode roofline for windows of 1 to 16 tokens, the prompt FLOPs a token and the named control tokens;
+  with `--values`, the range of every 1-D tensor by role, read from the whole file; `--template FILE` writes the chat
+  template ([development.md](docs/development.md#inspecting-a-model-file)).
+- The README's nine speed prompts as text (`bench/speed/prompts.json`) and `bench/speed/make_tokens.py`, which writes
+  them for any model with its own chat template and tokenizer; `bench/speed_table.py --prompts DIR` runs them, and
+  `--draft` is optional. Qwen4-35B-A3B's files are unchanged: the tool writes them byte for byte. A template that
+  writes today's date gets a fixed one ([benchmarking.md](docs/benchmarking.md#the-readmes-speed-table)).
+- `tests/tools/tokenizer_export_test.py --against BASE_TOKENIZER_JSON DIR`: a model's exported tokenizer against its
+  base model's tokenizer.json, for any model and without goldens: the vocabulary, every id's decoding, and the ids of
+  the test's texts and chats and of the speed prompts ([development.md](docs/development.md#inspecting-a-model-file)).
+- `bench/tune_kernels.py`, a kernel tuning harness for any model: every matrix of the file at verify-window widths 1 to
+  64 and on prompt chunks of 256 to 4,096, in GB/s, TOPS and as a share of its roofline, saved as JSON and compared with
+  a saved baseline. `torch_bench_kernels` gains `--matrices` (every 2-D weight alone on the kernel its format takes, for
+  any architecture), windows wider than 8 columns there, and `--prefill N` (`gemm_q8` on a chunk of N columns)
+  ([development.md](docs/development.md#benchmarks)).
+- [adding-a-model.md](docs/adding-a-model.md): the steps from a new GGUF file to a README row, each with its
+  acceptance check.
+- `torch inspect --check`: reads a model's config and binds every weight by name and shape as loading does, without
+  the GPU, so a file the loader refuses fails in under a second
+  ([development.md](docs/development.md#inspecting-a-model-file)).
+
+### Changed
+
+- `gemv_q8` runs a window whose activations do not fit shared memory as several launches, each column bitwise its own
+  as before. No shape of the Qwen models is affected.
+- The adaptive window policy takes up to 15 drafts (was 7); the Qwen models' requests still ask for 5 or 7.
+- `tests/model/make_reference.py` accepts a step where a token `ignore_eos` bans (each end-of-generation token, which
+  the server's response lists) is the most likely: the server then takes the next token. `parity.py compare --prefill
+  N` reads each prompt in prefill chunks of N tokens and only the continuation in windows (long prompts on a dense
+  model). `make_reference.py --forced` scores the server on an existing reference's own continuation, one token a
+  request, so two runs of the reference compare at every position.
+- Prompts of the GSQ-RCO IQ3_XXS file run faster. Its routed experts (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and
+  IQ3_S) take the prompt kernels that Q6_K experts take: one for the down rows of 512 values, in which every lane holds
+  one unit of a row, and one launch for gate, up and SwiGLU. On review-1 (4,107 tokens) the experts take 1,080 ms
+  instead of 1,594 and the prompt 3.98 s instead of 4.51; the README command's prompts run at 989 tok/s instead of 876,
+  and 1,032 instead of 911 with `--fast-prefill` (the release gates of 0.9.0 and 0.8.20). The outputs are the same, bit for bit.
+- Faster verify windows on Qwen4-35B-A3B. Q8_0 matrices whose rows hold a multiple of 1,024 values (Qwen4's 2,048
+  and 4,096) use one kernel at every window of 2 to 8 tokens: the eight-column kernel, run in only the blocks that
+  stay resident, each looping over the rows. It replaces a kernel of two rows a warp that slowed at 3, 4, 7 and 8
+  tokens. `ssm_out` and `attn_output` (2048x4096, 41 launches a window) take 56.7 us at 4 tokens instead of 72.7, and
+  59.4 instead of 82.4 at 7; the output head takes 3,058 us at 4 tokens instead of 3,477. A window's kernel time
+  falls 1.07 ms at 4 tokens (3.0%) and 1.32 ms at 7. At 6 tokens the two matrices take 58.5 us instead of 57.3
+  (0.05 ms a window) and the head saves 0.11 ms. Every column is still bitwise its one-column product. With the
+  README command, two runs of each build against 0.8.19's, review decodes 77.4 tok/s instead of 76.6 (+1.0%), prose
+  73.6 instead of 72.2 (+2.0%) and repetition 402.3 instead of 398.2 (+1.0%), and four slots together 103.7 instead
+  of 102.3 (+1.4%). The tokens are the same.
+- Sampled answers on Qwen4-35B-A3B keep more of their drafts. `draft-vocab.txt` can list extra ids after a line
+  `+`, which the draft head scores after the list's rows. Qwen4-35B-A3B UD-Q6_K_XL's list keeps its 40,960 rows and
+  adds 442 ids common in sampled thinking text; its calibration README lists them, and the 13 left out because they
+  would change the speed prompts' drafts. Sampled answers decode 3.0% faster at temperature 0.6 and 3.1% at 1.0, and
+  the README's speed prompts draft as before. The outputs are the same, bit for bit.
+
 ## [0.8.20] - 2026-12-20
 
 ### Changed

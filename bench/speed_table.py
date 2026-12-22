@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Measures the README's speed table (docs/benchmarking.md#the-readmes-speed-table).
 
-  speed_table.py --torch BUILD/torch --model SHARD1 --draft DRAFT.gguf [--draft-vocab VOCAB] [--runs 2]
-                 [--fast-prefill]
+  speed_table.py --torch BUILD/torch --model SHARD1 [--draft DRAFT.gguf [--draft-vocab VOCAB]] [--runs 2]
+                 [--fast-prefill] [--prompts DIR]
       Runs the nine prompts of bench/speed/ in one `torch run` process after a warm-up request (prose-3), 256 greedy
       tokens each, with the README's settings: --context 262144 --prefill 4096, the draft file with a 40,960-row draft
       head from VOCAB (default: the shipped list for Qwen4-35B-A3B UD-Q6_K_XL) and --spec 5 --spec-policy
       adaptive-stop. Does that --runs times, then prints the median decode tok/s of each workload and the median
       prompt tok/s over all runs (torch run 0.8.15 and earlier print prompt times to 0.1 s, steps of about 2.5% for
       a 4,107-token prompt). With --fast-prefill the prompts are read with BF16 activations: the README's last column.
+      Without --draft it decodes one token at a time. --prompts takes the same nine prompts written for another model
+      by bench/speed/make_tokens.py (bench/speed/ holds Qwen4-35B-A3B's).
 
 Standard library only.
 """
@@ -24,7 +26,6 @@ from pathlib import Path
 from run_workloads import board, decode_tok_s, number  # the workload runs' parsing
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMPTS = ROOT / "bench" / "speed"
 VOCAB = ROOT / "calibration" / "85a51187-Qwen4-UD-Q6_K_XL" / "draft-vocab.txt"
 WORKLOADS = ["review", "prose", "repetition"]
 NAMES = [f"{w}-{i}" for w in WORKLOADS for i in (1, 2, 3)]
@@ -45,16 +46,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--torch", default="torch")
     p.add_argument("--model", required=True)
-    p.add_argument("--draft", required=True)
+    p.add_argument("--draft")
     p.add_argument("--draft-vocab", default=str(VOCAB))
     p.add_argument("--runs", type=int, default=2)
     p.add_argument("--fast-prefill", action="store_true")
+    p.add_argument("--prompts", type=Path, default=ROOT / "bench" / "speed")
     a = p.parse_args()
-    cmd = [a.torch, "run", a.model, "--context", "262144", "--prefill", "4096", "--quiet", "-n", "256",
-           "--draft", a.draft, "--draft-variants", "stream:40960", "--draft-vocab", a.draft_vocab,
-           "--spec", "5", "--spec-policy", "adaptive-stop", "--tokens", f"@{PROMPTS / 'prose-3.tokens'}"]
+    cmd = [a.torch, "run", a.model, "--context", "262144", "--prefill", "4096", "--quiet", "-n", "256"]
+    if a.draft:
+        cmd += ["--draft", a.draft, "--draft-variants", "stream:40960", "--draft-vocab", a.draft_vocab,
+                "--spec", "5", "--spec-policy", "adaptive-stop"]
+    cmd += ["--tokens", f"@{a.prompts / 'prose-3.tokens'}"]
     for name in NAMES:
-        cmd += ["--then", f"@{PROMPTS / f'{name}.tokens'}"]
+        cmd += ["--then", f"@{a.prompts / f'{name}.tokens'}"]
     if a.fast_prefill:
         cmd.append("--fast-prefill")
     b = board()

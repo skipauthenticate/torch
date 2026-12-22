@@ -33,6 +33,12 @@ void rms_norm_q8(const float* x, int64_t x_stride, const float* w, int64_t w_str
                  int64_t gate_stride, float* out, int64_t out_stride, BlockQ8* q8, int n, int groups, float eps,
                  cudaStream_t stream, int columns = 1);
 
+// A sandwich norm's residual add and the next pre-norm in one launch (Muse Glimmer): for each of `columns` vectors of n
+// floats (column t at t * n; any count, a prefill chunk's too), res += rms_norm(x, w, eps), then next =
+// rms_norm(res, next_w, next_eps). Bitwise rms_norm, the add and rms_norm.
+void add_rms_norm(float* res, const float* x, const float* w, float eps, const float* next_w, float next_eps,
+                  float* next, int n, int columns, cudaStream_t stream);
+
 // out = (x * rsqrtf(sum(x^2) / n + eps / n)) * (1.0f / sqrtf(n)): the unit-length vector with eps inside the root,
 // computed as an RMS norm with eps / n followed by a scale of 1 / sqrt(n), in that order of roundings.
 void l2_norm(const float* x, int64_t x_stride, float* out, int64_t out_stride, int n, int groups, float eps,
