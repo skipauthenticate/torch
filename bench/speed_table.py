@@ -8,7 +8,8 @@
       head from VOCAB (default: the shipped list for Qwen4-35B-A3B UD-Q6_K_XL) and --spec 5 --spec-policy
       adaptive-stop. Does that --runs times, then prints the median decode tok/s of each workload and the median
       prompt tok/s over all runs (torch run 0.8.15 and earlier print prompt times to 0.1 s, steps of about 2.5% for
-      a 4,107-token prompt). With --fast-prefill the prompts are read with BF16 activations: the README's last column.
+      a 4,107-token prompt). With --fast-prefill the prompts are read with BF16 activations: the README's
+      --fast-prefill column.
       Without --draft it decodes one token at a time. --prompts takes the same nine prompts written for another model
       by bench/speed/make_tokens.py (bench/speed/ holds Qwen4-35B-A3B's).
 

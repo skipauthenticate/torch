@@ -9,8 +9,8 @@
 <p align="center">Qwen4, Qwen3.8 and Muse Glimmer, offline, behind an OpenAI-compatible API.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#speed">Speed</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#use-it">Use it</a> · <a href="#hardware">Hardware</a> · <a href="#help">Help</a>
+  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> · <a href="#use-it">Use it</a> ·
+  <a href="#hardware">Hardware</a> · <a href="#help">Help</a>
 </p>
 
 <p align="center">
@@ -29,12 +29,13 @@ changes the speed, never the tokens.
 <details>
 <summary><b>Qwen4-35B-A3B</b> · mixture of experts, 3B active · text and images</summary>
 
-| File | Size | Install with | Best for |
-| --- | ---: | --- | --- |
-| **UD-Q6_K_XL** · Unsloth | 55.1 GB | `--quant Qwen4-UD-Q6_K_XL` | Quality, prompts and long copies |
-| **GSQ-RCO IQ3_XXS** · ISTA-DASLab | 40.2 GB | `--quant Qwen4-IQ3_XXS` | Code review and prose speed |
+| File | Size | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **UD-Q6_K_XL** · Unsloth | 55.1 GB | 76.8 | 73.4 | 399.9 | 1,079 | 1,106 |
+| **GSQ-RCO IQ3_XXS** · ISTA-DASLab | 40.2 GB | 89.5 | 80.6 | 250.9 | 989 | 1,032 |
 
-Sizes include the draft layer and the vision encoder.
+Install with `--quant Qwen4-UD-Q6_K_XL` or `--quant Qwen4-IQ3_XXS`. UD-Q6_K_XL is the closer of the two to the
+original model. Sizes include the draft layer and the vision encoder.
 
 [Model files](docs/model-files.md#qwen4-35b-a3b) · [Images](docs/server.md#images)
 
@@ -43,13 +44,15 @@ Sizes include the draft layer and the vision encoder.
 <details>
 <summary><b>Qwen3.8-Flash-Next</b> · mixture of experts · text</summary>
 
-| File | Size | Install with | Best for |
-| --- | ---: | --- | --- |
-| **GSQ-RCO IQ3_S** · ISTA-DASLab | 83.6 GB | the default | Speed |
-| **UD-IQ3_XXS** · Unsloth | 83.6 GB | `--quant UD-IQ3_XXS` | Unsloth's quantization |
+| File | Size | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GSQ-RCO IQ3_S** · ISTA-DASLab | 83.6 GB | 39.1 | 35.5 | 96.2 | 344 | 391 |
+| **UD-IQ3_XXS** · Unsloth | 83.6 GB | 36.6 | 33.9 | 69.5 | 350 | 365 |
 
-Larger than the Orin's memory: the most-used experts stay in memory and the rest stream from the NVMe. The installer
-builds the draft layer on your machine.
+IQ3_S is the installer's default; `--quant UD-IQ3_XXS` installs the other. Both are larger than the Orin's memory: the
+most-used experts stay in memory and the rest stream from the NVMe. The installer builds the draft layer on your
+machine. Measured with Torch 0.8.13 through the server, except UD-IQ3_XXS and the `--fast-prefill` column (Torch
+0.5.0).
 
 [Model files](docs/model-files.md)
 
@@ -58,37 +61,26 @@ builds the draft layer on your machine.
 <details>
 <summary><b>Muse Glimmer 1.5 30B</b> · dense · text</summary>
 
-| File | Size | Install with | Best for |
-| --- | ---: | --- | --- |
-| **UD-Q4_K_XL** · Unsloth | 18.6 GB | `--quant Glimmer-UD-Q4_K_XL` | Speed: half the bytes per token |
-| **Q8_0** · Unsloth | 32.6 GB | `--quant Glimmer-Q8_0` | Quality: closest to the original weights |
+| File | Size | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **UD-Q4_K_XL** · Unsloth | 18.6 GB | 34.0 | 28.9 | 37.9 | 727 | – |
+| **Q8_0** · Unsloth | 32.6 GB | – | – | – | – | – |
 
-Sizes include the block drafter.
+Install with `--quant Glimmer-UD-Q4_K_XL` or `--quant Glimmer-Q8_0`. Q8_0 is the closer of the two to the original
+model; UD-Q4_K_XL reads half the bytes per token. Sizes include the block drafter, which the speeds use. The model
+reasons before it repeats a passage, so less of its answer is a copy, and its files have nothing for `--fast-prefill`
+to round. Q8_0 was not measured this way ([its runs](docs/glimmer.md#speculative-decoding-the-block-drafter)).
 
 [Muse Glimmer 1.5](docs/glimmer.md) · [Model files](docs/model-files.md#muse-glimmer-15-30b)
 
 </details>
 
-Qwen4-35B-A3B is the fastest of the three ([Speed](#speed)).
+Qwen4-35B-A3B is the fastest of the three.
 
-## Speed
-
-Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context:
-
-| Model | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B**<br><sub>UD-Q6_K_XL</sub> | **76.8** | **73.4** | **399.9** | **1,079** | **1,106** |
-| Qwen4-35B-A3B<br><sub>GSQ-RCO IQ3_XXS</sub> | 89.5 | 80.6 | 250.9 | 989 | 1,032 |
-| Qwen3.8-Flash-Next<br><sub>IQ3_S</sub> | 39.1 | 35.5 | 96.2 | 344 | 391 |
-| Qwen3.8-Flash-Next<br><sub>UD-IQ3_XXS</sub> | 36.6 | 33.9 | 69.5 | 350 | 365 |
-| Muse Glimmer 1.5 30B<br><sub>UD-Q4_K_XL</sub> | 34.0 | 28.9 | 37.9 | 727 | – |
-
-<sub>Decoding on three kinds of answer, then reading the prompt: 4,096-token prompts and 256-token greedy answers, the
-median of three requests each. Code review and prose are what most answers look like; repetition gains from copying
-long passages of the prompt. Muse Glimmer reasons before it repeats a passage, so less of its answer is a copy, and its
-files have nothing for `--fast-prefill` to round ([its runs](docs/glimmer.md#speculative-decoding-the-block-drafter)).
-Measured with Torch 0.9.0 on the command line, except Qwen3.8-Flash-Next: IQ3_S with Torch 0.8.13 through the server,
-UD-IQ3_XXS and the IQ3_S `--fast-prefill` column with Torch 0.5.0.
+<sub>Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context: decoding three kinds
+of 256-token greedy answer, then reading 4,096-token prompts, the median of three requests each. Code review and prose
+are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.0
+on the command line unless a model says otherwise.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -130,8 +122,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 - **Several requests at once:** `--slots 4` decodes about 100 tok/s together with Qwen4-35B-A3B, and each request gets
   exactly the tokens it would get alone. [Several requests at once](docs/server.md#several-requests-at-once)
 - **Saved prompts:** `--prefix-memory-gib 2` keeps the prompts conversations share, so they start faster.
-- **Faster prompts:** `--fast-prefill` reads prompts in BF16 on the tensor cores (the last column of [Speed](#speed));
-  answers can then differ from the exact default. Off by default.
+- **Faster prompts:** `--fast-prefill` reads prompts in BF16 on the tensor cores (its column under
+  [Models](#models)); answers can then differ from the exact default. Off by default.
 - **Scripts and C programs:** `torch run` and a small C API (`include/torch_engine.h`).
   [Development guide](docs/development.md)
 

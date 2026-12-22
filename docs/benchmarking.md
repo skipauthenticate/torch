@@ -45,9 +45,9 @@ date gets 2026-12-19 instead, so a model's files are the same on any day.
 It runs the nine prompts in one `torch run` process after a warm-up request (`prose-3`), twice, with `--context 262144
 --prefill 4096 --quiet -n 256 --draft DRAFT --draft-variants stream:40960 --draft-vocab
 calibration/85a51187-Qwen4-UD-Q6_K_XL/draft-vocab.txt --spec 5 --spec-policy adaptive-stop`. Then it prints the median
-decode tok/s of each workload and the median prompt tok/s. `--fast-prefill` gives the prompt rate for the last column;
-repetition decodes slower with it. The README's numbers come from a Jetson AGX Orin 64 GB at MAXN (`nvpmodel -q`) on
-JetPack 7 (L4T R39.2.1, CUDA 13.2), with nothing else using the GPU.
+decode tok/s of each workload and the median prompt tok/s. `--fast-prefill` gives the prompt rate for the column of that
+name; repetition decodes slower with it. The README's numbers come from a Jetson AGX Orin 64 GB at MAXN (`nvpmodel -q`)
+on JetPack 7 (L4T R39.2.1, CUDA 13.2), with nothing else using the GPU.
 
 Three of those settings make most of the difference. Since 0.8.16 `torch run` sets the first two by default, as the
 server does: quiet runs read prompts in 4,096-token chunks, and `--spec` on a shipped model file drafts from the
