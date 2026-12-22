@@ -1,4 +1,9 @@
-<h1 align="center">Torch</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+    <img src="docs/images/logo-light.png" alt="Torch" width="340">
+  </picture>
+</p>
 
 <h3 align="center">Fast, exact LLMs on the NVIDIA Jetson AGX Orin.</h3>
 <p align="center">Qwen4, Qwen3.8 and Muse Glimmer, offline, behind an OpenAI-compatible API.</p>
