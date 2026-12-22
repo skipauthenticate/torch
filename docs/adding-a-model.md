@@ -318,8 +318,8 @@ drafter (chat, streaming, tool calls, JSON answers) giving the same answers as w
 
 ## 12. README row
 
-Run `bench/speed_table.py` on the release build (step 6) and add the row to the README's speed table, with the
-model's file in the row and the release in the footnote.
+Run `bench/speed_table.py` on the release build (step 6) and add the model to the README's models, with its files'
+speeds in its table and the release in the note under them.
 
 Acceptance: the row's numbers are the speed table's output for that release, and
 [benchmarking.md](benchmarking.md#the-readmes-speed-table) says how they were measured.
