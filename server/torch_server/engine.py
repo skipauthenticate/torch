@@ -86,6 +86,7 @@ class Engine:
         lib.torch_engine_close.restype = None
         self._lib = lib
         self.has_draft = draft is not None
+        self.saves_prefixes = bool(prefix_memory_bytes or prefix_disk_bytes)
         # with contexts (one per slot), `context` is the largest: the most a request may hold
         self.context, self.slots = (max(contexts), len(contexts)) if contexts else (context, slots)
         self._contexts = (c_int32 * len(contexts))(*contexts) if contexts else None

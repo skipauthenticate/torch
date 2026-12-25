@@ -185,6 +185,10 @@ class Requests(unittest.TestCase):
         status, r = self.chat({"tools": TOOLS, "tool_choice": "required"}, forced)
         self.assertEqual(status, 400)
 
+    def test_reasoning_limit_is_refused(self):
+        status, r = self.chat({"reasoning": {"max_tokens": 100}}, " to=user<|message|>ok")
+        self.assertEqual((status, r["error"]["param"]), (400, "reasoning.max_tokens"))
+
     def test_json_answer(self):
         color = {"type": "object", "properties": {"color": {"enum": ["red", "green"]}}, "required": ["color"],
                  "additionalProperties": False}

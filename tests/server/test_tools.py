@@ -365,6 +365,14 @@ class Forced(unittest.TestCase):
                 self.assertEqual(calls_of(c), [("get_weather", {"city": "Paris"})])
                 self.assertEqual(r["usage"]["completion_tokens"], len(reasoning) + 1 + len(start) + len(rest) + 1)
 
+    def test_reasoning_limit_before_the_call(self):
+        thought = T.CHAT.encode("The user wants the weather in Paris.")[:4]
+        end, start = T.CHAT.encode("\n") + [END_THINK], T.CHAT.call_start("get_weather", True)
+        answer(*thought, *end, *start, "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")
+        _, r = self.s.chat({"tools": TOOLS, "tool_choice": self.named(), "reasoning": {"max_tokens": 4}})
+        self.assertEqual(last_ids()[-len(thought + end + start):], thought + end + start)
+        self.assertEqual(calls_of(r["choices"][0]), [("get_weather", {"city": "Paris"})])
+
     def test_reasoning_that_takes_max_tokens_leaves_no_call(self):
         reasoning = T.CHAT.encode("Thinking about it at length.\n")
         answer(*reasoning, END_THINK, "\n\nok")

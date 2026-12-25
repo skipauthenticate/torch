@@ -88,6 +88,7 @@ There is no `/v1/completions`.
 | `stream`, `stream_options.include_usage` | |
 | `reasoning_effort` | `none` turns thinking off; `minimal` and `low` give the template's low, `medium` medium, `high` and `xhigh` its xhigh |
 | `reasoning.enabled`, `reasoning.effort` | Another spelling some clients send: `enabled: false` or `effort: "none"` turns thinking off, and an effort maps as `reasoning_effort`'s does; `reasoning_effort` wins when both are given |
+| `reasoning.max_tokens` | At least 1; default: no limit. The most tokens of thinking before the answer: see [Answers](#answers). Not for Muse Glimmer 1.5 (400) |
 | `chat_template_kwargs.enable_thinking` | true or false; wins over `reasoning_effort` and `reasoning` |
 | `torch.speculative` (extension) | false: decode one token at a time for this request (default: speculative when the server has a draft file; the tokens are the same either way). A speculative request, greedy or sampled, also checks copies of up to 7 tokens of earlier text in its windows; they are verified like drafts, so the tokens are the same |
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
@@ -132,6 +133,12 @@ images, as the OpenAI chat API sends them:
 - `message.content` is the answer and `message.reasoning_content` the thinking, split on the token ids of `<think>`
   and `</think>`, not on text. With thinking on, the generation prompt ends with `<think>`, and the model writes the
   reasoning and `</think>`.
+- `reasoning.max_tokens` limits the thinking. After that many tokens the server writes `</think>` and the model goes on
+  from there, which reads the reasoning in again once (penalties then count from there): in prompt chunks with saved
+  prefixes ([Sessions](#sessions)), else 8 tokens at a time, so that the next turn can still go back to this one's
+  prompt. Qwen4-35B-A3B on the Orin, 2026-12-25: 1.9 s in chunks and 6.8 s without for 1,000 tokens, 8.5 s and 52 s
+  for 8,192. A request whose thinking ends before the limit gives the same tokens as without one. When the thinking
+  leaves no room in `max_tokens` for an answer, the request ends with `finish_reason` `length`.
 - `finish_reason` is `stop` (an end token, `<|im_end|>` or `<|endoftext|>`, or a stop string), `length` or
   `tool_calls`.
 - `usage`: `prompt_tokens`, `completion_tokens` (up to the token that completed a stop string),
@@ -165,7 +172,7 @@ Requests:
   writes the start of the call itself, as if the model had: `<tool_call>` and `<function=`, then the name for a named
   function (and for `required` when the request has one tool; otherwise the model picks the name), and the model
   writes the rest. With thinking on the model reasons first: the server stops it at `</think>`, adds the call's start
-  and goes on, which reads the reasoning in again once, at prompt speed (penalties then count from the call's start).
+  and goes on, which reads the reasoning in again once, as at its limit (penalties then count from the call's start).
   Only the start is forced: the model could still name a function the request does not define or write a block that
   does not parse, and the answer then comes back as below. A `max_tokens` too small for the reasoning and the call's
   start ends the answer with `finish_reason` `length` and no call.
@@ -242,7 +249,7 @@ work as usual over the tokens that remain. The official client's `parse()` takes
   (at most 64 tokens, one at a time). So a model that would have answered in text answers in JSON, and one that would
   have called a tool calls it. With `tool_choice` `none` the answer is the JSON.
 - With thinking on the model reasons first, as without `response_format` (with drafts): the server stops it at
-  `</think>` and the JSON follows, which reads the reasoning in again once, at prompt speed, as for a forced call
+  `</think>` and the JSON follows, which reads the reasoning in again once, as for a forced call
   (penalties then count from the JSON's start). A `max_tokens` too small for the reasoning ends the answer with
   `finish_reason` `length` and no content; a model that ends its turn without closing its reasoning gives no content
   either (`finish_reason` `stop`).
