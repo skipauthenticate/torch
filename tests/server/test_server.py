@@ -403,9 +403,55 @@ class Basic(unittest.TestCase):
             self.assertEqual(self.s.chat(body)[0], 200)
             self.assertEqual(last_ids(), want, body)
         for body, param in [({"reasoning": {"enabled": "no"}}, "reasoning"), ({"reasoning": "low"}, "reasoning"),
-                            ({"reasoning": {"effort": "huge"}}, "reasoning.effort")]:
+                            ({"reasoning": {"effort": "huge"}}, "reasoning.effort"),
+                            ({"reasoning": {"max_tokens": 0}}, "reasoning.max_tokens"),
+                            ({"reasoning": {"max_tokens": "8k"}, "reasoning_effort": "low"}, "reasoning.max_tokens")]:
             status, r = self.s.chat(body)
             self.assertEqual((status, r["error"]["param"]), (400, param), body)
+
+    def test_reasoning_limit(self):
+        # reached: the server drops the rest of that window, writes the end, and a second engine call goes on; the cut
+        # is at the limit whatever the windows' widths
+        thought, end = CHAT.encode("One two three four five six seven eight")[:6], CHAT.encode("\n") + [END_THINK]
+        ids = answer(*thought, *end, "Paris.")
+        for stream in (False, True):
+            before = STUB.torch_stub_requests()
+            status, r = self.s.chat({"reasoning": {"max_tokens": 6}, "max_tokens": 200, "stream": stream,
+                                     "stream_options": {"include_usage": True}, "torch": {"speculative": stream}})
+            self.assertEqual((status, STUB.torch_stub_requests() - before), (200, 2), r)
+            self.assertEqual(last_ids()[-len(thought + end):], thought + end)
+            self.assertEqual(last_params().max_tokens, 200 - len(thought + end))
+            if stream:
+                evs, _ = events(r)
+                deltas = [e["choices"][0] for e in evs[:-1] if e["choices"]]
+                message = {k: "".join(d["delta"].get(k, "") for d in deltas) for k in ("content", "reasoning_content")}
+                finish, usage = deltas[-1]["finish_reason"], evs[-2]["usage"]
+            else:
+                message, finish, usage = r["choices"][0]["message"], r["choices"][0]["finish_reason"], r["usage"]
+            self.assertEqual((message["content"], finish), ("Paris.", "stop"))
+            self.assertEqual(message["reasoning_content"].strip(), CHAT.decode(thought))
+            self.assertEqual((usage["completion_tokens"], usage["completion_tokens_details"]["reasoning_tokens"]),
+                             (len(ids), len(thought + end)))
+        # no room left for an answer: as when the reasoning takes max_tokens
+        _, r = self.s.chat({"reasoning": {"max_tokens": 6}, "max_tokens": len(thought + end)})
+        self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"]["content"],
+                          r["usage"]["completion_tokens"]), ("length", "", len(thought)))
+
+    def test_reasoning_limit_not_reached(self):
+        reasoning = CHAT.encode("Let me think about it.\n")
+        answer(*reasoning, END_THINK, "\n\nThe answer is Paris, the capital of France since long ago.")
+        plain = self.s.chat({"seed": 1})[1]["choices"][0]
+        for body in ({"reasoning": {"max_tokens": len(reasoning) + 1}},  # a longer answer does not count
+                     {"reasoning": {"max_tokens": 1}, "chat_template_kwargs": {"enable_thinking": False}}):
+            before = STUB.torch_stub_requests()
+            _, r = self.s.chat({"seed": 1} | body)
+            self.assertEqual(STUB.torch_stub_requests() - before, 1, body)
+            if "chat_template_kwargs" not in body:
+                self.assertEqual(r["choices"][0], plain)
+        answer(*reasoning)  # the model ends its turn inside the reasoning: nothing is written after it
+        before = STUB.torch_stub_requests()
+        _, r = self.s.chat({"reasoning": {"max_tokens": len(reasoning) + 1}})
+        self.assertEqual((STUB.torch_stub_requests() - before, r["choices"][0]["message"]["content"]), (1, ""))
 
     def test_stop_string_across_windows(self):
         ids = answer("one two three STOP_HERE four five six")

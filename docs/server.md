@@ -88,6 +88,7 @@ There is no `/v1/completions`.
 | `stream`, `stream_options.include_usage` | |
 | `reasoning_effort` | `none` turns thinking off; `minimal` and `low` give the template's low, `medium` medium, `high` and `xhigh` its xhigh |
 | `reasoning.enabled`, `reasoning.effort` | Another spelling some clients send: `enabled: false` or `effort: "none"` turns thinking off, and an effort maps as `reasoning_effort`'s does; `reasoning_effort` wins when both are given |
+| `reasoning.max_tokens` | At least 1; default: no limit. The most tokens of thinking before the answer: see [Answers](#answers). Not for Muse Glimmer 1.5 (400) |
 | `chat_template_kwargs.enable_thinking` | true or false; wins over `reasoning_effort` and `reasoning` |
 | `torch.speculative` (extension) | false: decode one token at a time for this request (default: speculative when the server has a draft file; the tokens are the same either way). A speculative request, greedy or sampled, also checks copies of up to 7 tokens of earlier text in its windows; they are verified like drafts, so the tokens are the same |
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
@@ -132,6 +133,11 @@ images, as the OpenAI chat API sends them:
 - `message.content` is the answer and `message.reasoning_content` the thinking, split on the token ids of `<think>`
   and `</think>`, not on text. With thinking on, the generation prompt ends with `<think>`, and the model writes the
   reasoning and `</think>`.
+- `reasoning.max_tokens` limits the thinking. After that many tokens the server writes `</think>` and the model goes on
+  from there, which reads the reasoning in again once, 8 tokens at a time (Qwen4-35B-A3B on the Orin, 2026-12-25: 5.9 s
+  for 1,000 tokens, 25 s for 4,000; penalties then count from there). A request whose thinking ends before the limit
+  gives the same tokens as without one. When the thinking leaves no room in `max_tokens` for an answer, the request
+  ends with `finish_reason` `length`.
 - `finish_reason` is `stop` (an end token, `<|im_end|>` or `<|endoftext|>`, or a stop string), `length` or
   `tool_calls`.
 - `usage`: `prompt_tokens`, `completion_tokens` (up to the token that completed a stop string),

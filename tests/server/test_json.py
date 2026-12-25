@@ -149,6 +149,20 @@ class Answers(unittest.TestCase):
         self.assertEqual((c["finish_reason"], c["message"]["reasoning_content"], c["message"]["content"]),
                          ("stop", "Red is warmer.", ""))
 
+    def test_thinking_limit(self):
+        # the limit's end, then the template's gap (none in some templates) and the JSON, still held to its grammar
+        end, thought = T.CHAT.encode("\n") + [END_THINK], T.CHAT.encode("Red is warmer than green.")[:4]
+        self.addCleanup(setattr, T.CHAT, "content_gap", T.CHAT.content_gap)
+        for gap in (T.CHAT.content_gap, ""):
+            T.CHAT.content_gap = gap
+            written = end + T.CHAT.encode(gap)
+            for limit, before in ((4, thought + written), (100, thought + [END_THINK] + T.CHAT.encode(gap))):
+                answer(*before, '{"color": "red"}')
+                status, r = self.s.chat(schema(COLOR) | {"reasoning": {"max_tokens": limit}})
+                self.assertEqual((status, r["choices"][0]["message"]["content"]), (200, '{"color": "red"}'), r)
+                self.assertEqual(last_ids()[-len(before):], before)
+                self.assertTrue(last_params().allowed)
+
     def test_with_tools_a_call_or_the_json(self):
         tool = {"type": "function", "function": {"name": "get_weather", "parameters": {
             "type": "object", "properties": {"city": {"type": "string"}}}}}

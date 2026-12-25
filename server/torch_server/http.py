@@ -247,9 +247,11 @@ class Worker(threading.Thread):
 
     def generate(self, job, on_tokens, on_progress):
         """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
-        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start. A
-        JSON answer (job.constraint) is the last call's, one token at a time from the tokens its grammar allows; the
-        tokens it holds back (with tools, before a call) are not shown."""
+        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start. The
+        end of a reasoning that reaches its limit (job.limit) is written the same way, and the rest of that window
+        dropped; one that ends before it, with no start to write, stays one call. A JSON answer (job.constraint) is
+        the last call's, one token at a time from the tokens its grammar allows; the tokens it holds back (with tools,
+        before a call) are not shown."""
         last, answer, allowed = job.params, on_tokens, None
         if job.constraint:
             last, allowed = job.params | {"speculative": False, "long_copy": False}, job.constraint.allowed
@@ -262,33 +264,42 @@ class Worker(threading.Thread):
                     if not job.constraint.held:
                         shown.append(t)
                 return on_tokens(shown) if shown else job.gone
-        if job.force is None:
+        if job.force is None and job.limit is None:
             return self.reply(job, job.ids, last, answer, on_progress, allowed)
-        left = job.params["max_tokens"] - len(job.force)
+        force = job.force or []
+        left = job.params["max_tokens"] - len(force)
         if not job.thinking:
             if left < 1:
                 return self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
-            on_tokens(job.force)
-            return self.engine.generate(job.ids + job.force, job.stable, job.params | {"max_tokens": left}, on_tokens,
+            on_tokens(force)
+            return self.engine.generate(job.ids + force, job.stable, job.params | {"max_tokens": left}, on_tokens,
                                         on_progress)
-        thought = []
+        thought, cut = [], False
 
         def reasoning(tokens):
+            nonlocal cut
+            if job.limit is not None and job.output.reasoning:
+                room = max(0, job.limit - job.output.reasoning_tokens)
+                if len(tokens) >= room and not {END_THINK, *job.params["stop_ids"]} & set(tokens[:room]):
+                    tokens, cut = tokens[:room], True
             thought.extend(tokens)
-            return on_tokens(tokens)
+            return on_tokens(tokens) or cut
 
-        first = job.params | {"stop_ids": job.params["stop_ids"] + [END_THINK]}
+        first = job.params if job.force is None else job.params | {"stop_ids": job.params["stop_ids"] + [END_THINK]}
         status, stats, raised = self.engine.generate(job.ids, job.stable, first, reasoning, on_progress)
+        ended = job.force is not None and thought[-1:] == [END_THINK]
+        if status != E.OK or raised or job.gone or not (cut or ended):
+            return status, stats, raised  # failed, cancelled, the reasoning never ended, or no start to write
+        if cut:
+            force, left = job.end + force, left - len(job.end)
         left -= len(thought)
-        if status != E.OK or raised or job.gone or thought[-1:] != [END_THINK]:
-            return status, stats, raised  # failed, cancelled, or the reasoning never ended
         if left < 1:
-            stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call
+            stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call or the answer
             return status, stats, raised
-        on_tokens(job.force)
-        status, after, raised = self.reply(job, job.ids + thought + job.force, last | {"max_tokens": left}, answer,
+        on_tokens(force)
+        status, after, raised = self.reply(job, job.ids + thought + force, last | {"max_tokens": left}, answer,
                                            on_progress, allowed)
-        return status, _joined(stats, after, len(job.force)), raised
+        return status, _joined(stats, after, len(force)), raised
 
     def reply(self, job, ids, params, on_tokens, on_progress, allowed):
         """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
@@ -490,8 +501,8 @@ class Handler(BaseHTTPRequestHandler):
         reasoning = body.get("reasoning")
         if effort is None and reasoning is not None:
             if not isinstance(reasoning, dict) or not isinstance(reasoning.get("enabled", True), bool):
-                raise RequestError(400, "reasoning must be an object with enabled (true or false) and effort.",
-                                   "reasoning")
+                raise RequestError(400, "reasoning must be an object with enabled (true or false), effort and "
+                                        "max_tokens.", "reasoning")
             effort, param = "none" if reasoning.get("enabled") is False else reasoning.get("effort"), "reasoning.effort"
         if effort is not None and effort != "none" and effort not in EFFORT:
             raise RequestError(400, f"{param} must be none, minimal, low, medium, high or xhigh.", param)
@@ -501,6 +512,12 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(kwargs, dict) and isinstance(kwargs.get("enable_thinking"), bool):
             thinking = kwargs["enable_thinking"]
         template_effort = s.chat.effort(EFFORT[effort]) if thinking and effort else None
+        limit = None
+        if isinstance(reasoning, dict) and reasoning.get("max_tokens") is not None:
+            param = "reasoning.max_tokens"
+            if s.chat.glimmer:
+                raise RequestError(400, f"{param} is not supported for this model.", param)
+            limit = _number({param: reasoning["max_tokens"]}, param, 1, 1 << 30, None, integer=True)
         try:
             ids, stable = s.chat.prompt(rendered, thinking, template_effort, tools,
                                         body.get("response_format") if json_format else None)
@@ -587,6 +604,8 @@ class Handler(BaseHTTPRequestHandler):
         job.ext, job.thinking, job.created = ext, thinking and not (forcing and s.chat.glimmer), int(time.time())
         job.force = (s.chat.call_start(name, thinking) if forcing
                      else s.chat.encode(s.chat.content_gap) if constraint and thinking and not s.chat.glimmer else None)
+        job.limit = limit if thinking else None  # tokens of reasoning, after which the server writes job.end
+        job.end = s.chat.encode("\n") + [END_THINK]  # as the model ends its reasoning
         job.id = "chatcmpl-" + uuid.uuid4().hex
         return job, stream, usage
 
