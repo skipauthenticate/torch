@@ -265,7 +265,7 @@ class Worker(threading.Thread):
                         shown.append(t)
                 return on_tokens(shown) if shown else job.gone
         if job.force is None and job.limit is None:
-            return self.reply(job, job.ids, last, answer, on_progress, allowed)
+            return self.reply(job, job.ids, job.stable, last, answer, on_progress, allowed)
         force = job.force or []
         left = job.params["max_tokens"] - len(force)
         if not job.thinking:
@@ -297,17 +297,19 @@ class Worker(threading.Thread):
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call or the answer
             return status, stats, raised
         on_tokens(force)
-        status, after, raised = self.reply(job, job.ids + thought + force, last | {"max_tokens": left}, answer,
-                                           on_progress, allowed)
+        ids = job.ids + thought + force
+        # stable is where the prompt chunks end, and without saved prefixes the one place the next turn can go back to
+        stable = len(ids) - 1 if self.engine.saves_prefixes else job.stable
+        status, after, raised = self.reply(job, ids, stable, last | {"max_tokens": left}, answer, on_progress, allowed)
         return status, _joined(stats, after, len(force)), raised
 
-    def reply(self, job, ids, params, on_tokens, on_progress, allowed):
+    def reply(self, job, ids, stable, params, on_tokens, on_progress, allowed):
         """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
         generated again from its beginning, as the JSON."""
-        status, stats, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        status, stats, raised = self.engine.generate(ids, stable, params, on_tokens, on_progress, allowed)
         if status != E.OK or raised or job.gone or not (job.constraint and job.constraint.again()):
             return status, stats, raised
-        status, after, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        status, after, raised = self.engine.generate(ids, stable, params, on_tokens, on_progress, allowed)
         return status, _joined(stats, after), raised
 
 

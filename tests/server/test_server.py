@@ -437,6 +437,19 @@ class Basic(unittest.TestCase):
         self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"]["content"],
                           r["usage"]["completion_tokens"]), ("length", "", len(thought)))
 
+    def test_reasoning_limit_and_the_next_turn(self):
+        # with saved prefixes the reasoning is read in again in prompt chunks; the next turn finds its place either way
+        thought, end = CHAT.encode("One two three four five six seven eight")[:6], CHAT.encode("\n") + [END_THINK]
+        history = USER + [{"role": "assistant", "content": "Paris."}, {"role": "user", "content": "And Germany?"}]
+        for memory in (2**30, 0):
+            server = Running(prefix_memory_bytes=memory)
+            self.addCleanup(server.close)
+            answer(*thought, *end, "Paris.")
+            stable = server.chat({"reasoning": {"max_tokens": 6}})[1]["torch"]["stable_tokens"]
+            if memory:
+                self.assertEqual(STUB.torch_stub_last_stable(), len(last_ids()) - 1)
+            self.assertEqual(server.chat({"messages": history})[1]["torch"]["cached_tokens"], stable)
+
     def test_reasoning_limit_not_reached(self):
         reasoning = CHAT.encode("Let me think about it.\n")
         answer(*reasoning, END_THINK, "\n\nThe answer is Paris, the capital of France since long ago.")
