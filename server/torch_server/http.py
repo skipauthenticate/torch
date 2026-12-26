@@ -611,7 +611,13 @@ class Handler(BaseHTTPRequestHandler):
                  "expert_hits": stats.expert_hits, "expert_misses": stats.expert_misses}  # over the process
         if job.ext.get("token_ids"):
             torch["token_ids"] = job.tokens[: out.tokens]
-        return usage, torch
+        # the same numbers under the names proxies and dashboards already read
+        timings = {"cache_n": stats.cached_tokens, "prompt_n": len(job.ids) - stats.cached_tokens,
+                   "prompt_ms": round(stats.prompt_seconds * 1000, 1),
+                   "prompt_per_second": torch["prompt_tokens_per_second"],
+                   "predicted_n": out.tokens, "predicted_ms": round(decode * 1000, 1),
+                   "predicted_per_second": torch["decode_tokens_per_second"]}
+        return usage, {"torch": torch, "timings": timings}
 
     def _finish_reason(self, job, stats):
         if job.output.calls:
@@ -647,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
             if status != E.OK:
                 return self._error(self._failed(status, message))
             job.output.finish()
-            usage, torch = self._answer_parts(job, stats, None)
+            usage, extra = self._answer_parts(job, stats, None)
             msg = {"role": "assistant", "content": job.output.text["content"]}
             if job.thinking or job.output.text["reasoning"]:
                 msg["reasoning_content"] = job.output.text["reasoning"].strip()
@@ -657,18 +663,18 @@ class Handler(BaseHTTPRequestHandler):
                              "model": self.server.model_name,
                              "choices": [{"index": 0, "message": msg, "finish_reason": self._finish_reason(job, stats),
                                           "logprobs": None}],
-                             "usage": usage, "torch": torch})
+                             "usage": usage} | extra)
 
     def _stream(self, job, include_usage):
-        def chunk(delta, finish=None, usage=None, torch=None):
+        def chunk(delta, finish=None, usage=None, extra=None):
             body = {"id": job.id, "object": "chat.completion.chunk", "created": job.created,
                     "model": self.server.model_name,
                     "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish,
                                                           "logprobs": None}]}
             if usage is not None:
                 body["usage"] = usage
-            if torch is not None:
-                body["torch"] = torch
+            if extra is not None:
+                body |= extra
             return b"data: " + json.dumps(body, ensure_ascii=False).encode() + b"\n\n"
 
         def send(data):
@@ -715,8 +721,8 @@ class Handler(BaseHTTPRequestHandler):
                     send(chunk(d))
                 for i, call in enumerate(job.output.calls or []):
                     send(chunk({"tool_calls": [{"index": i} | call]}))
-                usage, torch = self._answer_parts(job, stats, None)
-                send(chunk({}, self._finish_reason(job, stats), torch=torch))
+                usage, extra = self._answer_parts(job, stats, None)
+                send(chunk({}, self._finish_reason(job, stats), extra=extra))
                 if include_usage:
                     send(chunk(None, usage=usage))
                 send(b"data: [DONE]\n\n")
