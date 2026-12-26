@@ -356,6 +356,13 @@ class Basic(unittest.TestCase):
         self.assertEqual(r["usage"]["prompt_tokens"], len(prompt))
         self.assertEqual(r["usage"]["completion_tokens"], len(ids))
         self.assertNotIn("reasoning_content", m["message"])
+        t, torch = r["timings"], r["torch"]
+        self.assertEqual((t["cache_n"], t["cache_n"] + t["prompt_n"], t["predicted_n"]),
+                         (torch["cached_tokens"], len(prompt), len(ids)))
+        self.assertEqual((t["prompt_per_second"], t["predicted_per_second"]),
+                         (torch["prompt_tokens_per_second"], torch["decode_tokens_per_second"]))
+        self.assertAlmostEqual(t["prompt_ms"], torch["prompt_seconds"] * 1000, delta=0.1)
+        self.assertAlmostEqual(t["predicted_ms"], torch["decode_seconds"] * 1000, delta=0.1)
 
     def test_race_shape_render(self):
         # reasoning_effort "none" is thinking off: the prompt ends with the empty think block
@@ -376,6 +383,8 @@ class Basic(unittest.TestCase):
         self.assertEqual(evs[-2]["choices"], [])
         self.assertEqual(evs[-2]["usage"], whole["usage"])
         self.assertEqual(evs[-3]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual((evs[-3]["timings"].keys(), evs[-3]["timings"]["predicted_n"]),
+                         (whole["timings"].keys(), whole["timings"]["predicted_n"]))
         text = "".join(e["choices"][0]["delta"].get("content", "") for e in evs[1:-2] if e["choices"])
         self.assertEqual(text, whole["choices"][0]["message"]["content"])
 
