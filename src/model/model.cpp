@@ -585,7 +585,25 @@ struct Model::Impl {
     bool prefilling = false;
     static constexpr int kPleBatch = 256;  // a chunk's PLE reads go this many tokens' worth at a time
     // TORCH_PREFILL_STAGES=1: the GPU time of each stage of the prefill chunks (CUDA events), printed at the end.
-    enum Stage { kDense, kBf16, kExperts, kAttention, kDeltaNet, kTotal, kStages };
+    // The g* stages time whole blocks of a layer (they hold the kernel-kind stages above, as kTotal does).
+    enum Stage {
+        kDense,
+        kBf16,
+        kExperts,
+        kAttention,
+        kDeltaNet,
+        kTotal,
+        gMix,
+        gGdn,
+        gAttn,
+        gMoe,
+        gShared,
+        gPle,
+        gHead,
+        gGateUp,
+        gDown,
+        kStages
+    };
     const bool stage_times = std::getenv("TORCH_PREFILL_STAGES") != nullptr;
     std::vector<cudaEvent_t> stage_events;  // a pool, two per mark
     std::vector<int> stage_marks;           // the stage of each recorded pair, in order
@@ -1273,6 +1291,14 @@ struct Model::Impl {
                 "other %.1f total %.1f\n",
                 stage_chunks, stage_ms[kDense], stage_ms[kBf16], stage_ms[kExperts], stage_ms[kAttention],
                 stage_ms[kDeltaNet], stage_ms[kTotal] - sum, stage_ms[kTotal]);
+            const double blocks =
+                stage_ms[gMix] + stage_ms[gGdn] + stage_ms[gAttn] + stage_ms[gMoe] + stage_ms[gPle] + stage_ms[gHead];
+            std::fprintf(stderr,
+                         "PREFILL blocks GPU ms: mixers %.1f deltanet-block %.1f attention-block %.1f moe %.1f "
+                         "(shared+combine %.1f, routed gate+up %.1f, routed down %.1f) ple %.1f head %.1f rest %.1f\n",
+                         stage_ms[gMix], stage_ms[gGdn], stage_ms[gAttn], stage_ms[gMoe], stage_ms[gShared],
+                         stage_ms[gGateUp], stage_ms[gDown], stage_ms[gPle], stage_ms[gHead],
+                         stage_ms[kTotal] - blocks);
         }
         for (cudaEvent_t e : stage_events)
             cudaEventDestroy(e);
@@ -1944,8 +1970,10 @@ struct Model::Impl {
         if (prefilling && kernels::gemm_q8_experts_supports(L.gate_exps.type) &&  // a chunk of any width
             kernels::gemm_q8_experts_supports(L.up_exps.type) && kernels::gemm_q8_experts_supports(L.down_exps.type)) {
             stage(kExperts, [&] { routed_experts(L, il, columns); });
-            shared_expert(L, columns);
-            kernels::moe_combine(c.y, c.weights, K, c.shared_y, c.shared_gate, c.out, E, stream, columns);
+            stage(gShared, [&] {
+                shared_expert(L, columns);
+                kernels::moe_combine(c.y, c.weights, K, c.shared_y, c.shared_gate, c.out, E, stream, columns);
+            });
             return;
         }
         if (prefilling)  // a chunk has no window expert buffers (Buffers::lay_out_chunk)
@@ -2122,17 +2150,21 @@ struct Model::Impl {
             // Short chunks run gate, up and h as three launches: the fused kernel decodes each row block once for
             // all its slots, which pays only when the buckets are large (one layer, Orin: 1,024 columns 10.4 ms fused
             // against 9.7, 4,096 columns 18.3 against 22.8).
-            if (L.gate_exps.type != L.up_exps.type || columns < kSwigluColumns ||
-                !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E, xg,
-                                                hc, stream)) {
-                kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr, c.gate_routes,
-                                         stream, active);
-                kernels::gemm_q8_experts(L.up_exps.type, c.expert_table + NE, bk, NE, FF, E, xg, nullptr, c.up_routes,
-                                         stream, active);
-                kernels::expert_h_columns(c.gate_routes, c.up_routes, bk, NE, hc, stream);  // the pass's slots only
-            }
-            kernels::gemm_q8_experts(L.down_exps.type, c.expert_table + 2 * NE, bk, NE, E, FF, hc, bk.slot_route, c.y,
-                                     stream, active);
+            stage(gGateUp, [&] {
+                if (L.gate_exps.type != L.up_exps.type || columns < kSwigluColumns ||
+                    !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E,
+                                                    xg, hc, stream)) {
+                    kernels::gemm_q8_experts(L.gate_exps.type, c.expert_table, bk, NE, FF, E, xg, nullptr,
+                                             c.gate_routes, stream, active);
+                    kernels::gemm_q8_experts(L.up_exps.type, c.expert_table + NE, bk, NE, FF, E, xg, nullptr,
+                                             c.up_routes, stream, active);
+                    kernels::expert_h_columns(c.gate_routes, c.up_routes, bk, NE, hc, stream);  // the pass's slots only
+                }
+            });
+            stage(gDown, [&] {
+                kernels::gemm_q8_experts(L.down_exps.type, c.expert_table + 2 * NE, bk, NE, E, FF, hc, bk.slot_route,
+                                         c.y, stream, active);
+            });
             if (ticket >= 0)
                 prefill_reads->release(ticket, stream);  // its bytes are free once these kernels have run
             else if (ticket != kResidentPass)
@@ -3496,16 +3528,18 @@ struct Model::Impl {
                     kernels::hc_combine(chunk.res, chunk.out, chunk.inject, E, cfg.hc, stream, n);
                 pending = false;
                 const int start = ple_rows_in(n, &L);
-                ple_block(L, n, start);
+                stage(gPle, [&] { ple_block(L, n, start); });
             }
-            hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, pending,
-                   il == 0 ? initial_columns : n);
+            stage(gMix, [&] {
+                hc_mix(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, &L.hc_attn_inject, pending,
+                       il == 0 ? initial_columns : n);
+            });
             if (L.recurrent)
-                deltanet(L, il, n);
+                stage(gGdn, [&] { deltanet(L, il, n); });
             else
-                attention(L, il, n);
-            hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, &L.hc_ffn_inject, true, n);
-            experts(L, il, n);
+                stage(gAttn, [&] { attention(L, il, n); });
+            stage(gMix, [&] { hc_mix(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, &L.hc_ffn_inject, true, n); });
+            stage(gMoe, [&] { experts(L, il, n); });
             pending = true;
         }
         ple_rows_in(n);  // (joined above when a layer is the PLE layer)
@@ -3527,17 +3561,19 @@ struct Model::Impl {
             return;
         }
         // The draft reads every residual. Only the last column feeds the output head.
-        if (fast_prefill) {
-            hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, pending, n);
-            ops = &chunk_last, b = chunk_last;
-        } else {
-            if (pending && n > 1)
-                kernels::hc_combine(chunk.res, chunk.out, chunk.inject, E, cfg.hc, stream, n - 1);
-            ops = &chunk_last, b = chunk_last;
-            hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, pending, 1);
-        }
-        matvec(weights->output, chunk_last.mixed, chunk_last.logits, true, 1);
-        kernels::argmax(chunk_last.logits, cfg.n_vocab, chunk_last.argmax_scratch, chunk_last.argmax, stream, 1);
+        stage(gHead, [&] {
+            if (fast_prefill) {
+                hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, pending, n);
+                ops = &chunk_last, b = chunk_last;
+            } else {
+                if (pending && n > 1)
+                    kernels::hc_combine(chunk.res, chunk.out, chunk.inject, E, cfg.hc, stream, n - 1);
+                ops = &chunk_last, b = chunk_last;
+                hc_mix(weights->head_hc_norm, weights->head_hc_down, weights->head_hc_up, nullptr, pending, 1);
+            }
+            matvec(weights->output, chunk_last.mixed, chunk_last.logits, true, 1);
+            kernels::argmax(chunk_last.logits, cfg.n_vocab, chunk_last.argmax_scratch, chunk_last.argmax, stream, 1);
+        });
         TORCH_CUDA_CHECK(cudaMemcpyAsync(s.argmax, chunk_last.argmax, sizeof(kernels::ArgmaxResult),
                                          cudaMemcpyDeviceToHost, stream));
         if (want_logits)
