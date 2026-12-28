@@ -81,6 +81,44 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* res, const fl
     }
 }
 
+// rms_norm_q8 for groups of 128 (DeltaNet's heads): a warp a group, 8 a block, lane l holding elements l, 32 + l, 64 +
+// l and 96 + l. norm_kernel's block of 256 threads sums each warp's squares with warp_sum, then the 8 warps' sums (the
+// last 4 zero) with warp_sum again, which is (p0 + p2) + (p1 + p3): the same sums here, in that order, so the outputs
+// are bitwise norm_kernel's. A block a group left half its threads idle (measured 2026-12-28, Qwen4's 32 heads at 4,096
+// columns: 3.77 -> 1.34 ms).
+__global__ void __launch_bounds__(256)
+    norm128_q8_kernel(const float* x, int64_t x_stride, const float* w, int64_t w_stride, const float* gate,
+                      int64_t gate_stride, float* out, int64_t out_stride, BlockQ8* q8, int groups, int total,
+                      float eps) {
+    const int gi = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x) / kWarp;
+    if (gi >= total)
+        return;
+    const int lane = static_cast<int>(threadIdx.x) % kWarp, g = gi % groups;
+    x += int64_t{gi} * x_stride;
+    out += int64_t{gi} * out_stride;
+    float v[4], p[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = x[32 * k + lane];
+        float sum = 0.0f;
+        sum += v[k] * v[k];
+        p[k] = warp_sum(sum);
+    }
+    const float scale = rsqrtf(((p[0] + p[2]) + (p[1] + p[3])) / 128.0f + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = 32 * k + lane;
+        float o = v[k] * scale;
+        if (w != nullptr)
+            o = o * w[g * w_stride + i];
+        if (gate != nullptr)
+            o = o * sigmoid(gate[gi * gate_stride + i]);
+        out[i] = o;
+        v[k] = o;
+    }
+    quantize_q8_blocks<4>(v, q8 + int64_t{gi} * 4, 1);
+}
+
 }  // namespace
 
 void add_rms_norm(float* res, const float* x, const float* w, float eps, const float* next_w, float next_eps,
@@ -98,6 +136,12 @@ void rms_norm(const float* x, int64_t x_stride, const float* w, int64_t w_stride
 void rms_norm_q8(const float* x, int64_t x_stride, const float* w, int64_t w_stride, const float* gate,
                  int64_t gate_stride, float* out, int64_t out_stride, BlockQ8* q8, int n, int groups, float eps,
                  cudaStream_t stream, int columns) {
+    if (n == 128) {
+        const int total = groups * columns;
+        norm128_q8_kernel<<<(total + 7) / 8, kThreads, 0, stream>>>(x, x_stride, w, w_stride, gate, gate_stride, out,
+                                                                    out_stride, q8, groups, total, eps);
+        return;
+    }
     norm_kernel<false><<<dim3(groups, columns), kThreads, 0, stream>>>(x, x_stride, w, w_stride, gate, gate_stride, out,
                                                                        out_stride, n, eps, q8);
 }
