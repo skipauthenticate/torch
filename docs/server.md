@@ -168,7 +168,8 @@ Requests:
   writes the start of the call itself, as if the model had: `<tool_call>` and `<function=`, then the name for a named
   function (and for `required` when the request has one tool; otherwise the model picks the name), and the model
   writes the rest. With thinking on the model reasons first: the server stops it at `</think>`, adds the call's start
-  and goes on, which reads the reasoning in again once, at prompt speed (penalties then count from the call's start).
+  and goes on in place: the engine keeps what it read of the reasoning and reads only `</think>` and the start (C API
+  ABI 9, `continues`), with the same tokens as reading it all in again (penalties then count from the call's start).
   Only the start is forced: the model could still name a function the request does not define or write a block that
   does not parse, and the answer then comes back as below. A `max_tokens` too small for the reasoning and the call's
   start ends the answer with `finish_reason` `length` and no call.
@@ -245,7 +246,7 @@ work as usual over the tokens that remain. The official client's `parse()` takes
   (at most 64 tokens, one at a time). So a model that would have answered in text answers in JSON, and one that would
   have called a tool calls it. With `tool_choice` `none` the answer is the JSON.
 - With thinking on the model reasons first, as without `response_format` (with drafts): the server stops it at
-  `</think>` and the JSON follows, which reads the reasoning in again once, at prompt speed, as for a forced call
+  `</think>` and the JSON follows in place, without reading the reasoning in again, as for a forced call
   (penalties then count from the JSON's start). A `max_tokens` too small for the reasoning ends the answer with
   `finish_reason` `length` and no content; a model that ends its turn without closing its reasoning gives no content
   either (`finish_reason` `stop`).

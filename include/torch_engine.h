@@ -7,8 +7,9 @@
  * from an earlier request. Without extra storage it can rewind its slot's previous stable prompt.
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. A request can restrict each generated token to the ones its caller allows (ABI 8), for answers that must
- * follow a grammar. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each
- * struct starts with its size. The library accepts the sizes from ABI 1 to 8.
+ * follow a grammar. A request can continue its slot's last one in place (ABI 9), for tokens the caller writes into the
+ * model's answer. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each
+ * struct starts with its size. The library accepts the sizes from ABI 1 to 9.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
  * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
@@ -29,7 +30,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 8
+#define TORCH_ENGINE_ABI_VERSION 9
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -123,6 +124,12 @@ typedef struct torch_engine_params {
     torch_engine_on_allowed allowed; /* ABI 8: called with the user pointer of torch_engine_generate (NULL: every
                                       * token allowed). Such a request generates one token at a time: speculative has
                                       * no effect. */
+    int32_t continues; /* ABI 9: nonzero when ids are a slot's last request (its prompt and the tokens it generated)
+                        * followed by more tokens, such as the start of a call the caller writes after the model's
+                        * reasoning: the request takes that slot and reads only the tokens after the ones the slot has
+                        * read, instead of reading its generated tokens in again. The tokens it generates are the same
+                        * either way. When no free slot holds that sequence any more (another request took it), the
+                        * request reads its prompt as it would without the flag. */
 } torch_engine_params;
 
 typedef struct torch_engine_stats {

@@ -247,7 +247,8 @@ class Worker(threading.Thread):
 
     def generate(self, job, on_tokens, on_progress):
         """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
-        or with thinking on after its </think>, in a second call that reads the reasoning in again with the start. A
+        or with thinking on after its </think>, in a second call that continues the first in place (the reasoning is
+        not read in again; the same tokens as reading it). A
         JSON answer (job.constraint) is the last call's, one token at a time from the tokens its grammar allows; the
         tokens it holds back (with tools, before a call) are not shown."""
         last, answer, allowed = job.params, on_tokens, None
@@ -286,17 +287,18 @@ class Worker(threading.Thread):
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call
             return status, stats, raised
         on_tokens(job.force)
-        status, after, raised = self.reply(job, job.ids + thought + job.force, last | {"max_tokens": left}, answer,
-                                           on_progress, allowed)
+        status, after, raised = self.reply(job, job.ids + thought + job.force,
+                                           last | {"max_tokens": left, "continues": True}, answer, on_progress, allowed)
         return status, _joined(stats, after, len(job.force)), raised
 
     def reply(self, job, ids, params, on_tokens, on_progress, allowed):
         """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
-        generated again from its beginning, as the JSON."""
+        generated again from its beginning, as the JSON; that call reads its prompt in again (the slot read past it)."""
         status, stats, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
         if status != E.OK or raised or job.gone or not (job.constraint and job.constraint.again()):
             return status, stats, raised
-        status, after, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        status, after, raised = self.engine.generate(ids, job.stable, params | {"continues": False}, on_tokens,
+                                                     on_progress, allowed)
         return status, _joined(stats, after), raised
 
 

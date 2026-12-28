@@ -76,6 +76,11 @@ struct Request {
     size_t stable = 0;
     std::vector<std::pair<size_t, PrefixKind>> checkpoints;
     bool rewind_only = false;
+    // The prompt continues this generator's sequence (its last prompt and generated tokens, then new ones): feed only
+    // the tokens after the ones the model has read, in place, rather than going back to the last prefill or a saved
+    // prefix. The model's state is then the one reading them in again gives, bit for bit. When the sequence does not
+    // continue that far, the request goes as without it.
+    bool extend = false;
     int cancel_after = 0;         // tests: Model::cancel() after this many generated windows (0: never)
     int cancel_prompt_after = 0;  // tests: Model::cancel() after this many prompt windows or chunks (0: never)
 };
