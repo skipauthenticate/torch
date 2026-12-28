@@ -451,6 +451,8 @@ class Basic(unittest.TestCase):
         answer(*reasoning, END_THINK, "\n\nThe answer is Paris, the capital of France since long ago.")
         plain = self.s.chat({"seed": 1})[1]["choices"][0]
         for body in ({"reasoning": {"max_tokens": len(reasoning) + 1}},  # a longer answer does not count
+                     {"reasoning": {"max_tokens": len(reasoning)}},  # </think> right after the limit: the model's own
+                     {"reasoning": {"max_tokens": len(reasoning)}, "torch": {"speculative": False}},  # in the next window
                      {"reasoning": {"max_tokens": 1}, "chat_template_kwargs": {"enable_thinking": False}}):
             before = STUB.torch_stub_requests()
             _, r = self.s.chat({"seed": 1} | body)
@@ -458,9 +460,10 @@ class Basic(unittest.TestCase):
             if "chat_template_kwargs" not in body:
                 self.assertEqual(r["choices"][0], plain)
         answer(*reasoning)  # the model ends its turn inside the reasoning: nothing is written after it
-        before = STUB.torch_stub_requests()
-        _, r = self.s.chat({"reasoning": {"max_tokens": len(reasoning) + 1}})
-        self.assertEqual((STUB.torch_stub_requests() - before, r["choices"][0]["message"]["content"]), (1, ""))
+        for limit in (len(reasoning), len(reasoning) + 1):
+            before = STUB.torch_stub_requests()
+            _, r = self.s.chat({"reasoning": {"max_tokens": limit}})
+            self.assertEqual((STUB.torch_stub_requests() - before, r["choices"][0]["message"]["content"]), (1, ""))
 
     def test_stop_string_across_windows(self):
         ids = answer("one two three STOP_HERE four five six")

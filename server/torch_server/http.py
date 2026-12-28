@@ -281,7 +281,8 @@ class Worker(threading.Thread):
             nonlocal cut
             if job.limit is not None and job.output.reasoning:
                 room = max(0, job.limit - job.output.reasoning_tokens)
-                if len(tokens) >= room and not {END_THINK, *job.params["stop_ids"]} & set(tokens[:room]):
+                # the token after the limit shows whether the model ends its reasoning there itself
+                if len(tokens) > room and not {END_THINK, *job.params["stop_ids"]} & set(tokens[: room + 1]):
                     tokens, cut = tokens[:room], True
             thought.extend(tokens)
             return on_tokens(tokens) or cut
