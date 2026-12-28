@@ -124,16 +124,17 @@ void reference(Type t, const std::vector<uint8_t>& m, int rows, int cols, const 
     }
 }
 
-void check_quantize() {
-    const std::vector<float> x = activations(2560, 1);
+// 2,560 values, and a chunk's 16,387 blocks (four a warp, the last warp's four partly past the end)
+void check_quantize(int n) {
+    const std::vector<float> x = activations(n, 1);
     const std::vector<BlockQ8> want = quantize(x);
     DeviceBuffer<float> dx(x);
     DeviceBuffer<BlockQ8> dq(want.size());
-    kernels::quantize_q8(dx.get(), 2560, dq.get(), nullptr);
+    kernels::quantize_q8(dx.get(), n, dq.get(), nullptr);
     const std::vector<BlockQ8> got = dq.download();
     const bool same = std::memcmp(got.data(), want.data(), got.size() * sizeof(BlockQ8)) == 0;
     CHECK(same);
-    std::printf("%-40s %s\n", "quantize_q8 bit for bit", same ? "ok" : "FAIL");
+    std::printf("%-40s %s\n", ("quantize_q8 bit for bit, " + std::to_string(n)).c_str(), same ? "ok" : "FAIL");
 }
 
 void check_format(Type t, int cols) {
@@ -868,7 +869,8 @@ void check_moe_down(Type routed, Type shared) {
 int main() {
     try {
         kernels::upload_iq_tables();
-        check_quantize();
+        check_quantize(2560);
+        check_quantize(16387 * 32);
         for (Type t : {Type::Q8_0, Type::Q2_0, Type::IQ4_NL, Type::IQ4_XS, Type::Q4_K, Type::Q5_K, Type::Q6_K,
                        Type::IQ1_M, Type::IQ2_XXS, Type::IQ2_XS, Type::IQ2_S, Type::IQ3_XXS, Type::IQ3_S}) {
             CHECK(kernels::gemv_q8_supports(t));

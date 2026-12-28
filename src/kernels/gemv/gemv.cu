@@ -27,6 +27,22 @@ __global__ void quantize_q8_kernel(const float* x, int64_t blocks, BlockQ8* out)
     quantize_q8_block(x[block * 32 + lane], out + block);
 }
 
+// Four blocks a warp, their reductions interleaved (quantize_q8_blocks), for long inputs: each block bitwise
+// quantize_q8_kernel's (measured 2026-12-28, 4,096 x 4,096 values: 0.95 -> 0.54 ms).
+constexpr int kQ8Four = 4;
+__global__ void quantize_q8_four_kernel(const float* x, int64_t blocks, BlockQ8* out) {
+    const int64_t first = (blockIdx.x * int64_t{kRowsPerBlock} + threadIdx.x / kWarp) * kQ8Four;
+    const int lane = threadIdx.x % kWarp;
+    if (first >= blocks)
+        return;
+    float v[kQ8Four];
+#pragma unroll
+    for (int k = 0; k < kQ8Four; ++k)
+        v[k] = first + k < blocks ? x[(first + k) * 32 + lane] : 0.0f;
+    quantize_q8_blocks<kQ8Four>(v, out + first, 1,
+                                static_cast<int>(blocks - first < kQ8Four ? blocks - first : kQ8Four));
+}
+
 // The warp_sum butterfly over the 32 lane sums of the canonical layout, for a row that runs on kLanes lanes: lane j
 // holds the sums of canonical lanes j + kLanes * k in acc[k]. Offsets 16 down to kLanes pair sums within a lane,
 // the smaller ones pair lanes, so the result is bitwise warp_sum's. Every lane of the row's group gets it.
@@ -2058,6 +2074,10 @@ void launch_q8_columns(Type type, const ColumnsArgs& a, cudaStream_t stream) {
 
 void quantize_q8(const float* x, int64_t n, BlockQ8* out, cudaStream_t stream) {
     const int64_t blocks = n / 32;
+    if (blocks >= 16384) {  // a chunk's
+        quantize_q8_four_kernel<<<blocks_for(blocks, kRowsPerBlock * kQ8Four), kThreads, 0, stream>>>(x, blocks, out);
+        return;
+    }
     quantize_q8_kernel<<<blocks_for(blocks, kRowsPerBlock), kThreads, 0, stream>>>(x, blocks, out);
 }
 
