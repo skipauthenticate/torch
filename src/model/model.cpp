@@ -2064,7 +2064,7 @@ struct Model::Impl {
     // a window's (each route bitwise the window kernels' product). Non-resident experts are read into the staging
     // buffers kGateSlots at a time: each pass runs gate, up and down for its experts (the first pass also for the
     // resident ones), waiting for the GPU before the next pass's reads reuse the buffers.
-    static constexpr int kSwigluColumns = 2048;  // chunks from which routed_experts fuses gate, up and h
+    static constexpr int kSwigluColumns = 768;  // chunks from which routed_experts fuses gate, up and h
     void routed_experts(const Layer& L, int il, int columns) {
         const int E = cfg.n_embd, K = cfg.n_expert_used, FF = cfg.n_ff_expert, NE = cfg.n_expert;
         const Buffers& c = *ops;
@@ -2148,8 +2148,8 @@ struct Model::Impl {
             TORCH_CUDA_CHECK(cudaEventRecord(table_copied[static_cast<size_t>(slot)], stream));
             const int active = ahead ? 0 : static_cast<int>(pass.size());
             // Short chunks run gate, up and h as three launches: the fused kernel decodes each row block once for
-            // all its slots, which pays only when the buckets are large (one layer, Orin: 1,024 columns 10.4 ms fused
-            // against 9.7, 4,096 columns 18.3 against 22.8).
+            // all its slots, which pays only when the buckets are large (one layer, Orin, 2026-12-28: 512 columns
+            // 7.45 ms fused against 7.33, 768 columns 8.10 against 8.28, 4,096 columns 16.8 against 22.8).
             stage(gGateUp, [&] {
                 if (L.gate_exps.type != L.up_exps.type || columns < kSwigluColumns ||
                     !kernels::expert_swiglu_columns(L.gate_exps.type, c.expert_table, c.expert_table + NE, bk, FF, E,
