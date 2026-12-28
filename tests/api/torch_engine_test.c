@@ -316,6 +316,11 @@ int main(int argc, const char** argv) {
         check(run(e, c1, m, stable1, &cont, &a, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1 &&
                   same(&a, &b),
               "  continuing a sequence the slot no longer holds reads it in again");
+        torch_engine_params abi8 = cont;
+        abi8.struct_size = offsetof(torch_engine_params, continues);
+        check(run(e, c1, m, stable1, &abi8, &a, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1 &&
+                  same(&a, &b),
+              "  ABI 8 params size: continues not read");
     }
     /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
      * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
