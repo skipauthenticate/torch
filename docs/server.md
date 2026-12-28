@@ -140,8 +140,11 @@ images, as the OpenAI chat API sends them:
   (the time to the first token), `decode_seconds`, `prompt_tokens_per_second`, `decode_tokens_per_second`,
   `tokens_per_window`, `resident_experts`, `total_experts`, and `expert_hits` and `expert_misses` (routed experts found
   resident or read from the SSD since the server started; a request's are the difference from the one before).
+- `timings`: numbers from `usage` and `torch` under the names proxies and dashboards already read: `cache_n` and
+  `prompt_n` (prompt tokens kept and read), `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms` and
+  `predicted_per_second`.
 - Streams: a first chunk with `delta: {"role": "assistant", "content": ""}`, deltas of `content` and
-  `reasoning_content`, a chunk with `finish_reason` and the `torch` field, one with `choices: []` and `usage` when
+  `reasoning_content`, a chunk with `finish_reason`, `torch` and `timings`, one with `choices: []` and `usage` when
   `include_usage` is set, then `data: [DONE]`. During the prompt the server sends a comment per prefill chunk
   (`: prefill 4096/131072`) so client and proxy read timeouts do not fire.
 - Errors are `{"error": {"message", "type", "param", "code"}}`, also as an event once a stream has started.
