@@ -434,13 +434,16 @@ class Basic(unittest.TestCase):
                 evs, _ = events(r)
                 deltas = [e["choices"][0] for e in evs[:-1] if e["choices"]]
                 message = {k: "".join(d["delta"].get(k, "") for d in deltas) for k in ("content", "reasoning_content")}
-                finish, usage = deltas[-1]["finish_reason"], evs[-2]["usage"]
+                finish, usage, torch = deltas[-1]["finish_reason"], evs[-2]["usage"], evs[-3]["torch"]
             else:
                 message, finish, usage = r["choices"][0]["message"], r["choices"][0]["finish_reason"], r["usage"]
+                torch = r["torch"]
             self.assertEqual((message["content"], finish), ("Paris.", "stop"))
             self.assertEqual(message["reasoning_content"].strip(), CHAT.decode(thought))
             self.assertEqual((usage["completion_tokens"], usage["completion_tokens_details"]["reasoning_tokens"]),
                              (len(ids), len(thought + end)))
+            # the speed counts the tokens of the answer, not those dropped at the cut
+            self.assertEqual(round(torch["decode_tokens_per_second"] * torch["decode_seconds"]), len(ids))
         # no room left for an answer: as when the reasoning takes max_tokens
         _, r = self.s.chat({"reasoning": {"max_tokens": 6}, "max_tokens": len(thought + end)})
         self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"]["content"],

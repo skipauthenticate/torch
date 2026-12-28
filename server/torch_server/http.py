@@ -294,6 +294,7 @@ class Worker(threading.Thread):
             return status, stats, raised  # failed, cancelled, the reasoning never ended, or no start to write
         if cut:
             force, left = job.end + force, left - len(job.end)
+            stats.generated_tokens = len(thought)  # without the rest of the cut window
         left -= len(thought)
         if left < 1:
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call or the answer
