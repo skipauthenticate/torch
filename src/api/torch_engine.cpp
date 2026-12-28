@@ -66,9 +66,9 @@ int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t to
         const bool fits = n + tokens <= context;
         const std::vector<int32_t>& seq = e.generators[i]->sequence();
         const int end = e.models[i]->prefill_end();
-        const auto reaches = [&](size_t n) {
-            return n > 0 && n <= seq.size() && n < prompt.size() &&
-                   std::equal(seq.begin(), seq.begin() + n, prompt.begin());
+        const auto reaches = [&](size_t k) {
+            return k > 0 && k <= seq.size() && k < prompt.size() &&
+                   std::equal(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(k), prompt.begin());
         };
         // a continuing request reaches as far as the slot has read (Request::extend), others to its last prefill
         const size_t fed = static_cast<size_t>(e.models[i]->position());
