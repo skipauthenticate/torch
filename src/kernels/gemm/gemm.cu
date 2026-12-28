@@ -791,6 +791,13 @@ constexpr int kShortAheadShared =
     kShortRows / 16 * kU * 640 + 2 * short_stage(kU) + kShortAheadRows * short_pitch<T, kU>();
 template <Type T>
 constexpr int kShortMax = T == Type::IQ4_NL || T == Type::Q2_0 ? 20 : 16;
+// kCollapse with 8 units (K = 256): each pass's residual (or xn) values of its 32 columns' 4 streams, and their norm
+// scales, come in with the pass's activations, two stages past the kernel's shared memory, instead of the collapse
+// loading them from L2 after the products (measured 2026-12-28, Qwen4's mixer up rows at 4,096 columns: 3.74 -> 2.65
+// ms, with one column range for the 64 row items)
+constexpr int kCollapseTile = 32 * kShortRows * 4 + 32 * 4 * 4;
+template <Type T, int kU, bool kCollapse>
+constexpr int kShortSharedAll = kShortShared<T, kU> + (kCollapse && kU == 8 ? 2 * kCollapseTile : 0);
 
 template <int L, int kN>
 __device__ __forceinline__ void short_fold(float (&node)[5][kN][4], float (&s)[kN][4]) {
@@ -827,6 +834,8 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
     uint8_t* const act = recs + kTiles * kShortUnits * 128;    // raw rows, then the passes' two stages
     // kCollapse: a pass's gates [32 columns][128 rows], past the two stages in the raw rows' memory
     float* const gate_tile = reinterpret_cast<float*>(act + 2 * kShortStage);
+    constexpr bool kXTiles = kCollapse && kU == 8;
+    uint8_t* const xtiles = reinterpret_cast<uint8_t*>(smem) + kShortShared<T, kU>;
     static_assert(!kCollapse || (2 * kShortStage + 32 * kShortRows * 4 <= kShortRows * kPitch && !kRouted));
     const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, g = lane / 4, t = lane % 4;
     // The warp's 16 rows, and its two 8-column n-tiles of a pass's four: 2 nfirst and 2 nfirst + 1 of a dense matrix;
@@ -954,12 +963,24 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
                            a.x.sum + int64_t{(f - nq - nd) / 4} * a.x.stride + col0 + 8 * ((f - nq - nd) % 4));
                 }
             }
+            if constexpr (kXTiles) {  // [column][stream][element] values, then [column][stream] scales
+                uint8_t* const xt = xtiles + (p % 2) * kCollapseTile;
+                const float* const src = a.xn ? a.xn : a.norm.res;
+                const int64_t n = a.n_embd;
+                for (int f = threadIdx.x; f < 32 * 4 * 8; f += kShortThreads) {
+                    const int64_t c = min(col0 + f / 32, last - 1);
+                    copy16(xt + 16 * f, src + (c * 4 + f / 8 % 4) * n + row0 / 4 + 4 * (f % 8));
+                }
+                if (!a.xn && threadIdx.x < 32)
+                    copy16(xt + 32 * kShortRows * 4 + 16 * threadIdx.x,
+                           a.norm.scales + int64_t{min(col0 + static_cast<int>(threadIdx.x), last - 1)} * 4);
+            }
             copy_commit();
         };
         // kCollapse: the epilogue's xn (or residual) values of pass p's columns into L2 a pass ahead, so the collapse
         // after the barrier reads them from L2 rather than DRAM (they are 4 x 128 B a column, read once)
         const auto prefetch = [&](int p) {
-            if constexpr (kCollapse) {
+            if constexpr (kCollapse && !kXTiles) {
                 const float* src = a.xn ? a.xn : a.norm.res;
                 for (int cc = warp; cc < 32 && first + 32 * p + cc < last; cc += kShortThreads / kWarp)
                     if (lane < 4)
@@ -1078,14 +1099,21 @@ __global__ void __launch_bounds__(kShortThreads, 1) gemm_short_kernel(GemmArgs a
                 run.template operator()<1>();
             if constexpr (kCollapse) {  // warp w collapses pass columns w and w + 16, lane l element row0 / 4 + l
                 __syncthreads();        // the pass's gates are in
+                const float* const xt = reinterpret_cast<const float*>(xtiles + (p % 2) * kCollapseTile);
                 for (int cc = warp; cc < 32 && col0 + cc < last; cc += kShortThreads / kWarp) {
                     const int64_t c = col0 + cc, n = a.n_embd, e = row0 / 4 + lane;
                     float acc = 0.0f;
                     for (int st = 0; st < 4; ++st) {
                         // xn as hc_combine_norm computes it: (res * scale) * w
-                        const float x = a.xn ? a.xn[c * 4 * n + st * n + e]
-                                             : a.norm.res[c * 4 * n + st * n + e] * a.norm.scales[c * 4 + st] *
-                                                   a.norm.w[st * n + e];
+                        float x;
+                        if constexpr (kXTiles)
+                            x = a.xn ? xt[(cc * 4 + st) * 32 + lane]
+                                     : xt[(cc * 4 + st) * 32 + lane] * xt[32 * kShortRows + cc * 4 + st] *
+                                           a.norm.w[st * n + e];
+                        else
+                            x = a.xn ? a.xn[c * 4 * n + st * n + e]
+                                     : a.norm.res[c * 4 * n + st * n + e] * a.norm.scales[c * 4 + st] *
+                                           a.norm.w[st * n + e];
                         acc += x * sigmoid(gate_tile[cc * kShortRows + 32 * st + lane]);
                     }
                     const float m = acc * (1.0f / static_cast<float>(4));
@@ -2963,21 +2991,31 @@ bool expert_swiglu_columns(Type type, const uint8_t* const* gate, const uint8_t*
 
 void gemm_q8_collapse(const uint8_t* w, int cols, const Q8Columns& x, const float* xn, const CollapseNorm& norm,
                       float* mixed, BlockQ8* q8, int n_embd, cudaStream_t stream) {
-    constexpr int kU = kShortMax<Type::Q8_0>;
-    static_assert(kU * 32 >= 512);
+    static_assert(kShortMax<Type::Q8_0> * 32 >= 512);
     if (!gemm_q8_collapse_supports(Type::Q8_0, cols, n_embd, 4) || x.units != cols / 32 || (!xn && !norm.scales))
         throw Error("gemm_q8_collapse takes the shapes gemm_q8_collapse_supports names; this is a bug in the engine.");
     GemmArgs a{w, 4 * n_embd, cols / 32, cols / 32 * 34, x, 512, nullptr, nullptr, {}, nullptr};
     a.xn = xn, a.norm = norm, a.mixed = mixed, a.q8 = q8, a.n_embd = n_embd;
     static int sms = 0;
-    if (sms == 0) {
-        TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<Type::Q8_0, kU, false, false, true>,
-                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kShortShared<Type::Q8_0, kU>));
+    if (sms == 0)
         TORCH_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    const auto launch = [&]<int kU>() {
+        static bool shared = false;
+        if (!shared) {
+            TORCH_CUDA_CHECK(cudaFuncSetAttribute(gemm_short_kernel<Type::Q8_0, kU, false, false, true>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kShortSharedAll<Type::Q8_0, kU, true>));
+            shared = true;
+        }
+        gemm_short_kernel<Type::Q8_0, kU, false, false, true>
+            <<<sms, kShortThreads, kShortSharedAll<Type::Q8_0, kU, true>, stream>>>(a);
+    };
+    if (cols == 256) {  // the 4 n_embd / 32 row items share one column range (64 items for n_embd 2048)
+        a.range = (x.columns + 63) / 64 * 64;
+        launch.template operator()<8>();
+    } else {
+        launch.template operator()<kShortMax<Type::Q8_0>>();
     }
-    gemm_short_kernel<Type::Q8_0, kU, false, false, true>
-        <<<sms, kShortThreads, kShortShared<Type::Q8_0, kU>, stream>>>(a);
 }
 
 void gemm_q8(Type type, const uint8_t* w, int rows, int cols, const Q8Columns& x, float* y, cudaStream_t stream) {
