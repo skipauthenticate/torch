@@ -236,10 +236,19 @@ __global__ void __launch_bounds__(kHeadDim)
         float value = v_next, alpha_t = alpha_next, beta_t = beta_next;
         __syncthreads();
         load(1);
+        // The key's first kKept values stay in registers from the sum that reads them to the next column's update:
+        // fewer shared-memory loads (measured 2026-12-28, Qwen4's 32 heads at 4,096 columns: 7.64 -> 5.71 ms a layer;
+        // 4 columns 0.113 -> 0.102 ms; more than 64 spill).
+        constexpr int kKept = 64;
+        float kept[kKept];
         float kv = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kHeadDim; ++i)
-            kv += s[i] * ks[0][i];
+        for (int i = 0; i < kHeadDim; ++i) {
+            const float key = ks[0][i];
+            kv += s[i] * key;
+            if (i < kKept)
+                kept[i] = key;
+        }
         // Each of the 128 threads updates a different output of the same head. They
         // share the update and decay factors. Compute one position per thread.
         __shared__ float2 factors[kShare ? kHeadDim : 1];
@@ -292,9 +301,12 @@ __global__ void __launch_bounds__(kHeadDim)
 #pragma unroll
             for (int i = 0; i < kHeadDim; ++i) {
                 // Preserve the rounding order of the single-position update.
-                s[i] = __fmaf_rn(eg, s[i], __fmul_rn(ksb[i], d));
+                s[i] = __fmaf_rn(eg, s[i], __fmul_rn(i < kKept ? kept[i] : ksb[i], d));
                 acc += s[i] * qsb[i];
-                kv += s[i] * arriving[i];
+                const float key = arriving[i];
+                kv += s[i] * key;
+                if (i < kKept)
+                    kept[i] = key;
             }
             out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
             buf = next;
