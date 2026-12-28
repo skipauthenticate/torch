@@ -3,6 +3,30 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-28
+
+### Added
+
+- Each answer carries `timings` (cached and read prompt tokens, prompt and generation time and speed), in the
+  response and in a stream's finish chunk ([server.md](docs/server.md)).
+- C API ABI 9: `torch_engine_params.continues`. A request whose ids are its slot's last request followed by written
+  tokens takes that slot and reads only the new tokens, instead of reading its generated tokens in again. When no free
+  slot holds the sequence, it reads them in again as before.
+- `TORCH_PREFILL_STAGES=1` prints GPU time per block, and `torch_bench_experts` times one layer's routed prompt
+  launches on synthetic weights.
+
+### Changed
+
+- Forced tool calls and JSON answers after thinking continue in place: the pause after `</think>` on Qwen4-35B-A3B
+  UD-Q6_K_XL went from 6.1 s to 0.04 s for 1K tokens of reasoning and from 49.2 s to 0.05 s for 8K, with the same
+  tokens.
+- Faster prompts on Qwen4-35B-A3B: the routed gate and up kernel (16 warps, staggered experts, from 768 columns),
+  DeltaNet's recurrence (keys kept in registers), gated norm (a warp a head) and convolution (a warp a head, sliding
+  columns), the activation quantize (four blocks a warp) and the mixer up rows (the residual loaded with the
+  activations). The README command's prompts run at 1,171 tok/s instead of 1,079 (+8.6%), and 1,203 instead of 1,106
+  with `--fast-prefill`; GSQ-RCO IQ3_XXS prompts at 1,052 instead of 989, and Qwen3.8-Flash-Next prompts are about
+  2.5% faster. The outputs are the same, bit for bit.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added

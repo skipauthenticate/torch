@@ -31,8 +31,8 @@ changes the speed, never the tokens.
 
 | File | Size | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **UD-Q6_K_XL** · Unsloth | 55.1 GB | 76.8 | 73.4 | 399.9 | 1,079 | 1,106 |
-| **GSQ-RCO IQ3_XXS** · ISTA-DASLab | 40.2 GB | 89.5 | 80.6 | 250.9 | 989 | 1,032 |
+| **UD-Q6_K_XL** · Unsloth | 55.1 GB | 76.8 | 73.7 | 408.9 | 1,171 | 1,203 |
+| **GSQ-RCO IQ3_XXS** · ISTA-DASLab | 40.2 GB | 90.1 | 80.2 | 254.1 | 1,052 | 1,101 |
 
 Install with `--quant Qwen4-UD-Q6_K_XL` or `--quant Qwen4-IQ3_XXS`. UD-Q6_K_XL is the closer of the two to the
 original model. Sizes include the draft layer and the vision encoder.
@@ -79,7 +79,7 @@ Qwen4-35B-A3B is the fastest of the three.
 
 <sub>Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context: decoding three kinds
 of 256-token greedy answer, then reading 4,096-token prompts, the median of three requests each. Code review and prose
-are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.0
+are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.1
 on the command line unless a model says otherwise.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
