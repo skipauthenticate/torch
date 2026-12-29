@@ -55,7 +55,7 @@ void fail(torch_engine* e, std::string message) {
 // its tokens up to there: Generator::generate), else the one least recently used; -1 when no free slot holds the
 // prompt. With slots of different contexts, those that also hold `tokens` more come first, and at equal reach the
 // smaller. Holds e->mutex.
-int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t tokens) {
+int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t tokens, bool continues) {
     int best = -1;
     size_t reach = 0;
     bool room = false;
@@ -66,11 +66,15 @@ int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t to
         const bool fits = n + tokens <= context;
         const std::vector<int32_t>& seq = e.generators[i]->sequence();
         const int end = e.models[i]->prefill_end();
-        const size_t at = end > 0 && static_cast<size_t>(end) <= seq.size() &&
-                                  static_cast<size_t>(end) < prompt.size() &&
-                                  std::equal(seq.begin(), seq.begin() + end, prompt.begin())
-                              ? static_cast<size_t>(end)
-                              : 0;
+        const auto reaches = [&](size_t k) {
+            return k > 0 && k <= seq.size() && k < prompt.size() &&
+                   std::equal(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(k), prompt.begin());
+        };
+        // a continuing request reaches as far as the slot has read (Request::extend), others to its last prefill
+        const size_t fed = static_cast<size_t>(e.models[i]->position());
+        const size_t at = continues && reaches(fed)                      ? fed
+                          : end > 0 && reaches(static_cast<size_t>(end)) ? static_cast<size_t>(end)
+                                                                         : 0;
         const size_t b = static_cast<size_t>(best);
         if (best < 0 || fits > room ||
             (fits == room &&
@@ -105,6 +109,7 @@ constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 
 constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
 constexpr size_t kAbi3Params = offsetof(torch_engine_params, images);
 constexpr size_t kAbi4Params = offsetof(torch_engine_params, allowed);
+constexpr size_t kAbi8Params = offsetof(torch_engine_params, continues);
 constexpr size_t kOldStats = offsetof(torch_engine_stats, restored_tier);
 bool stats_size(uint32_t size) {
     return size == sizeof(torch_engine_stats) || size == kOldStats;
@@ -230,7 +235,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     if (!e)
         return TORCH_ENGINE_INVALID;
     fail(e, "");
-    const bool abi8 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi9 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi8 = abi9 || (p && p->struct_size == kAbi8Params);
+    const bool continues = abi9 && p->continues != 0;
     const bool abi4 = abi8 || (p && p->struct_size == kAbi4Params);
     const bool extended = abi4 || (p && p->struct_size == kAbi3Params);
     if (!ids || n_ids < 1 || stable < 0 || stable > n_ids || !p || (!extended && p->struct_size != kOldParams) ||
@@ -295,7 +302,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             return TORCH_ENGINE_INVALID;
         }
         // a free slot that holds the prompt and, paged, its pages (idle slots give theirs up); else wait for a busy one
-        while ((slot = pick_slot(*e, prompt, p->max_tokens)) < 0 ||
+        while ((slot = pick_slot(*e, prompt, p->max_tokens, continues)) < 0 ||
                !take_rows(*e, static_cast<size_t>(slot), static_cast<int>(n_ids))) {
             if (std::all_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
                 return TORCH_ENGINE_BUSY;
@@ -345,6 +352,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         r.window = model::kMaxColumns;
         r.stable = static_cast<size_t>(stable);
         r.rewind_only = true;
+        r.extend = continues;
         if ((r.sample = p->sample != 0)) {
             r.sampling.temperature = p->temperature;
             r.sampling.top_k = p->top_k;
@@ -381,7 +389,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         torch_engine_stats s{};
         s.struct_size = sizeof(torch_engine_stats);
         s.prompt_tokens = n_ids;
-        s.cached_tokens = res.resume.rewound ? static_cast<int32_t>(res.resume.at) : 0;
+        s.cached_tokens = static_cast<int32_t>(res.resume.at);  // restored, rewound to or read in place
         s.generated_tokens =
             res.sequence.size() > r.prompt.size() ? static_cast<int32_t>(res.sequence.size() - r.prompt.size()) : 0;
         s.finish = res.cancelled ? TORCH_ENGINE_FINISH_CANCELLED

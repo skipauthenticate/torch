@@ -141,7 +141,12 @@ Result Generator::generate(const Request& r, const Observer& o) {
     // or starts again, never extends: generated ids rarely equal the history a template renders.
     Resume& resume = out.resume;
     resume.fed = static_cast<size_t>(m_.position());
-    if (prefix_) {
+    const bool in_place =
+        r.extend && resume.fed > 0 && resume.fed <= sequence.size() && resume.fed < prompt.size() &&
+        std::equal(sequence.begin(), sequence.begin() + static_cast<std::ptrdiff_t>(resume.fed), prompt.begin());
+    if (in_place) {
+        resume.at = resume.fed;  // the saved prefixes this slot holds are inside the stable prompt, before this
+    } else if (prefix_) {
         size_t block = 0;  // the end of the longest block it saves
         for (const auto& [at, kind] : boundaries)
             block = kind == PrefixKind::block ? std::max(block, at) : block;

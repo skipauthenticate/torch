@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -37,7 +37,7 @@ class Params(Structure):
                 ("has_seed", c_int32), ("seed", c_uint64), ("stop_ids", POINTER(c_int32)), ("n_stop_ids", c_int32),
                 ("checkpoints", POINTER(c_int32)), ("n_checkpoints", c_int32),
                 ("checkpoint_kinds", POINTER(ctypes.c_uint8)), ("images", POINTER(Image)), ("n_images", c_int32),
-                ("allowed", ON_ALLOWED)]
+                ("allowed", ON_ALLOWED), ("continues", c_int32)]
 
 
 class Stats(Structure):
@@ -147,6 +147,7 @@ class Engine:
         images = (Image * max(1, len(shown)))(*(Image(px, w, h, start) for px, (_, w, h, start) in zip(pixels, shown)))
         p.images, p.n_images = images, len(shown)
         p.allowed = ON_ALLOWED(allowed) if on_allowed else ON_ALLOWED()  # kept by p until the call returns
+        p.continues = int(params.get("continues", False))  # ids extend the slot's last request: read only the new ones
         s = Stats(ctypes.sizeof(Stats))
         array = (c_int32 * len(ids))(*ids)
         status = self._lib.torch_engine_generate(self._handle, array, len(ids), stable, ctypes.byref(p),

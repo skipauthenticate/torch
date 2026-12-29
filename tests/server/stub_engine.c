@@ -9,7 +9,9 @@
  * (default 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each
  * image's tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A
  * constrained request (ABI 8: params.allowed, whose unmasked token is the answer's next one) goes one token a window,
- * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). The
+ * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). A continuing
+ * request (ABI 9: params.continues) whose ids extend the last request's prompt and generated tokens counts what that
+ * one read as cached, the last generated token not included, as the engine reads only the rest. The
  * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
@@ -37,6 +39,7 @@ struct torch_engine {
     int32_t context, prefill, window, delay_ms;
     int32_t* sequence; /* the session: what was fed, and how much of it the next request may keep */
     int32_t n_sequence, stable, slots;
+    int32_t fed; /* ABI 9: the positions the last request read, its prompt and all but its last generated token */
     atomic_int cancels, busy; /* torch_engine_cancel() calls; requests running */
     char error[256];
     torch_engine_stats last;
@@ -57,7 +60,7 @@ static struct {
     int32_t checkpoints[MAX_IDS];
     uint8_t kinds[MAX_IDS];
     torch_engine_params params; /* its stop_ids point at the copy above: the caller's array is gone after the call */
-    int cancelled_by_progress, stopped_by_tokens, requests, refused;
+    int cancelled_by_progress, stopped_by_tokens, requests, refused, cached;
     int32_t images[64][4], n_images; /* width, height, start, a hash of the pixels */
 } last_request;
 
@@ -196,7 +199,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
-        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, allowed) &&
+        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, continues) &&
+         p->struct_size != offsetof(torch_engine_params, allowed) &&
          p->struct_size != offsetof(torch_engine_params, images) &&
          p->struct_size != offsetof(torch_engine_params, checkpoints)) ||
         p->max_tokens < 1 || (stats && !valid_stats(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
@@ -207,7 +211,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     const int marks = p->struct_size >= offsetof(torch_engine_params, images) ? p->n_checkpoints : 0;
     const int n_images = p->struct_size >= offsetof(torch_engine_params, allowed) ? p->n_images : 0;
-    const torch_engine_on_allowed allowed = p->struct_size == sizeof(*p) ? p->allowed : NULL;
+    const torch_engine_on_allowed allowed =
+        p->struct_size >= offsetof(torch_engine_params, continues) ? p->allowed : NULL;
+    const int continues = p->struct_size == sizeof(*p) && p->continues;
     /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
     int32_t* keyed = malloc(sizeof(int32_t) * (size_t)n_ids);
     memcpy(keyed, ids, sizeof(int32_t) * (size_t)n_ids);
@@ -277,8 +283,12 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     int32_t cached = 0;
     if (e->stable > 0 && n_ids >= e->stable && memcmp(ids, e->sequence, sizeof(int32_t) * (size_t)e->stable) == 0)
         cached = e->stable;
+    const int in_place =
+        continues && e->fed > 0 && n_ids > e->fed && memcmp(ids, e->sequence, sizeof(int32_t) * (size_t)e->fed) == 0;
+    if (in_place)
+        cached = e->fed;
     int tier = cached ? 1 : 0;
-    if (e->cache)
+    if (e->cache && !in_place)
         for (int i = 0; i < MAX_PREFIXES; ++i) {
             struct saved_prefix* entry = &e->prefixes[i];
             const int32_t n = entry->n;
@@ -305,6 +315,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     double prompt_s = (double)(clock() - t0) / CLOCKS_PER_SEC;
     int32_t* answer = malloc(sizeof(int32_t) * MAX_IDS);
+    int32_t* drawn = malloc(sizeof(int32_t) * MAX_IDS); /* the generated tokens, for a continuing request */
     const int32_t count = status == TORCH_ENGINE_OK ? read_answer(e->answer_path, answer, MAX_IDS) : 0;
     uint64_t seed = p->has_seed ? p->seed : (uint64_t)time(NULL) * 2654435761u;
     int32_t at = 0;
@@ -334,6 +345,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         }
         if (status != TORCH_ENGINE_OK)
             break;
+        for (int32_t k = 0; k < n && n_ids + generated + k < MAX_IDS; ++k)
+            drawn[generated + k] = out[k];
         generated += n, ++windows;
         if (on_tokens && on_tokens(user, out, n)) {
             stopped = 1;
@@ -358,6 +371,11 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     /* what the next request may keep: the stable prefix, when the whole prompt was fed */
     memcpy(e->sequence, ids, sizeof(int32_t) * (size_t)n_ids);
     e->stable = status == TORCH_ENGINE_OK ? stable : 0;
+    const int32_t kept = generated < MAX_IDS - n_ids ? generated : MAX_IDS - n_ids;
+    memcpy(e->sequence + n_ids, drawn, sizeof(int32_t) * (size_t)kept);
+    e->fed = status == TORCH_ENGINE_OK && kept > 0 ? n_ids + kept - 1 : 0;
+    last_request.cached = cached;
+    free(drawn);
     torch_engine_stats s;
     memset(&s, 0, sizeof s);
     s.struct_size = sizeof s;
@@ -437,6 +455,9 @@ TORCH_ENGINE_API int32_t torch_stub_last_ids(int32_t* out, int32_t cap) {
     const int32_t n = last_request.n < cap ? last_request.n : cap;
     memcpy(out, last_request.ids, sizeof(int32_t) * (size_t)n);
     return last_request.n;
+}
+TORCH_ENGINE_API int32_t torch_stub_last_cached(void) {
+    return last_request.cached;
 }
 TORCH_ENGINE_API int32_t torch_stub_last_stable(void) {
     return last_request.stable;

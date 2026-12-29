@@ -508,6 +508,13 @@ and the position, so drawing again after the mask uses the same one); with tools
 to tell a call from the JSON. Such a request runs one token a window: a draft or a copied passage would need the
 grammar's state after each drafted token. Requests without a mask run the same launches as before.
 
+A request can continue its slot's last one in place (C API ABI 9, `continues`): its ids are that request's prompt and
+generated tokens, then tokens its caller writes, such as `</think>` and the start of a forced call. The generator
+starts at the position the model has read (the last generated token was drawn but not read) instead of going back to
+the last prefill, so only the new tokens go in, as a window. The state is the one reading the tokens in again gives,
+bit for bit: a window's columns, a prefill chunk's and a cut window's kept columns all compute the same values.
+When no free slot holds the sequence any more, the request reads it in again.
+
 ### 14. Measured, not guessed
 
 Every kernel has a microbenchmark that reports achieved GB/s against the bytes it must move, and CI fails a kernel

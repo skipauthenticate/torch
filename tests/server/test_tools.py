@@ -318,6 +318,7 @@ class Forced(unittest.TestCase):
         prompt = last_ids()[: -len(start)]
         self.assertEqual(last_ids(), prompt + start)
         self.assertEqual(T.last_params().max_tokens, 100 - len(start))
+        self.assertEqual(T.last_params().continues, 0)  # one call: nothing to continue
         c = r["choices"][0]
         self.assertEqual((c["finish_reason"], c["message"]["content"]), ("tool_calls", None))
         self.assertEqual(calls_of(c), [("get_weather", {"city": "Paris"})])
@@ -348,6 +349,9 @@ class Forced(unittest.TestCase):
             ids = last_ids()  # the second call: the prompt, the reasoning with </think>, the call's start
             self.assertEqual(ids[-len(start) - len(reasoning) - 1:], reasoning + [END_THINK] + start)
             self.assertEqual(T.last_params().max_tokens, 200 - len(reasoning) - 1 - len(start))
+            # it continues the first call in place: the reasoning is not read in again (</think> and the start are)
+            self.assertEqual(T.last_params().continues, 1)
+            self.assertEqual(T.STUB.torch_stub_last_cached(), len(ids) - len(start) - 1)
             if stream:
                 evs, _ = events(r)
                 deltas = [e["choices"][0] for e in evs[:-1] if e["choices"]]

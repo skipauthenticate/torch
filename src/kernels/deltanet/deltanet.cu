@@ -116,6 +116,64 @@ __global__ void __launch_bounds__(kThreads)
         out_t[c] = conv_channel_window(state, x, w, channels, c, t);
 }
 
+// conv_silu_l2_window_kernel for a prefill chunk: kCols columns a block, each thread sliding over them (one tap read a
+// column instead of four), a warp a q or k head (lane l: channels l, 32 + l, 64 + l, 96 + l; 8 heads a block) and a
+// thread a value channel. The same expressions; the block of 256 threads' block_sum over a head's 128 channels is
+// (p0 + p2) + (p1 + p3) of its warps' warp_sums, taken here in that order: bitwise the window kernel. Its blocks left
+// half their threads idle (measured 2026-12-28, Qwen4 at 4,096 columns: 3.57 -> 1.68 ms a layer).
+template <int kCols>
+__global__ void __launch_bounds__(kThreads)
+    conv_cols_kernel(const float* state, const float* x, const float* w, float* out, int channels, int normed,
+                     float eps, int columns) {
+    const int t0 = static_cast<int>(blockIdx.y) * kCols, t1 = min(t0 + kCols, columns);
+    const int head_blocks = normed / kHeadDim / 8;
+    const auto tap = [&](int c, int u) {
+        return u < 0 ? state[(3 + u) * int64_t{channels} + c] : x[u * int64_t{channels} + c];
+    };
+    if (static_cast<int>(blockIdx.x) < head_blocks) {
+        const int lane = threadIdx.x % 32, head = blockIdx.x * 8 + threadIdx.x / 32;
+        float s0[4], s1[4], s2[4], wv[4][4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int c = head * kHeadDim + 32 * k + lane;
+            s0[k] = tap(c, t0 - 3), s1[k] = tap(c, t0 - 2), s2[k] = tap(c, t0 - 1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                wv[k][j] = w[4 * c + j];
+        }
+        for (int t = t0; t < t1; ++t) {
+            float v[4], p[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int c = head * kHeadDim + 32 * k + lane;
+                const float x3 = tap(c, t);
+                v[k] = silu(wv[k][0] * s0[k] + wv[k][1] * s1[k] + wv[k][2] * s2[k] + wv[k][3] * x3);
+                s0[k] = s1[k], s1[k] = s2[k], s2[k] = x3;
+                float sum = 0.0f;
+                sum += v[k] * v[k];
+                p[k] = warp_sum(sum);
+            }
+            const float n = static_cast<float>(kHeadDim);
+            const float scale = rsqrtf(((p[0] + p[2]) + (p[1] + p[3])) / n + eps / n);
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                out[t * int64_t{channels} + head * kHeadDim + 32 * k + lane] = (v[k] * scale) * (1.0f / sqrtf(n));
+        }
+        return;
+    }
+    const int c = normed + (blockIdx.x - head_blocks) * kThreads + threadIdx.x;
+    if (c >= channels)
+        return;
+    float s0 = tap(c, t0 - 3), s1 = tap(c, t0 - 2), s2 = tap(c, t0 - 1);
+    const float* wc = w + 4 * c;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    for (int t = t0; t < t1; ++t) {
+        const float x3 = tap(c, t);
+        out[t * int64_t{channels} + c] = silu(w0 * s0 + w1 * s1 + w2 * s2 + w3 * x3);
+        s0 = s1, s1 = s2, s2 = x3;
+    }
+}
+
 // New history = the last three of (old rows ++ the first `accepted` columns of x); one thread per channel reads its old
 // rows before writing, so it updates in place.
 __device__ __forceinline__ void commit_channel(float* state, const float* x, int channels, int accepted, int c) {
@@ -236,10 +294,19 @@ __global__ void __launch_bounds__(kHeadDim)
         float value = v_next, alpha_t = alpha_next, beta_t = beta_next;
         __syncthreads();
         load(1);
+        // The key's first kKept values stay in registers from the sum that reads them to the next column's update:
+        // fewer shared-memory loads (measured 2026-12-28, Qwen4's 32 heads at 4,096 columns: 7.64 -> 5.71 ms a layer;
+        // 4 columns 0.113 -> 0.102 ms; more than 64 spill).
+        constexpr int kKept = 64;
+        float kept[kKept];
         float kv = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kHeadDim; ++i)
-            kv += s[i] * ks[0][i];
+        for (int i = 0; i < kHeadDim; ++i) {
+            const float key = ks[0][i];
+            kv += s[i] * key;
+            if (i < kKept)
+                kept[i] = key;
+        }
         // Each of the 128 threads updates a different output of the same head. They
         // share the update and decay factors. Compute one position per thread.
         __shared__ float2 factors[kShare ? kHeadDim : 1];
@@ -292,9 +359,12 @@ __global__ void __launch_bounds__(kHeadDim)
 #pragma unroll
             for (int i = 0; i < kHeadDim; ++i) {
                 // Preserve the rounding order of the single-position update.
-                s[i] = __fmaf_rn(eg, s[i], __fmul_rn(ksb[i], d));
+                s[i] = __fmaf_rn(eg, s[i], __fmul_rn(i < kKept ? kept[i] : ksb[i], d));
                 acc += s[i] * qsb[i];
-                kv += s[i] * arriving[i];
+                const float key = arriving[i];
+                kv += s[i] * key;
+                if (i < kKept)
+                    kept[i] = key;
             }
             out[(t * int64_t{v_heads} + h) * kHeadDim + j] = acc * scale;
             buf = next;
@@ -356,6 +426,12 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, floa
 
 void conv_silu_l2_window(const float* state, const float* x, const float* w, float* out, int channels, int normed,
                          float eps, int columns, cudaStream_t stream) {
+    if (columns >= 64 && normed % (8 * kHeadDim) == 0) {  // a chunk
+        constexpr int kCols = 4;
+        const dim3 grid(normed / kHeadDim / 8 + blocks_for(channels - normed, kThreads), (columns + kCols - 1) / kCols);
+        conv_cols_kernel<kCols><<<grid, kThreads, 0, stream>>>(state, x, w, out, channels, normed, eps, columns);
+        return;
+    }
     const int blocks = normed / kHeadDim + blocks_for(channels - normed, kThreads);
     conv_silu_l2_window_kernel<<<dim3(blocks, columns), kThreads, 0, stream>>>(state, x, w, out, channels, normed, eps);
 }

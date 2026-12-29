@@ -5,7 +5,8 @@
  *     sessions: turn 2 rewinds to turn 1's stable length (cached_tokens), and its ids equal the same turn 2 on a fresh
  *     handle, greedy and seeded; cancel from another thread mid-prefill and mid-decode, then the same request equals an
  *     uncancelled run; constrained requests (ABI 8): an all-allowed mask gives the unconstrained one-token tokens,
- *     greedy and seeded, each the callback's unmasked token, and a mask of the even ids only even ones. PROMPT is a
+ *     greedy and seeded, each the callback's unmasked token, and a mask of the even ids only even ones; continuing
+ *     requests (ABI 9) equal reading their tokens in again. PROMPT is a
  *     chat prompt ending in the 7-token generation prompt (bench/workloads/).
  *   torch_engine_test MODEL DRAFT VOCAB PROMPT.tokens --bench SPEC PLACEMENT
  *     one request of 256 greedy tokens at the benchmark's settings (context 262,144, prefill 4,096, swaps 128): decode
@@ -292,6 +293,35 @@ int main(int argc, const char** argv) {
     abi7.speculative = 0, abi7.struct_size = offsetof(torch_engine_params, allowed);
     check(run(e, p1, n1, stable1, &abi7, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1) && mask_calls == 1,
           "ABI 7 params size: no mask read");
+    /* ABI 9: a request that continues the last one in place (its prompt, its tokens, then written ones) reads only
+     * the tokens after what the slot read, and generates what reading them in again gives, greedy and seeded. */
+    static const int32_t kWritten[3] = {198, 198, 760};
+    static int32_t c1[MAX_IDS];
+    for (int k = 0; k < 2; ++k) {
+        torch_engine_params first = k ? sampled1 : greedy, again = first, cont = first;
+        first.n_stop_ids = 0, again.n_stop_ids = 0, cont.n_stop_ids = 0;
+        cont.continues = 1;
+        check(run(e, p1, n1, stable1, &first, &a, &s, 0, 0) == TORCH_ENGINE_OK && a.count == GEN,
+              k ? "a request to continue, seeded" : "a request to continue, greedy");
+        memcpy(c1, p1, sizeof(int32_t) * (size_t)n1);
+        memcpy(c1 + n1, a.tokens, sizeof(int32_t) * (size_t)a.count);
+        memcpy(c1 + n1 + a.count, kWritten, sizeof kWritten);
+        const int32_t m = n1 + a.count + 3;
+        check(run(e, c1, m, stable1, &cont, &b, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens >= m - 4 &&
+                  s.cached_tokens <= m - 3,
+              "  continued in place: cached = the generated tokens read (not the written ones)");
+        check(run(e, c1, m, stable1, &again, &a, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1 &&
+                  same(&a, &b),
+              "  = the same ids read in again from the stable prompt");
+        check(run(e, c1, m, stable1, &cont, &a, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1 &&
+                  same(&a, &b),
+              "  continuing a sequence the slot no longer holds reads it in again");
+        torch_engine_params abi8 = cont;
+        abi8.struct_size = offsetof(torch_engine_params, continues);
+        check(run(e, c1, m, stable1, &abi8, &a, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1 &&
+                  same(&a, &b),
+              "  ABI 8 params size: continues not read");
+    }
     /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
      * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
      * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 24 copied tokens, then 63 still to
