@@ -3,6 +3,14 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Qwen4-35B-A3B answers keep `<think>`, `<tool_call>` and the other format tags where the server shows what the model
+  wrote: a malformed or cut-off call, a call with `tool_choice` `none` or without tools, a tag inside the reasoning,
+  in answers and streams alike. Its tokenizer marks those tags as special, and they came back as nothing.
+
 ## [0.9.1] - 2026-12-28
 
 ### Added

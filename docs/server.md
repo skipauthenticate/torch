@@ -40,8 +40,9 @@ PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
 Its calibration (`calibration/85a51187-Qwen4-UD-Q6_K_XL/`) is a draft vocabulary only: every expert stays resident, so
 there is no placement. Its chat template names the reasoning efforts low, high (its default) and xhigh: the server
 sends `minimal` and `low` as low, `medium` and `high` as high, `xhigh` as xhigh, and `none` turns thinking off. Its
-tokenizer marks `<think>`, `<tool_call>` and the other tags as special, so a malformed tool call that comes back as
-`content` comes back without its tags.
+tokenizer marks `<think>`, `<tool_call>` and the other tags as special; the server still writes them as text where
+an answer shows what the model wrote (a malformed or cut-off call in `content`, a tag inside the reasoning), as with
+Qwen3.8.
 
 **Muse Glimmer 1.5** ([docs/glimmer.md](glimmer.md)) always reasons: its chat template has no thinking switch, so
 thinking off (`reasoning_effort` `none`, `enable_thinking` false) renders its lowest effort, low ("Reasoning strength:

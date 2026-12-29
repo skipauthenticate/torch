@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "server"))
 from torch_server import engine as E  # noqa: E402
-from torch_server.chat import END_THINK, Chat, Output, common_prefix  # noqa: E402
+from torch_server.chat import END_THINK, TEXT_TAGS, Chat, Output, common_prefix  # noqa: E402
 from torch_server.http import EFFORT, Server  # noqa: E402
 
 LIBRARY = os.environ.get("TORCH_ENGINE_LIBRARY", "")
@@ -94,13 +94,13 @@ def look(url, text="What is in the picture?"):
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
                  prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
-                 kv_tokens=0):
+                 kv_tokens=0, chat=None):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
                                vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
                                kv_tokens=kv_tokens)
-        self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
+        self.server = Server(("127.0.0.1", 0), chat or CHAT, self.engine, "test-model", api_key, queue, max_tokens,
                              slots=self.engine.slots)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -580,10 +580,13 @@ class Basic(unittest.TestCase):
 
     def test_detokenizer_equals_library(self):
         goldens = json.loads((ROOT / "tests" / "fixtures" / "tokenizer_goldens.json").read_text(encoding="utf-8"))
+        added = CHAT.tokenizer.get_added_tokens_decoder()
+        control = {i for i, t in added.items() if t.special and t.content not in TEXT_TAGS}  # format tags stay text
         for g in goldens["texts"]:
             out = Output(CHAT, False, [])
             text = "".join(out.feed(t)["content"] for t in g["ids"]) + out.finish()["content"]
-            want = CHAT.tokenizer.decode(g["ids"], skip_special_tokens=True).lstrip("\n")
+            want = CHAT.tokenizer.decode([t for t in g["ids"] if t not in control], skip_special_tokens=False)
+            want = want.lstrip("\n")
             if any(t in (248068, 248069) for t in g["ids"]):  # think ids switch channels; compare the rest
                 continue
             self.assertEqual(text, want, g["text"][:40])

@@ -3,15 +3,18 @@ against the stub engine and the real exported tokenizer (run as test_server.py s
 import importlib.util
 import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import test_server as T
 from test_server import IM_END, ROOT, Running, answer, events, last_ids
 
 sys.path.insert(0, str(ROOT / "tests" / "tools"))
 import tokenizer_export_test as X  # noqa: E402
-from torch_server.chat import END_THINK, TOOL_CALL, Output, parse_call  # noqa: E402
+from torch_server.chat import END_THINK, TEXT_TAGS, TOOL_CALL, Chat, Output, parse_call  # noqa: E402
 
 TOOLS = X.TOOLS
 SCHEMAS = {t["function"]["name"]: t["function"]["parameters"] for t in TOOLS}
@@ -142,6 +145,80 @@ class Parser(unittest.TestCase):
     def test_without_tools_the_text_is_content(self):
         out, content, _ = run("x " + WEATHER, tools=None)
         self.assertEqual((out.calls, content), (None, "x " + WEATHER))
+
+
+class SpecialTags(unittest.TestCase):
+    """The test tokenizer with the format tags marked special, as Qwen4-35B-A3B's marks them: text shown as written
+    keeps its tags, in answers and in streams."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp())
+        data = json.loads((Path(T.TOKENIZER) / "tokenizer.json").read_text(encoding="utf-8"))
+        for t in data["added_tokens"]:
+            t["special"] = t["special"] or t["content"] in TEXT_TAGS
+        (cls.dir / "tokenizer.json").write_text(json.dumps(data), encoding="utf-8")
+        shutil.copy(Path(T.TOKENIZER) / "chat_template.jinja", cls.dir)
+        cls.chat = Chat(cls.dir)
+        cls.s = Running(chat=cls.chat)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+        shutil.rmtree(cls.dir)
+
+    def both(self, body):
+        """The message of an answer, after checking that the same request streamed gives the same text."""
+        status, whole = self.s.chat(body)
+        self.assertEqual(status, 200, whole)
+        _, text = self.s.chat(body | {"stream": True})
+        deltas = [e["choices"][0]["delta"] for e in events(text)[0] if e != "[DONE]" and e["choices"]]
+        m = whole["choices"][0]["message"]
+        streamed = {k: "".join(d.get(k) or "" for d in deltas) for k in ("content", "reasoning_content")}
+        # the answer's reasoning is trimmed; a stream has sent its last newline by then
+        self.assertEqual((streamed["content"], streamed["reasoning_content"].strip()),
+                         (m.get("content") or "", m.get("reasoning_content") or ""))
+        return whole["choices"][0]["finish_reason"], m
+
+    def test_the_tags_are_special(self):
+        tags = {t.content: t.special for t in self.chat.tokenizer.get_added_tokens_decoder().values()
+                if t.content in TEXT_TAGS}
+        self.assertEqual(tags, dict.fromkeys(TEXT_TAGS, True))
+        self.assertEqual(self.chat.decode([TOOL_CALL, END_THINK, IM_END]), "<tool_call></think>")
+
+    def test_malformed_block(self):
+        answer("<tool_call>\nnot a call\n</tool_call>")
+        finish, m = self.both({"tools": TOOLS, "reasoning_effort": "none"})
+        self.assertEqual((finish, m["content"]), ("stop", "<tool_call>\nnot a call\n</tool_call>"))
+
+    def test_cut_off_call(self):
+        answer("Checking. " + WEATHER)
+        n = len(T.CHAT.encode("Checking. " + WEATHER[:60]))
+        finish, m = self.both({"tools": TOOLS, "reasoning_effort": "none", "max_tokens": n})
+        self.assertEqual((finish, m["content"]), ("length", "Checking. " + WEATHER[:60]))
+
+    def test_tool_choice_none(self):
+        answer(WEATHER)
+        finish, m = self.both({"tools": TOOLS, "reasoning_effort": "none", "tool_choice": "none"})
+        self.assertEqual((finish, m["content"]), ("stop", WEATHER))
+
+    def test_without_tools(self):
+        answer("x " + WEATHER)
+        finish, m = self.both({"reasoning_effort": "none"})
+        self.assertEqual((finish, m["content"]), ("stop", "x " + WEATHER))
+
+    def test_a_tag_in_the_reasoning(self):
+        answer("I need the weather tool. <tool_call> is how I call it.\n", END_THINK, "\n\nSunny.")
+        finish, m = self.both({})
+        self.assertEqual((finish, m["reasoning_content"], m["content"]),
+                         ("stop", "I need the weather tool. <tool_call> is how I call it.", "Sunny."))
+
+    def test_calls_and_reasoning_as_before(self):
+        answer("Checking the weather.", END_THINK, "\n\n" + WEATHER)
+        finish, m = self.both({"tools": TOOLS})
+        self.assertEqual((finish, m["reasoning_content"], m.get("content")),
+                         ("tool_calls", "Checking the weather.", None))
+        self.assertEqual(calls_of({"message": m}), [("get_weather", {"city": "Paris", "days": 2})])
 
 
 class Server(unittest.TestCase):
