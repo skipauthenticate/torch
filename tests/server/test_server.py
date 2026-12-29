@@ -52,6 +52,14 @@ def answer(*parts):
     return ids + [IM_END]
 
 
+def generation_prompt(thinking):
+    """The ids the template adds after a conversation for the model's turn (Qwen4-35B-A3B's <think>,
+    Qwen3.8-Flash-Next's <think> and a newline), with thinking on or off."""
+    def render(add):
+        return CHAT.render([{"role": "user", "content": "x"}], thinking, None, add)
+    return CHAT.encode(render(True)[len(render(False)):])
+
+
 def last_ids():
     out = (ctypes.c_int32 * 300000)()
     return list(out[: STUB.torch_stub_last_ids(out, 300000)])
@@ -368,7 +376,9 @@ class Basic(unittest.TestCase):
         # reasoning_effort "none" is thinking off: the prompt ends with the empty think block
         answer("ok")
         self.s.chat({"reasoning_effort": "none", "temperature": 0})
-        self.assertEqual(last_ids()[-7:], CHAT.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        tail = generation_prompt(False)
+        self.assertEqual(last_ids()[-len(tail):], tail)
+        self.assertIn(END_THINK, tail)  # the empty think block
         self.assertEqual(last_params().sample, 0)
 
     def test_stream_equals_complete(self):
@@ -396,7 +406,8 @@ class Basic(unittest.TestCase):
         m = r["choices"][0]["message"]
         self.assertEqual((m["reasoning_content"], m["content"]), ("Let me think about it.", "The answer is Paris."))
         self.assertEqual(r["usage"]["completion_tokens_details"]["reasoning_tokens"], len(reasoning) + 1)
-        self.assertTrue(CHAT.decode(last_ids()).endswith("assistant\n<think>\n"))  # the model writes the rest
+        tail = generation_prompt(True)  # the model writes the rest
+        self.assertEqual((last_ids()[-len(tail):], END_THINK in tail), (tail, False))
 
     def test_reasoning_object(self):
         # reasoning {enabled, effort}: another spelling of reasoning_effort, which wins when both are given

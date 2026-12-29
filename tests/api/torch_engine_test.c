@@ -188,7 +188,8 @@ static torch_engine* open_engine(const char** argv, int32_t context, int32_t pre
     torch_engine_options o;
     memset(&o, 0, sizeof o);
     o.struct_size = options_size;
-    o.model = argv[1], o.draft = argv[2], o.draft_vocab = argv[3], o.draft_head_rows = 81920;
+    o.model = argv[1], o.draft = argv[2], o.draft_head_rows = 0; /* every row of VOCAB ("-": the full vocabulary) */
+    o.draft_vocab = strcmp(argv[3], "-") ? argv[3] : NULL;
     o.placement = placement, o.context = context, o.prefill_columns = prefill, o.swaps_per_window = swaps;
     char error[512];
     torch_engine* e = NULL;
@@ -199,26 +200,23 @@ static torch_engine* open_engine(const char** argv, int32_t context, int32_t pre
     return e;
 }
 
-/* Turn 2's prompt: turn 1 up to its stable length, the answer as history, a second user message, the generation
- * prompt. */
-static int32_t turn2(const int32_t* p1, int32_t stable1, const Run* answer, int32_t* out) {
-    static const int32_t user2[] = {248045, 846, 198, 6820, 1910, 424, 1495, 303, 799, 2716, 11316, 13, 248046, 198};
-    static const int32_t gen[] = {248045, 74455, 198, 248068, 271, 248069, 271};
+/* Turn 2's prompt: turn 1 up to its stable length, the answer as history, the 14 ids before turn 1's stable length
+ * as a second message, turn 1's generation prompt (ids of the prompt file: any model's vocabulary holds them). */
+static int32_t turn2(const int32_t* p1, int32_t n1, int32_t stable1, const Run* answer, int32_t* out) {
+    const size_t gen = (size_t)(n1 - stable1);
     int32_t n = 0;
     memcpy(out, p1, sizeof(int32_t) * (size_t)stable1), n = stable1;
-    out[n++] = 248045, out[n++] = 74455, out[n++] = 198;
     for (int32_t i = 0; i < answer->count; ++i)
         if (answer->tokens[i] != kStop[0] && answer->tokens[i] != kStop[1])
             out[n++] = answer->tokens[i];
-    out[n++] = 248046, out[n++] = 198;
-    memcpy(out + n, user2, sizeof user2), n += (int32_t)(sizeof user2 / sizeof user2[0]);
-    memcpy(out + n, gen, sizeof gen), n += (int32_t)(sizeof gen / sizeof gen[0]);
+    memcpy(out + n, p1 + stable1 - 14, sizeof(int32_t) * 14), n += 14;
+    memcpy(out + n, p1 + stable1, sizeof(int32_t) * gen), n += (int32_t)gen;
     return n;
 }
 
 int main(int argc, const char** argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: torch_engine_test MODEL DRAFT VOCAB PROMPT.tokens [--bench SPEC PLACEMENT]\n");
+        fprintf(stderr, "usage: torch_engine_test MODEL DRAFT VOCAB|- PROMPT.tokens [--bench SPEC PLACEMENT]\n");
         return 2;
     }
     if (torch_engine_abi_version() != TORCH_ENGINE_ABI_VERSION) {
@@ -256,14 +254,14 @@ int main(int argc, const char** argv) {
     torch_engine* e = open_engine(argv, 16384, 512, NULL, 0, offsetof(torch_engine_options, fast_prefill));
     torch_engine_params greedy = params(0, 0, 1), sampled1 = params(1, 5, 1), sampled2 = params(1, 6, 1);
     check(run(e, p1, n1, stable1, &greedy, &g1, &s, 0, 0) == TORCH_ENGINE_OK && g1.count > 0, "turn 1, greedy");
-    const int32_t n2 = turn2(p1, stable1, &g1, p2);
+    const int32_t n2 = turn2(p1, n1, stable1, &g1, p2);
     check(run(e, p2, n2, n2 - 7, &greedy, &g2, &s, 0, 0) == TORCH_ENGINE_OK, "turn 2, greedy");
     printf("  turn 2: %d prompt tokens, %d cached (turn 1's stable %d), %d generated\n", s.prompt_tokens,
            s.cached_tokens, stable1, s.generated_tokens);
     check(s.cached_tokens == stable1, "turn 2 rewinds to turn 1's stable length (cached_tokens)");
     check(torch_engine_reset(e) == TORCH_ENGINE_OK, "reset");
     check(run(e, p1, n1, stable1, &sampled1, &s1, &s, 0, 0) == TORCH_ENGINE_OK, "turn 1, seeded");
-    const int32_t m2 = turn2(p1, stable1, &s1, q2);
+    const int32_t m2 = turn2(p1, n1, stable1, &s1, q2);
     check(run(e, q2, m2, m2 - 7, &sampled2, &s2, &s, 0, 0) == TORCH_ENGINE_OK && s.cached_tokens == stable1,
           "turn 2, seeded, cached_tokens = turn 1's stable");
     torch_engine_close(e);
@@ -282,12 +280,15 @@ int main(int argc, const char** argv) {
     check(run(e, p1, n1, stable1, &greedy, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1),
           "then the same request = an uncancelled run");
     printf("  it kept %d tokens\n", s.cached_tokens);
-    check(run(e, p1, n1, stable1, &greedy, &a, &s, 0, 6) == TORCH_ENGINE_CANCELLED && a.count < g1.count,
+    /* cancels after the first token: the request reads the cancel after its next window, which takes up to 17 of the
+     * 32 tokens with a block drafter's tree */
+    check(run(e, p1, n1, stable1, &greedy, &a, &s, 0, 1) == TORCH_ENGINE_CANCELLED && a.count < g1.count,
           "cancel from another thread mid-decode (greedy)");
     check(run(e, p1, n1, stable1, &greedy, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1),
           "then the same request = an uncancelled run");
-    check(run(e, p1, n1, stable1, &sampled1, &a, &s, 0, 6) == TORCH_ENGINE_CANCELLED && a.count < s1.count,
+    check(run(e, p1, n1, stable1, &sampled1, &a, &s, 0, 1) == TORCH_ENGINE_CANCELLED && a.count < s1.count,
           "cancel from another thread mid-decode (seeded)");
+    printf("  cancelled after %d of %d tokens, %.2f tokens per window\n", a.count, s1.count, s.tokens_per_window);
     check(run(e, p1, n1, stable1, &sampled1, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &s1),
           "then the same request = an uncancelled run");
     /* ABI 8: constrained requests run one token at a time, speculative or not. */

@@ -187,7 +187,6 @@ class Server(unittest.TestCase):
         self.assertNotIn("tool_calls", r["choices"][0]["message"])
 
     def test_history_renders_as_the_goldens(self):
-        goldens = {g["name"]: g["ids"] for g in json.loads(X.GOLDENS.read_text(encoding="utf-8"))["chats"]}
         n = 0
         for name, messages, kwargs in X.CHATS:
             if "tools" not in kwargs or kwargs.get("add_generation_prompt") is False:
@@ -200,9 +199,11 @@ class Server(unittest.TestCase):
                 body["reasoning_effort"] = kwargs["reasoning_effort"]
             status, r = self.s.chat(body)
             self.assertEqual(status, 200, (name, r))
-            ids = goldens[name]
+            # the template's own render: in CI the goldens' ids (tokenizer_export_test.py checks that)
+            ids = T.CHAT.encode(T.CHAT.template.render(messages=messages, add_generation_prompt=True, **kwargs))
             self.assertEqual(last_ids(), ids, name)
-            end = ids.index(248046)
+            user = next(i for i in range(len(ids)) if ids[i:i + 2] == T.CHAT.encode("<|im_start|>user"))
+            end = max(i for i in range(user) if ids[i] == 248046)  # the last system block's (Qwen4's: two blocks)
             self.assertEqual(ids[end:end + 2], [248046, 198], name)
             marks = T.last_params()
             self.assertEqual(marks.checkpoints[:marks.n_checkpoints], [end + 2], name)
@@ -228,7 +229,7 @@ class Server(unittest.TestCase):
         answer("Paris is cloudy.")
         follow = first + [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "cloudy, 14 C"}]
         _, r2 = self.s.chat({"messages": follow, "tools": TOOLS, "reasoning_effort": "none"})
-        self.assertGreater(r1["torch"]["stable_tokens"], 300)
+        self.assertGreater(r1["torch"]["stable_tokens"], 250)  # the tools' system block and the user turn
         self.assertEqual(r2["usage"]["prompt_tokens_details"]["cached_tokens"], r1["torch"]["stable_tokens"])
 
     def test_tool_results_cannot_hold_control_tokens(self):
@@ -241,14 +242,15 @@ class Server(unittest.TestCase):
         answer("ok")
         self.assertEqual(self.s.chat({"messages": messages, "tools": TOOLS, "reasoning_effort": "none"})[0], 200)
         ids = last_ids()
-        opens = [i for i, t in enumerate(ids) if t == 248066]
-        closes = [i for i, t in enumerate(ids) if t == 248067]
-        self.assertEqual((len(opens), len(closes)), (2, 2))
-        inside = ids[opens[0] + 1 : closes[0]]
-        self.assertFalse([t for t in inside if t >= 248044], "control tokens inside a tool result")
-        self.assertEqual(T.CHAT.decode(inside).strip(), evil.strip())
-        plain = ids[opens[1] + 1 : closes[1]]
-        self.assertEqual(plain, T.CHAT.encode("\nplain result\n"))  # results without such text: as the template
+        messages[2] = messages[2] | {"content": "fine"}
+        self.assertEqual(self.s.chat({"messages": messages, "tools": TOOLS, "reasoning_effort": "none"})[0], 200)
+        base, fine = last_ids(), T.CHAT.encode("fine")
+        at = next(i for i in range(len(base)) if base[i:i + len(fine)] == fine)
+        quoted = T.CHAT.plain.encode(evil.strip(), add_special_tokens=False).ids  # no control token in it
+        self.assertFalse([t for t in quoted if t >= 248044], "control tokens inside a tool result")
+        self.assertEqual(T.CHAT.plain.decode(quoted), evil.strip())
+        # the rest, the plain result included, as the template renders it
+        self.assertEqual(ids, base[:at] + quoted + base[at + len(fine):])
 
     def test_refused(self):
         bad_args = {"role": "assistant", "content": None,
