@@ -2602,16 +2602,16 @@ struct Model::Impl {
 
     // Model::logprobs and keep_logits: read the last window's logits (or the kept row) on the GPU, into mapped memory.
     std::span<const kernels::LogprobResult> logprobs(Slot& s, int first, int n, std::span<const int32_t> tokens,
-                                                     int top, bool kept) {
+                                                     int top, bool from_kept) {
         if (n < 1 || n > kMaxColumns || tokens.size() != static_cast<size_t>(n) ||
-            (kept ? !s.kept_row || first != 0 || n != 1
-                  : s.last_logits == nullptr || first < 0 || first + n > s.window))
+            (from_kept ? !s.kept_row || first != 0 || n != 1
+                       : s.last_logits == nullptr || first < 0 || first + n > s.window))
             throw Error("Take log-probabilities of columns of the last window, before accept().");
-        if (!kept && output_index && s.last_logits == cols[0].logits)
+        if (!from_kept && output_index && s.last_logits == cols[0].logits)
             throw Error("Log-probabilities need every logit; this model holds the greedy output index.");
         lp_room(s);
         std::copy(tokens.begin(), tokens.end(), reinterpret_cast<int32_t*>(s.lp + s.lp_capacity));
-        enqueue_logprobs(s, kept ? s.kept_row : s.last_logits + int64_t{first} * cfg.n_vocab, n, top, 0);
+        enqueue_logprobs(s, from_kept ? s.kept_row : s.last_logits + int64_t{first} * cfg.n_vocab, n, top, 0);
         TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
         TORCH_CUDA_CHECK(cudaGetLastError());
         return {s.lp, static_cast<size_t>(n)};
