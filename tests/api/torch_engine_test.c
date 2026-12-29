@@ -6,8 +6,9 @@
  *     handle, greedy and seeded; cancel from another thread mid-prefill and mid-decode, then the same request equals an
  *     uncancelled run; constrained requests (ABI 8): an all-allowed mask gives the unconstrained one-token tokens,
  *     greedy and seeded, each the callback's unmasked token, and a mask of the even ids only even ones; continuing
- *     requests (ABI 9) equal reading their tokens in again. PROMPT is a
- *     chat prompt ending in the 7-token generation prompt (bench/workloads/).
+ *     requests (ABI 9) equal reading their tokens in again; log-probabilities (ABI 10) leave the ids as they are, and
+ *     a continued request's written tokens get the ones reading them in again gives. PROMPT is a chat prompt ending in
+ *     the 7-token generation prompt (bench/workloads/).
  *   torch_engine_test MODEL DRAFT VOCAB PROMPT.tokens --bench SPEC PLACEMENT
  *     one request of 256 greedy tokens at the benchmark's settings (context 262,144, prefill 4,096, swaps 128): decode
  * tok/s and resident experts, for A/B runs against torch run. */
@@ -107,6 +108,34 @@ static int on_allowed(void* user, uint32_t* allowed, int32_t words, int32_t unma
     ++mask_calls;
     memset(allowed, mask_mode == MASK_ALL ? 0xff : 0x55, sizeof(uint32_t) * (size_t)words);
     return mask_mode == MASK_STOP;
+}
+
+/* Log-probabilities (ABI 10): the entries a request reported, by sequence index from lp_base, and whether they came
+ * in order without gaps. */
+#define TOP 5
+static int32_t lp_base, lp_count, lp_order;
+static torch_engine_logprob lp_got[4096][1 + TOP];
+static void on_logprobs(void* user, int32_t index, const torch_engine_logprob* entries, int32_t n) {
+    (void)user;
+    lp_order &= index == lp_base + lp_count;
+    for (int32_t i = 0; i < n && lp_count < 4096; ++i, ++lp_count)
+        memcpy(lp_got[lp_count], entries + i * (1 + TOP), sizeof lp_got[0]);
+}
+static void lp_reset(int32_t base) {
+    lp_base = base, lp_count = 0, lp_order = 1;
+}
+/* The first entries hold the tokens ids[0 .. n): each a log-probability, its top ones in order, the token's own the
+ * first of them when greedy. */
+static int lp_valid(const int32_t* ids, int32_t n, int greedy) {
+    int ok = lp_order && lp_count >= n;
+    for (int32_t i = 0; i < n && ok; ++i) {
+        const torch_engine_logprob* x = lp_got[i];
+        ok &= x[0].token == ids[i] && x[0].logprob <= 0.0f && x[1].logprob >= x[0].logprob;
+        ok &= !greedy || (x[1].token == x[0].token && x[1].logprob == x[0].logprob);
+        for (int j = 2; j <= TOP; ++j)
+            ok &= x[j].logprob <= x[j - 1].logprob && (x[j].logprob < x[j - 1].logprob || x[j].token > x[j - 1].token);
+    }
+    return ok;
 }
 
 static torch_engine_params params(int sample, uint64_t seed, int speculative) {
@@ -322,6 +351,60 @@ int main(int argc, const char** argv) {
                   same(&a, &b),
               "  ABI 8 params size: continues not read");
     }
+    /* ABI 10: log-probabilities leave the ids as they are, greedy and seeded, speculative; a continued request's
+     * written tokens get the log-probabilities reading them in again gives, also when the last request stopped at a
+     * stop id its window had read past (the slot then kept that row). */
+    static torch_engine_logprob lp_first[4096][1 + TOP];
+    int kept_rows = 0, in_place = 0;
+    for (int k = 0; k < 2; ++k) {
+        torch_engine_params lp = k ? sampled1 : greedy;
+        lp.on_logprobs = on_logprobs, lp.top_logprobs = TOP;
+        lp_reset(n1);
+        check(run(e, p1, n1, stable1, &lp, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, k ? &s1 : &g1) &&
+                  lp_count == a.count && lp_valid(a.tokens, a.count, !k),
+              k ? "log-probabilities, seeded: the same ids, an entry each"
+                : "log-probabilities, greedy: the same ids, "
+                  "an entry each");
+        torch_engine_params abi9 = lp;
+        abi9.struct_size = offsetof(torch_engine_params, on_logprobs);
+        lp_reset(n1);
+        check(
+            run(e, p1, n1, stable1, &abi9, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, k ? &s1 : &g1) && lp_count == 0,
+            "  ABI 9 params size: none reported");
+        for (int j = 0; j < 12; ++j) { /* stop at the j-th token: windows end there or read past it */
+            const int32_t stop = (k ? s1 : g1).tokens[j];
+            torch_engine_params first = lp, cont = lp, again = lp;
+            first.stop_ids = cont.stop_ids = again.stop_ids = &stop, first.n_stop_ids = 1;
+            cont.n_stop_ids = again.n_stop_ids = 0;
+            cont.continues = 1;
+            if (run(e, p1, n1, stable1, &first, &a, &s, 0, 0) != TORCH_ENGINE_OK || a.count < 1)
+                continue;
+            memcpy(c1, p1, sizeof(int32_t) * (size_t)n1);
+            memcpy(c1 + n1, a.tokens, sizeof(int32_t) * (size_t)a.count);
+            memcpy(c1 + n1 + a.count, kWritten, sizeof kWritten);
+            const int32_t m = n1 + a.count + 3;
+            cont.logprobs_from = again.logprobs_from = m - 3;
+            lp_reset(m - 3);
+            /* in place, or read again when the stop's window read two or more tokens past it */
+            const int ok = run(e, c1, m, stable1, &cont, &b, &s, 0, 0) == TORCH_ENGINE_OK &&
+                           (s.cached_tokens >= m - 4 || s.cached_tokens == stable1);
+            kept_rows += s.cached_tokens == m - 3, in_place += s.cached_tokens == m - 4;
+            memcpy(lp_first, lp_got, sizeof lp_got[0] * (size_t)lp_count);
+            const int32_t counted = lp_count;
+            lp_reset(m - 3);
+            check(ok && run(e, c1, m, stable1, &again, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &b) &&
+                      counted == 3 + b.count && lp_count == counted && lp_valid(kWritten, 3, 0) &&
+                      memcmp(lp_first, lp_got, sizeof lp_got[0] * (size_t)counted) == 0,
+                  "  continued: the written tokens' and the answer's entries = reading them in again");
+        }
+    }
+    printf("  of 24 continued requests: %d in place, %d in place at a row the slot kept\n", in_place, kept_rows);
+    torch_engine_params bad = greedy;
+    bad.on_logprobs = on_logprobs, bad.top_logprobs = TORCH_ENGINE_MAX_TOP_LOGPROBS + 1;
+    check(run(e, p1, n1, stable1, &bad, &a, &s, 0, 0) == TORCH_ENGINE_INVALID, "top_logprobs past the limit: INVALID");
+    bad.top_logprobs = 0, bad.logprobs_from = stable1;
+    check(run(e, p1, n1, stable1, &bad, &a, &s, 0, 0) == TORCH_ENGINE_INVALID,
+          "log-probabilities of stable prompt tokens: INVALID");
     /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
      * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
      * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 24 copied tokens, then 63 still to

@@ -8,8 +8,9 @@
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. A request can restrict each generated token to the ones its caller allows (ABI 8), for answers that must
  * follow a grammar. A request can continue its slot's last one in place (ABI 9), for tokens the caller writes into the
- * model's answer. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each
- * struct starts with its size. The library accepts the sizes from ABI 1 to 9.
+ * model's answer, and report its tokens' log-probabilities (ABI 10). Calls return a status. torch_engine_error()
+ * describes the calling thread's last failure. Each struct starts with its size. The library accepts the sizes from ABI
+ * 1 to 10.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
  * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
@@ -30,7 +31,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 9
+#define TORCH_ENGINE_ABI_VERSION 10
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -100,6 +101,21 @@ typedef struct torch_engine_image {
  * mask: the argmax, or for a sampled request the draw over every logit with the random number the masked draw uses. */
 typedef int (*torch_engine_on_allowed)(void* user, uint32_t* allowed, int32_t words, int32_t unmasked);
 
+/* ABI 10: a token and its log-probability: the natural log of its probability under the model, the F32 log-softmax of
+ * the raw logits over the vocabulary's used ids, before temperature, penalties, top_k, top_p, min_p and a constrained
+ * request's mask. */
+typedef struct torch_engine_logprob {
+    int32_t token;
+    float logprob;
+} torch_engine_logprob;
+#define TORCH_ENGINE_MAX_TOP_LOGPROBS 20
+
+/* ABI 10: the entries of n tokens, those at index, index + 1, ... of the request's sequence (ids, then the generated
+ * tokens): for each, the token and its log-probability, then the top_logprobs most likely tokens and theirs (the most
+ * likely first, the lower id at ties). The prompt's tokens from logprobs_from come in one call, before the first
+ * generated token's; each generated token's come just before on_tokens gets it. */
+typedef void (*torch_engine_on_logprobs)(void* user, int32_t index, const torch_engine_logprob* entries, int32_t n);
+
 typedef struct torch_engine_params {
     uint32_t struct_size; /* sizeof(torch_engine_params) */
     int32_t max_tokens;   /* tokens to generate, at least 1 */
@@ -130,6 +146,13 @@ typedef struct torch_engine_params {
                         * read, instead of reading its generated tokens in again. The tokens it generates are the same
                         * either way. When no free slot holds that sequence any more (another request took it), the
                         * request reads its prompt as it would without the flag. */
+    torch_engine_on_logprobs on_logprobs; /* ABI 10: reports the tokens' log-probabilities, called with the user
+                                           * pointer of torch_engine_generate (NULL: none). The tokens are the same
+                                           * either way. */
+    int32_t top_logprobs;  /* 0 to TORCH_ENGINE_MAX_TOP_LOGPROBS: the most likely tokens reported with each token */
+    int32_t logprobs_from; /* the index in ids of the first prompt token reported, after the stable length, such as
+                            * the tokens a caller writes into the model's answer (the next turn's prompt then holds
+                            * them); 0 or n_ids: the generated tokens only. */
 } torch_engine_params;
 
 typedef struct torch_engine_stats {

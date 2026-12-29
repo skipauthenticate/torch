@@ -1,8 +1,10 @@
 // Parity of the GPU argmax with a scalar scan: random logits, ties (the lowest index must win), the largest value at
 // the first and the last index, and a NaN that must never win. And argmax_prob against a double softmax, and disallow:
-// a mask's clear bits become -infinity, its set bits keep their logits' bits.
+// a mask's clear bits become -infinity, its set bits keep their logits' bits. And logprobs against a double
+// log-softmax: the token's, and the top k in order (ties to the lower index) over the first n of longer columns.
 #include "kernels/sampling/argmax.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -65,6 +67,40 @@ void check_disallow(const std::vector<float>& x, int every) {
     CHECK(out.download()[0].index == want(want_x));
 }
 
+// logprobs over `columns` columns of `stride` floats, the first n of each, with tokens and the top k.
+void check_logprobs(const std::vector<float>& x, int n, int stride, int columns, int k) {
+    std::vector<int32_t> tokens(static_cast<size_t>(columns));
+    for (int c = 0; c < columns; ++c)
+        tokens[static_cast<size_t>(c)] = c == 1 ? -1 : (c * 7919) % n;
+    DeviceBuffer<float> dx(x);
+    DeviceBuffer<int32_t> dt(tokens);
+    DeviceBuffer<kernels::LogprobResult> out(static_cast<size_t>(columns));
+    kernels::logprobs(dx.get(), n, stride, columns, dt.get(), k, out.get(), nullptr);
+    const std::vector<kernels::LogprobResult> got = out.download();
+    for (int c = 0; c < columns; ++c) {
+        const float* col = x.data() + static_cast<size_t>(c) * static_cast<size_t>(stride);
+        double peak = -INFINITY, sum = 0;
+        for (int i = 0; i < n; ++i)
+            peak = std::max(peak, static_cast<double>(col[i]));
+        for (int i = 0; i < n; ++i)
+            sum += std::exp(col[i] - peak);
+        const double lse = peak + std::log(sum);
+        const kernels::LogprobResult& g = got[static_cast<size_t>(c)];
+        CHECK(std::fabs(g.lse - lse) < 1e-4);
+        const int32_t t = tokens[static_cast<size_t>(c)];
+        CHECK(t < 0 ? std::isnan(g.token) : std::fabs(g.token - (col[t] - lse)) < 1e-4);
+        std::vector<int> order(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i)
+            order[static_cast<size_t>(i)] = i;
+        std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                          [&](int a, int b) { return col[a] > col[b] || (col[a] == col[b] && a < b); });
+        for (int j = 0; j < k; ++j) {
+            CHECK(g.top[j].index == order[static_cast<size_t>(j)]);
+            CHECK(std::fabs(g.top[j].value - (col[order[static_cast<size_t>(j)]] - lse)) < 1e-4);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -90,7 +126,12 @@ int main() {
         check_disallow(test::random_floats(n, -20, 20, 5), 1);      // all allowed: the logits keep every bit
         check_disallow(test::random_floats(n, -20, 20, 6), 97);     // a few allowed: the best of them
         check_disallow(test::random_floats(n - 4, -20, 20, 7), 3);  // a vocabulary that is not a multiple of 32
-        std::printf("argmax: random, ties, ends and NaN, argmax_prob and disallow %s\n",
+        std::vector<float> columns = test::random_floats(3 * static_cast<size_t>(n), -20, 20, 8);
+        columns[17] = columns[90000] = columns[n - 1] = 25.0f;  // ties in the top: the lower index first
+        check_logprobs(columns, n, n, 3, kernels::kMaxLogprobTop);
+        check_logprobs(columns, n - 64, n, 2, 1);  // the used vocabulary of longer columns
+        check_logprobs(test::random_floats(40960, -5, 5, 9), 40960, 40960, 1, 0);
+        std::printf("argmax: random, ties, ends and NaN, argmax_prob, disallow and logprobs %s\n",
                     test::failures == 0 ? "ok" : "FAIL");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "argmax_test: %s\n", e.what());

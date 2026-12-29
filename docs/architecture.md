@@ -515,6 +515,20 @@ the last prefill, so only the new tokens go in, as a window. The state is the on
 bit for bit: a window's columns, a prefill chunk's and a cut window's kept columns all compute the same values.
 When no free slot holds the sequence any more, the request reads it in again.
 
+A request can report log-probabilities (C API ABI 10, `on_logprobs`): each generated token's and, from
+`logprobs_from`, each prompt token's (the tokens a caller wrote into the answer), with up to 20 of the most likely
+tokens. `kernels::logprobs` runs one block per column over the raw logits a window or a checked chunk (a copied
+passage, a block drafter's tree) left on the GPU (its max, a fixed-order sum of exponentials, each thread's best 20 of
+its stripe merged in shared memory) and writes about 170 bytes a column to mapped memory: nothing else leaves the GPU.
+It only reads the logits, before the sampler, the mask or `accept()`; a checked chunk takes its kept path's columns
+before it rolls back the rest (`Model::set_logprobs`), and a constrained request sets the column's logits aside first
+(`keep_logits`), since the mask writes minus infinity into them. So the windows and the tokens are the ones the
+request gets without log-probabilities. A prompt token's log-probability needs the logits of the position
+before it, so `logprobs_from` must be after the stable prompt (its positions go in windows), and a request that would
+restore a later prefill end reads its prompt again. A continued request (ABI 9) whose first written token comes
+right after a stop id that the last window had already read gets that token's row from the slot: the request that
+stopped set the window's next column aside. Requests without `on_logprobs` run the same launches as before.
+
 ### 14. Measured, not guessed
 
 Every kernel has a microbenchmark that reports achieved GB/s against the bytes it must move, and CI fails a kernel

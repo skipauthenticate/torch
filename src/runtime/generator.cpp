@@ -10,6 +10,7 @@
 
 #include "core/error.h"
 #include "core/sha256.h"
+#include "kernels/sampling/argmax.h"
 #include "model/block_draft.h"
 #include "model/vision.h"
 #include "model/window_policy.h"
@@ -141,9 +142,17 @@ Result Generator::generate(const Request& r, const Observer& o) {
     // or starts again, never extends: generated ids rarely equal the history a template renders.
     Resume& resume = out.resume;
     resume.fed = static_cast<size_t>(m_.position());
+    // Log-probabilities of prompt tokens from lp_from on need the logits before each: windows from lp_from - 1 on, or
+    // the row the last request kept for lp_from (it ended at a stop id a window had fed).
+    const size_t lp_from = r.logprobs ? std::min(r.logprobs_from, prompt.size()) : prompt.size();
+    if (lp_from < prompt.size() && lp_from <= prefilled)
+        throw Error("Log-probabilities of prompt tokens start after the stable prompt.");
+    const bool kept_row = kept_for_ == resume.fed;
+    kept_for_.reset();
     const bool in_place =
         r.extend && resume.fed > 0 && resume.fed <= sequence.size() && resume.fed < prompt.size() &&
-        std::equal(sequence.begin(), sequence.begin() + static_cast<std::ptrdiff_t>(resume.fed), prompt.begin());
+        std::equal(sequence.begin(), sequence.begin() + static_cast<std::ptrdiff_t>(resume.fed), prompt.begin()) &&
+        (lp_from > resume.fed || (lp_from == resume.fed && kept_row));
     if (in_place) {
         resume.at = resume.fed;  // the saved prefixes this slot holds are inside the stable prompt, before this
     } else if (prefix_) {
@@ -168,6 +177,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
             out.prefix.tier = PrefixTier::arena;
             out.prefix.restore_seconds = ms_since(start) / 1000.0;
         }
+    }
+    if (lp_from < prompt.size() && resume.at >= lp_from && !in_place) {  // a later prefill end: read it all again
+        m_.reset();
+        resume.at = 0, resume.rewound = false, resume.reset = true;
     }
     if (o.on_start)
         o.on_start(resume);
@@ -199,17 +212,42 @@ Result Generator::generate(const Request& r, const Observer& o) {
     // Each verification also predicts the token after the accepted drafts. The prompt already predicts
     // token one, so at most max_tokens - 2 draft positions can help the first window.
     const int first_depth = r.spec > 0 ? std::min(r.draft_depth, std::max(0, r.max_tokens - 2)) : r.draft_depth;
+    // Request::logprobs: the entries of the prompt's tokens from lp_from, and of generated tokens from index lp_at on
+    // (one window's), each 1 + top_logprobs of them; a generated token's go out just before on_tokens gets it.
+    const size_t lp_size = 1 + static_cast<size_t>(std::clamp(r.top_logprobs, 0, kernels::kMaxLogprobTop));
+    m_.set_logprobs(r.logprobs ? static_cast<int>(lp_size) - 1 : -1);  // checked chunks take them too
+    std::vector<Logprob> prompt_lp, lp;
+    size_t lp_at = 0;
+    const auto add_lp = [&](std::vector<Logprob>& to, std::span<const kernels::LogprobResult> got,
+                            std::span<const int32_t> tokens) {
+        for (size_t c = 0; c < got.size(); ++c) {
+            to.push_back({tokens[c], got[c].token});
+            for (size_t k = 1; k < lp_size; ++k)
+                to.push_back({got[c].top[k - 1].index, got[c].top[k - 1].value});
+        }
+    };
+    const auto send_lp = [&](std::span<const int32_t> tokens) {
+        const size_t index = static_cast<size_t>(tokens.data() - sequence.data());
+        if (r.logprobs && o.on_logprobs && index >= lp_at && (index - lp_at + tokens.size()) * lp_size <= lp.size())
+            o.on_logprobs(index, std::span(lp).subspan((index - lp_at) * lp_size, tokens.size() * lp_size));
+    };
     // How many of the new tokens count when generation must stop after them (a stop id, which counts, or the caller's
     // on_tokens returning false); 0 to go on.
     const auto stops = [&](std::span<const int32_t> tokens) {
         for (size_t k = 0; k < tokens.size(); ++k)
             if (std::find(r.stop_ids.begin(), r.stop_ids.end(), tokens[k]) != r.stop_ids.end()) {
+                send_lp(tokens.first(k + 1));
                 if (o.on_tokens)
                     o.on_tokens(tokens.first(k + 1));
                 return k + 1;
             }
+        send_lp(tokens);
         return o.on_tokens && !o.on_tokens(tokens) ? tokens.size() : size_t{0};
     };
+    if (in_place && lp_from == resume.at) {  // the kept row is the logits before lp_from
+        const int32_t token = prompt[lp_from];
+        add_lp(prompt_lp, m_.logprobs(0, 1, std::span(&token, 1), r.top_logprobs, true), std::span(&token, 1));
+    }
     int prompt_steps = 0;
     // The prompt's positions [0, prefilled) go as prefill chunks, the last one ending exactly there, and the rest as
     // windows: with a caller's stable length, the end of the last prefill is where the next turn rewinds to.
@@ -288,6 +326,16 @@ Result Generator::generate(const Request& r, const Observer& o) {
         progress();
         if (o.on_window)
             o.on_window(i, kept, width, chunked, ms);
+        if (!chunked && i + kept >= lp_from && i + 1 < prompt.size()) {  // column t: the logits before token i + t + 1
+            const size_t first = std::max(i + 1, lp_from), end = std::min(i + kept + 1, prompt.size());
+            if (first < end) {
+                const auto tokens = std::span(prompt).subspan(first, end - first);
+                add_lp(prompt_lp,
+                       m_.logprobs(static_cast<int>(first - i - 1), static_cast<int>(tokens.size()), tokens,
+                                   r.top_logprobs),
+                       tokens);
+            }
+        }
         int32_t next = -1;
         for (size_t t = chunked ? kept - 1 : 0; t < kept; ++t)  // a chunk has its last position's results
             if (i + t + 1 == sequence.size()) {                 // greedy: the GPU's argmax, ties to the lowest id
@@ -295,17 +343,26 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 // a constrained request draws from the tokens the caller allows, who sees the token it would draw
                 // without them (a sampled draw is a function of the position: drawing twice changes nothing); that
                 // counts in the decode time
+                bool masked = false;
                 if (o.on_allowed && sequence.size() < total) {
                     const auto mask_start = Clock::now();
                     const int32_t unmasked = r.sample ? m_.sample(params, column, 1)[0] : m_.argmax(column);
-                    if (o.on_allowed(m_.allowed(), unmasked))
+                    if (o.on_allowed(m_.allowed(), unmasked)) {
+                        if ((masked = r.logprobs))
+                            m_.keep_logits(column);  // the model's own logits, before the mask
                         m_.constrain(column);
-                    else
+                    } else {
                         total = sequence.size(), out.stopped = true;
+                    }
                     if (i >= prompt.size())
                         out.decode_ms += ms_since(mask_start);
                 }
                 next = r.sample ? m_.sample(params, column, 1)[0] : m_.argmax(column);
+                if (r.logprobs && sequence.size() < total) {
+                    lp.clear(), lp_at = sequence.size();
+                    add_lp(lp, m_.logprobs(masked ? 0 : column, 1, std::span(&next, 1), r.top_logprobs, masked),
+                           std::span(&next, 1));
+                }
             }
         // The prompt's last prefill chunk: the chunk buffer's lend (Model::lend_chunk) reads its experts from the SSD
         // while the draft's KV-only passes over the chunk run, and is joined before anything else uses the model.
@@ -384,6 +441,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
             throw Error(m_.error());
         i += kept;
         if (i == prompt.size()) {  // the prompt is in (once): the caller counts the generation's misses from here
+            if (!prompt_lp.empty() && o.on_logprobs)
+                o.on_logprobs(lp_from, prompt_lp);
             if (sequence.size() < total)
                 m_.lend_chunk();  // its reads count in the prompt's time
             out.prompt_s = ms_since(prompt_start) / 1000.0;
@@ -555,6 +614,25 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 while (n <= use && win[static_cast<size_t>(n)] == a[static_cast<size_t>(n - 1)] &&
                        a[static_cast<size_t>(n - 1)] != static_cast<int32_t>(m_.config().eos_token))
                     ++n;
+            }
+            if (r.logprobs) {  // the kept columns' tokens: a window's before accept(), a chunk's as it kept them
+                const size_t before = sequence.size(),
+                             counted = std::min<size_t>(static_cast<size_t>(n), total - before);
+                lp.clear(), lp_at = before;
+                const auto tokens = std::span(a).first(counted);
+                add_lp(lp,
+                       wide ? m_.chunk_logprobs().first(std::min(counted, m_.chunk_logprobs().size()))
+                            : m_.logprobs(0, static_cast<int>(counted), tokens, r.top_logprobs),
+                       tokens);
+                // a stop id before the window's last kept token: the window feeds it, and its last kept column holds
+                // the logits a request continuing in place there needs (a chunk set them aside)
+                const auto stop =
+                    std::find_first_of(tokens.begin(), tokens.end(), r.stop_ids.begin(), r.stop_ids.end());
+                if (stop != tokens.end() && stop - tokens.begin() == n - 2) {
+                    if (!wide)
+                        m_.keep_logits(n - 1);
+                    kept_for_ = before + static_cast<size_t>(n - 1);
+                }
             }
             for (int j = 0; j < std::min({use, n, limit}); ++j)  // draft j verified with every earlier one accepted
                 ++out.depth_tried[static_cast<size_t>(j)], out.depth_accepted[static_cast<size_t>(j)] += j < n - 1;

@@ -81,8 +81,20 @@ struct Request {
     // prefix. The model's state is then the one reading them in again gives, bit for bit. When the sequence does not
     // continue that far, the request goes as without it.
     bool extend = false;
+    // Log-probabilities (Model::logprobs, Observer::on_logprobs): each generated token's, and each prompt token's from
+    // index logprobs_from on (after the stable length; the prompt's size: none), with the top_logprobs most likely
+    // tokens (at most kernels::kMaxLogprobTop): a window's columns', or a checked chunk's kept columns'.
+    bool logprobs = false;
+    int top_logprobs = 0;
+    size_t logprobs_from = SIZE_MAX;
     int cancel_after = 0;         // tests: Model::cancel() after this many generated windows (0: never)
     int cancel_prompt_after = 0;  // tests: Model::cancel() after this many prompt windows or chunks (0: never)
+};
+
+// A token and its log-probability (Observer::on_logprobs); the layout of include/torch_engine.h's torch_engine_logprob.
+struct Logprob {
+    int32_t token;
+    float logprob;
 };
 
 // Where a request started: the first position it fed, the model's position before it, and whether it went back to
@@ -139,6 +151,10 @@ struct Observer {
     // the tokens it may be (Model::allowed), given the token it would draw without them; false stops the request
     // there. Needs Request::spec 0: one token a window.
     std::function<bool(std::span<uint32_t>, int32_t unmasked)> on_allowed;
+    // Request::logprobs: the entries of the tokens at sequence() indices index, index + 1, ...: for each, the token and
+    // its log-probability, then the top_logprobs most likely tokens and theirs. The prompt's at once, before the first
+    // generated token's; each generated token's just before on_tokens gets it.
+    std::function<void(size_t index, std::span<const Logprob> entries)> on_logprobs;
 };
 
 class Generator {
@@ -170,6 +186,9 @@ private:
     std::vector<int32_t> sequence_;
     std::unique_ptr<PrefixCache> prefix_;
     std::optional<model::WindowPolicy> policy_;  // the last request's, for Request::carry_policy
+    // Request::logprobs: the sequence index of the token whose row Model::keep_logits set aside at the end of the last
+    // request (a stop id that a window fed past), for a request that continues it in place there.
+    std::optional<size_t> kept_for_;
 };
 
 }  // namespace torch::runtime

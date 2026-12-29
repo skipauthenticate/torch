@@ -94,14 +94,15 @@ There is no `/v1/completions`.
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
 | `torch.token_ids` (extension) | true: the answer's token ids in `torch.token_ids` |
 | `response_format` | `text` (the default), `json_object` or `json_schema`: see [JSON answers](#json-answers) |
+| `logprobs`, `top_logprobs` | `logprobs: true` gives each answer token's log-probability; `top_logprobs` 0 to 20 (default 0) adds that many of the most likely tokens at each place, and needs `logprobs: true`. See [Answers](#answers) |
 
 The defaults are the model file's recommended sampling (temperature 1.0, top_k 20, top_p 0.95). Thinking is on unless
 a request turns it off, as in the model's template. Penalties count only the tokens this request has generated.
 
 Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
 `logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
-`tool_choice` that names none of the request's tools, `n` above 1, `logprobs`, `top_logprobs`, a
-non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
+`tool_choice` that names none of the request's tools, `n` above 1, `top_logprobs` outside 0 to 20 or without
+`logprobs: true`, a non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
 
 ## Images
@@ -153,6 +154,19 @@ images, as the OpenAI chat API sends them:
   `reasoning_content`, a chunk with `finish_reason`, `torch` and `timings`, one with `choices: []` and `usage` when
   `include_usage` is set, then `data: [DONE]`. During the prompt the server sends a comment per prefill chunk
   (`: prefill 4096/131072`) so client and proxy read timeouts do not fire.
+- `logprobs: true`: `choices[].logprobs` is `{"content": [...], "refusal": null}` (otherwise null), one entry per
+  completion token in order, the same tokens `usage.completion_tokens` counts: `token` (its text; a special token's
+  name), `logprob`, `bytes` (its UTF-8 bytes; a token can hold part of a character) and `top_logprobs` (that many
+  entries of the most likely tokens there, the most likely first, without `top_logprobs` of their own). Reasoning
+  tokens have entries too, in the same list, as servers that split `reasoning_content` from the token stream report
+  them; tokens the server writes into the answer (`</think>` at `reasoning.max_tokens`, a forced call's start, the gap
+  before a JSON answer after thinking) have the model's log-probabilities of them. A stream's chunks carry the entries
+  of the tokens since the last chunk, in `choices[].logprobs` beside each delta; tokens without text of their own
+  (tags, a call before it is complete) go with the next chunk that is sent. The values are the model's own
+  distribution: the F32 log-softmax of the raw logits over the vocabulary, before temperature, penalties, `top_k`,
+  `top_p`, `min_p` and a JSON answer's grammar, at each token's own place (a speculative window's verified columns),
+  so a sampled token's entry is not the probability it was drawn with. -9999 stands for minus infinity. The tokens
+  are the same with and without `logprobs`.
 - Errors are `{"error": {"message", "type", "param", "code"}}`, also as an event once a stream has started.
 
 ## Tool calls
@@ -426,7 +440,8 @@ with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
 
 ## Tests
 
-`tests/server/test_server.py`, `tests/server/test_tools.py` and `tests/server/test_json.py` run the server against
+`tests/server/test_server.py`, `tests/server/test_tools.py`, `tests/server/test_json.py` and
+`tests/server/test_logprobs.py` run the server against
 `tests/server/stub_engine.c` (the C API without a model: deterministic tokens, sessions, windows, chunks, cancel and
 the JSON mask) and the real exported
 tokenizer; CI runs them on x86-64 and arm64 (job `server`), with the official `openai` client from

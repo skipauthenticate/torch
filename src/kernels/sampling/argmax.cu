@@ -84,7 +84,64 @@ __global__ void softcap_kernel(float* logits, int64_t n, float scale, float inv_
         logits[i] = tanhf(logits[i] * scale * inv_cap) * cap;
 }
 
+// One column's log-softmax: its max, the sum of exp(x - max), then each thread's k best of its stripe, merged.
+__global__ void __launch_bounds__(kThreads)
+    logprob_kernel(const float* x, int n, int stride, const int32_t* tokens, int k, LogprobResult* out) {
+    __shared__ float best_v[kMaxLogprobTop][kThreads];
+    __shared__ int best_i[kMaxLogprobTop][kThreads];
+    __shared__ ArgmaxResult winner;
+    x += int64_t{blockIdx.x} * stride, out += blockIdx.x;
+    float peak = -INFINITY;
+    for (int j = threadIdx.x; j < n; j += kThreads)
+        peak = fmaxf(peak, x[j]);
+    peak = block_max(peak);
+    float sum = 0;
+    for (int j = threadIdx.x; j < n; j += kThreads)
+        sum += expf(x[j] - peak);
+    const float lse = peak + logf(block_sum(sum));
+    if (threadIdx.x == 0) {
+        const int t = tokens ? tokens[blockIdx.x] : -1;
+        out->lse = lse;
+        out->token = t >= 0 && t < n ? x[t] - lse : NAN;
+    }
+    if (k <= 0)
+        return;
+    float v[kMaxLogprobTop];
+    int ix[kMaxLogprobTop];
+    for (int r = 0; r < k; ++r)
+        v[r] = -INFINITY, ix[r] = INT32_MAX;
+    for (int j = threadIdx.x; j < n; j += kThreads) {  // j ascends: a tie never displaces the earlier index
+        if (!(x[j] > v[k - 1]))
+            continue;
+        int r = k - 1;
+        for (; r > 0 && x[j] > v[r - 1]; --r)
+            v[r] = v[r - 1], ix[r] = ix[r - 1];
+        v[r] = x[j], ix[r] = j;
+    }
+    for (int r = 0; r < k; ++r)
+        best_v[r][threadIdx.x] = v[r], best_i[r][threadIdx.x] = ix[r];
+    int head = 0;
+    for (int r = 0; r < k; ++r) {
+        float cv = head < k ? best_v[head][threadIdx.x] : -INFINITY;
+        int ci = head < k ? best_i[head][threadIdx.x] : INT32_MAX;
+        const int mine = ci;
+        __syncthreads();  // block_best's shared values from the round before
+        block_best(cv, ci);
+        if (threadIdx.x == 0)
+            winner = {ci, cv};
+        __syncthreads();
+        head += mine == winner.index;
+        if (threadIdx.x == 0)
+            out->top[r] = {winner.index, winner.value - lse};
+    }
+}
+
 }  // namespace
+
+void logprobs(const float* x, int n, int stride, int columns, const int32_t* tokens, int k, LogprobResult* out,
+              cudaStream_t stream) {
+    logprob_kernel<<<columns, kThreads, 0, stream>>>(x, n, stride, tokens, std::min(k, kMaxLogprobTop), out);
+}
 
 void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream) {
     disallow_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, n, allowed);
