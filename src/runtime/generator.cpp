@@ -329,11 +329,10 @@ Result Generator::generate(const Request& r, const Observer& o) {
         if (!chunked && i + kept >= lp_from && i + 1 < prompt.size()) {  // column t: the logits before token i + t + 1
             const size_t first = std::max(i + 1, lp_from), end = std::min(i + kept + 1, prompt.size());
             if (first < end) {
-                const auto tokens = std::span(prompt).subspan(first, end - first);
+                const auto fed = std::span(prompt).subspan(first, end - first);
                 add_lp(prompt_lp,
-                       m_.logprobs(static_cast<int>(first - i - 1), static_cast<int>(tokens.size()), tokens,
-                                   r.top_logprobs),
-                       tokens);
+                       m_.logprobs(static_cast<int>(first - i - 1), static_cast<int>(fed.size()), fed, r.top_logprobs),
+                       fed);
             }
         }
         int32_t next = -1;
