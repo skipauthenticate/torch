@@ -445,7 +445,9 @@ with `tests/server/board_gates.py URL json [on]`, `torch run` and the C API:
 `tests/server/test_logprobs.py` run the server against
 `tests/server/stub_engine.c` (the C API without a model: deterministic tokens, sessions, windows, chunks, cancel and
 the JSON mask) and the real exported
-tokenizer; CI runs them on x86-64 and arm64 (job `server`), with the official `openai` client from
+tokenizer; CI runs them on x86-64 and arm64 (job `server`), once with Qwen3.8-Flash-Next's tokenizer and once with
+Qwen4-35B-A3B's, `tests/server/test_glimmer.py` with Muse Glimmer's (`TORCH_GLIMMER_TOKENIZER_DIR`), each exported
+from its shard 1 header at the pinned revision, with the official `openai` client from
 `server/requirements-test.txt`:
 
 ```sh
