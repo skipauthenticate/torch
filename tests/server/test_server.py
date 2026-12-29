@@ -449,6 +449,12 @@ class Basic(unittest.TestCase):
         self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"]["content"],
                           r["usage"]["completion_tokens"]), ("length", "", len(thought)))
 
+    def test_reasoning_limit_continues_the_slot(self):
+        # the second call after a cut passes continues too, and the prompt chunks still end where the next turn starts
+        answer(*CHAT.encode("One two three four five six seven eight nine ten"), END_THINK, "Paris.")
+        _, r = self.s.chat({"reasoning": {"max_tokens": 4}})
+        self.assertEqual((last_params().continues, STUB.torch_stub_last_stable()), (1, r["torch"]["stable_tokens"]))
+
     def test_reasoning_limit_not_reached(self):
         reasoning = CHAT.encode("Let me think about it.\n")
         answer(*reasoning, END_THINK, "\n\nThe answer is Paris, the capital of France since long ago.")
