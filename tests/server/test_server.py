@@ -570,8 +570,10 @@ class Basic(unittest.TestCase):
                             ({"messages": [{"role": "tool", "content": "x"}]}, "messages[0]")]:
             status, r = self.s.chat(body)
             self.assertEqual((status, r["error"]["param"]), (400, param), body)
-        status, r = self.s.chat({"max_tokens": 5000})
-        self.assertEqual(r["error"]["code"], "context_length_exceeded")
+        for body in ({"max_tokens": 5000}, {"messages": [{"role": "user", "content": "word " * 5000}]}):
+            status, r = self.s.chat(body)
+            self.assertEqual((status, r["error"]["code"]), (400, "context_length_exceeded"))
+            self.assertIn("exceeds the available context size", r["error"]["message"])  # what agent clients look for
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", {"messages": USER},
                                         {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", {"messages": USER},

@@ -804,14 +804,14 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         room = s.engine.context - len(ids)
         if room < 1:
-            raise RequestError(400, f"The prompt is {len(ids):,} tokens; the server's context holds {s.engine.context:,}.",
-                               param, "context_length_exceeded")
+            raise RequestError(400, f"The prompt of {len(ids):,} tokens exceeds the available context size of "
+                                    f"{s.engine.context:,} tokens.", param, "context_length_exceeded")
         asked = body.get("max_completion_tokens", body.get("max_tokens"))
         if asked is not None:
             asked = _number({"max_tokens": asked}, "max_tokens", 1, 1 << 30, None, integer=True)
             if asked > room:
-                raise RequestError(400, f"The prompt ({len(ids):,} tokens) and max_tokens ({asked:,}) are more than the "
-                                        f"server's context of {s.engine.context:,} tokens.", "max_tokens",
+                raise RequestError(400, f"The prompt ({len(ids):,} tokens) with max_tokens ({asked:,}) exceeds the "
+                                        f"available context size of {s.engine.context:,} tokens.", "max_tokens",
                                    "context_length_exceeded")
         max_tokens = asked if asked is not None else min(room, default_max or room)
 
