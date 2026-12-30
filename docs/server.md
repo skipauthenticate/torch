@@ -15,8 +15,9 @@ PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
 ```
 
 (`scripts/install.sh` installs `torch-server`, which passes the installed paths.) It exports the tokenizer and chat
-template from the model file at start (`torch inspect --export-tokenizer`, or `--tokenizer DIR` for files exported
-before), loads the model and listens on `http://127.0.0.1:8080/v1`. For each supported model file it uses that file's
+template from the model file at start (`torch inspect --export-tokenizer` into a `torch-tokenizer-PID-*` folder in the
+temporary directory, removed when the server ends, on SIGTERM too, and at the next start if the server was killed;
+or `--tokenizer DIR` for files exported before), loads the model and listens on `http://127.0.0.1:8080/v1`. For each supported model file it uses that file's
 shipped calibration unless told otherwise (`calibration/ed59f920/` for the IQ3_S file, `calibration/f5d175de-UD-IQ3_XXS/`
 for the UD-IQ3_XXS file, chosen by the name of `--model`): the placement for speculative decoding (or for one token at
 a time without a draft file) and the draft head's vocabulary (81,920 rows; 40,960 for the Qwen4 file); `--placement

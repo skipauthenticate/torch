@@ -3,6 +3,14 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The server's exported tokenizer folder is removed on SIGTERM (a systemd stop) as well as on a normal exit, and a
+  start removes the folders of servers that were killed outright. Before, every stop left about 12 MB in the
+  temporary directory.
+
 ## [0.9.2] - 2026-12-29
 
 ### Added
