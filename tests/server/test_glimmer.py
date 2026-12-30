@@ -1,7 +1,7 @@
 """torch_server with Muse Glimmer 1.5's chat template and tokenizer: its prompt, its message format (reasoning, content
 and calls by recipient), and requests against the stub engine (run as test_server.py says, with
-TORCH_GLIMMER_TOKENIZER_DIR from `torch inspect --header-only --export-tokenizer DIR` on the first 26 MB of
-Muse-Glimmer-1.5-30B-Q8_0.gguf; skipped without it)."""
+TORCH_GLIMMER_TOKENIZER_DIR from `torch inspect --header-only --export-tokenizer DIR` on the first 13 MiB of
+Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf, as CI does, or 26 MB of the Q8_0 file; skipped without it)."""
 import json
 import os
 import threading

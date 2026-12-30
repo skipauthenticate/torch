@@ -8,7 +8,8 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 9
+ABI_VERSION = 10
+MAX_TOP_LOGPROBS = 20
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -30,6 +31,13 @@ class Image(Structure):
 ON_ALLOWED = CFUNCTYPE(c_int, c_void_p, POINTER(c_uint32), c_int32, c_int32)
 
 
+class Logprob(Structure):
+    _fields_ = [("token", c_int32), ("logprob", c_float)]
+
+
+ON_LOGPROBS = CFUNCTYPE(None, c_void_p, c_int32, POINTER(Logprob), c_int32)
+
+
 class Params(Structure):
     _fields_ = [("struct_size", c_uint32), ("max_tokens", c_int32), ("speculative", c_int32), ("sample", c_int32),
                 ("temperature", c_float), ("top_k", c_int32), ("top_p", c_float), ("min_p", c_float),
@@ -37,7 +45,8 @@ class Params(Structure):
                 ("has_seed", c_int32), ("seed", c_uint64), ("stop_ids", POINTER(c_int32)), ("n_stop_ids", c_int32),
                 ("checkpoints", POINTER(c_int32)), ("n_checkpoints", c_int32),
                 ("checkpoint_kinds", POINTER(ctypes.c_uint8)), ("images", POINTER(Image)), ("n_images", c_int32),
-                ("allowed", ON_ALLOWED), ("continues", c_int32)]
+                ("allowed", ON_ALLOWED), ("continues", c_int32), ("on_logprobs", ON_LOGPROBS),
+                ("top_logprobs", c_int32), ("logprobs_from", c_int32)]
 
 
 class Stats(Structure):
@@ -102,11 +111,13 @@ class Engine:
             raise EngineError(error.value.decode(errors="replace") or f"torch_engine_open returned status {status}.")
         self._handle = handle
 
-    def generate(self, ids, stable, params, on_tokens, on_progress, on_allowed=None):
+    def generate(self, ids, stable, params, on_tokens, on_progress, on_allowed=None, on_logprobs=None):
         """Runs one request in a free slot. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to
         stop it; so does on_allowed(bits, words, unmasked), which fills the tokens allowed next, given the token the
-        request would draw without them (a constrained request: one token at a time). Returns (status, Stats, the first
-        exception a callback raised or None)."""
+        request would draw without them (a constrained request: one token at a time). on_logprobs(index, entries) gets
+        the log-probabilities of the tokens from index on, (token, logprob, [(id, logprob)] * top_logprobs) each: the
+        prompt's from logprobs_from at once, then each generated token's just before on_tokens. Returns (status, Stats,
+        the first exception a callback raised or None)."""
         raised = []
 
         def tokens(_, p, n):
@@ -130,6 +141,17 @@ class Engine:
                 raised.append(e)
                 return 1
 
+        top = params.get("top_logprobs", 0)
+
+        def logprobs(_, index, p, n):
+            try:
+                if not raised:
+                    e = p[: n * (top + 1)]
+                    on_logprobs(index, [(x.token, x.logprob, [(y.token, y.logprob) for y in e[k + 1 : k + top + 1]])
+                                        for k, x in ((k, e[k]) for k in range(0, len(e), top + 1))])
+            except BaseException as e:  # noqa: BLE001
+                raised.append(e)
+
         stop = (c_int32 * max(1, len(params.get("stop_ids", ()))))(*params.get("stop_ids", ()))
         speculation = 2 if params.get("long_copy") else int(params.get("speculative", False))
         p = Params(ctypes.sizeof(Params), params["max_tokens"], speculation,
@@ -148,6 +170,8 @@ class Engine:
         p.images, p.n_images = images, len(shown)
         p.allowed = ON_ALLOWED(allowed) if on_allowed else ON_ALLOWED()  # kept by p until the call returns
         p.continues = int(params.get("continues", False))  # ids extend the slot's last request: read only the new ones
+        p.on_logprobs = ON_LOGPROBS(logprobs) if on_logprobs else ON_LOGPROBS()
+        p.top_logprobs, p.logprobs_from = top, params.get("logprobs_from", 0)
         s = Stats(ctypes.sizeof(Stats))
         array = (c_int32 * len(ids))(*ids)
         status = self._lib.torch_engine_generate(self._handle, array, len(ids), stable, ctypes.byref(p),

@@ -110,6 +110,9 @@ constexpr size_t kOldParams = offsetof(torch_engine_params, checkpoints);
 constexpr size_t kAbi3Params = offsetof(torch_engine_params, images);
 constexpr size_t kAbi4Params = offsetof(torch_engine_params, allowed);
 constexpr size_t kAbi8Params = offsetof(torch_engine_params, continues);
+constexpr size_t kAbi9Params = offsetof(torch_engine_params, on_logprobs);
+static_assert(sizeof(torch_engine_logprob) == sizeof(runtime::Logprob) &&
+              offsetof(torch_engine_logprob, logprob) == offsetof(runtime::Logprob, logprob));
 constexpr size_t kOldStats = offsetof(torch_engine_stats, restored_tier);
 bool stats_size(uint32_t size) {
     return size == sizeof(torch_engine_stats) || size == kOldStats;
@@ -235,7 +238,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     if (!e)
         return TORCH_ENGINE_INVALID;
     fail(e, "");
-    const bool abi9 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi10 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi9 = abi10 || (p && p->struct_size == kAbi9Params);
     const bool abi8 = abi9 || (p && p->struct_size == kAbi8Params);
     const bool continues = abi9 && p->continues != 0;
     const bool abi4 = abi8 || (p && p->struct_size == kAbi4Params);
@@ -261,6 +265,14 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                 return TORCH_ENGINE_INVALID;
             }
         }
+    }
+    const torch_engine_on_logprobs on_logprobs = abi10 ? p->on_logprobs : nullptr;
+    if (on_logprobs && (p->top_logprobs < 0 || p->top_logprobs > TORCH_ENGINE_MAX_TOP_LOGPROBS ||
+                        (p->logprobs_from != 0 && p->logprobs_from != n_ids &&
+                         (p->logprobs_from <= (stable ? stable : n_ids) || p->logprobs_from > n_ids)))) {
+        fail(e, "Pass top_logprobs of 0 to " + std::to_string(TORCH_ENGINE_MAX_TOP_LOGPROBS) +
+                    " and logprobs_from of 0, n_ids or an index after the stable length.");
+        return TORCH_ENGINE_INVALID;
     }
     const int n_images = abi4 ? p->n_images : 0;
     if (n_images != 0 && (n_images < 0 || !p->images || !e->vision)) {
@@ -353,6 +365,10 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         r.stable = static_cast<size_t>(stable);
         r.rewind_only = true;
         r.extend = continues;
+        if ((r.logprobs = on_logprobs != nullptr)) {
+            r.top_logprobs = p->top_logprobs;
+            r.logprobs_from = p->logprobs_from ? static_cast<size_t>(p->logprobs_from) : r.prompt.size();
+        }
         if ((r.sample = p->sample != 0)) {
             r.sampling.temperature = p->temperature;
             r.sampling.top_k = p->top_k;
@@ -376,6 +392,12 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         if (allowed)
             o.on_allowed = [&](std::span<uint32_t> bits, int32_t unmasked) {
                 return allowed(user, bits.data(), static_cast<int32_t>(bits.size()), unmasked) == 0;
+            };
+        if (on_logprobs)
+            o.on_logprobs = [&](size_t index, std::span<const runtime::Logprob> entries) {
+                on_logprobs(user, static_cast<int32_t>(index),
+                            reinterpret_cast<const torch_engine_logprob*>(entries.data()),
+                            static_cast<int32_t>(entries.size() / static_cast<size_t>(1 + r.top_logprobs)));
             };
         if (model.paged())
             o.on_rows = [&](int rows) {

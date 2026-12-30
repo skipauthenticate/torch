@@ -99,16 +99,32 @@ jobs:
       - run: python tests/tools/speed_tokens_test.py "$RUNNER_TEMP/tokenizer"
 
   # torch_server against the stub engine (tests/server/stub_engine.c, the C API without a model) and the exported
-  # tokenizer, on both architectures the server ships for.
+  # tokenizer, on both architectures the server ships for, with each model's tokenizer: Qwen3.8-Flash-Next's (the
+  # goldens') and Qwen4-35B-A3B's as TORCH_TOKENIZER_DIR, Muse Glimmer's as TORCH_GLIMMER_TOKENIZER_DIR (test_glimmer).
+  # Each from its shard 1 header at the pinned revision (docs/model-files.md): the smallest whole MiB the export reads.
   server:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        tokenizer: [qwen38, qwen4]
+        include:
+          - tokenizer: qwen38
+            header_url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+            header_sha256: d9565390beaba837e3146374b72356372a0a08e00f0a306a1054d87453e02dab
+            header_last_byte: 11534335
+            header_dir: gguf-header
+            header_key: gguf-header-ed59f92082b1e93c0e96d60a8b11aab089b52f09
+          - tokenizer: qwen4
+            header_url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+            header_sha256: e50008589a56f7b0f0458da88ac0f87de1c8b0596c417d657f18a78d7ca31c59
+            header_last_byte: 11534335
+            header_dir: gguf-header-qwen4
+            header_key: gguf-header-qwen4-85a51187d937d87d799be9a10fa30732ee31432c
     runs-on: ${{ matrix.os }}
     env:
-      HEADER_URL: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-      HEADER_SHA256: d9565390beaba837e3146374b72356372a0a08e00f0a306a1054d87453e02dab
+      GLIMMER_URL: https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+      GLIMMER_SHA256: 3c712d44f87fe9147f17071b743a3d6b36e668b6a323ec5ed16a7d6a4b3c0124
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -116,23 +132,32 @@ jobs:
           python-version: "3.12"
       - uses: actions/cache@v4
         with:
-          path: ~/gguf-header
-          key: gguf-header-ed59f92082b1e93c0e96d60a8b11aab089b52f09
+          path: ~/${{ matrix.header_dir }}
+          key: ${{ matrix.header_key }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/gguf-header-glimmer
+          key: gguf-header-glimmer-3fd47b689ebdc2e160b537717cae869a85e1811a
       - run: |
-          mkdir -p ~/gguf-header
-          f=~/gguf-header/shard1-11MiB.gguf
-          [ -f "$f" ] || curl --fail --silent --show-error --location --retry 5 -r 0-11534335 -o "$f" "$HEADER_URL"
-          echo "$HEADER_SHA256  $f" | sha256sum -c -
+          fetch() {  # FILE URL LAST_BYTE SHA256
+            mkdir -p "$(dirname "$1")"
+            [ -f "$1" ] || curl --fail --silent --show-error --location --retry 5 -r "0-$3" -o "$1" "$2"
+            echo "$4  $1" | sha256sum -c -
+          }
+          fetch ~/${{ matrix.header_dir }}/shard1-11MiB.gguf "${{ matrix.header_url }}" ${{ matrix.header_last_byte }} ${{ matrix.header_sha256 }}
+          fetch ~/gguf-header-glimmer/shard1-13MiB.gguf "$GLIMMER_URL" 13631487 "$GLIMMER_SHA256"
       - run: sudo apt-get update && sudo apt-get install -y ninja-build
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTORCH_CUDA=OFF -DTORCH_WERROR=ON
       - run: cmake --build build --target torch torch_engine_stub
-      - run: ./build/torch inspect --header-only --export-tokenizer "$RUNNER_TEMP/tokenizer" ~/gguf-header/shard1-11MiB.gguf
+      - run: ./build/torch inspect --header-only --export-tokenizer "$RUNNER_TEMP/tokenizer" ~/${{ matrix.header_dir }}/shard1-11MiB.gguf
+      - run: ./build/torch inspect --header-only --export-tokenizer "$RUNNER_TEMP/glimmer" ~/gguf-header-glimmer/shard1-13MiB.gguf
       - run: pip install --no-deps --require-hashes -r server/requirements.txt
       - run: pip install -r server/requirements-test.txt
       - run: python -m unittest discover -s tests/server -v
         env:
           TORCH_ENGINE_LIBRARY: build/tests/libtorch_engine_stub.so
           TORCH_TOKENIZER_DIR: ${{ runner.temp }}/tokenizer
+          TORCH_GLIMMER_TOKENIZER_DIR: ${{ runner.temp }}/glimmer
 
   # The installer: shellcheck, its system checks without the Jetson ones, and the hashes it uses against the docs.
   install-script:

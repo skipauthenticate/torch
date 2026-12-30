@@ -24,6 +24,7 @@
 namespace torch::kernels {
 struct SamplingParams;  // kernels/sampling/sample.h
 struct Mrope;           // kernels/attention/mrope.h
+struct LogprobResult;   // kernels/sampling/argmax.h
 }  // namespace torch::kernels
 
 struct CUstream_st;  // cudaStream_t is CUstream_st*
@@ -233,6 +234,20 @@ public:
     // is allowed.
     std::span<uint32_t> allowed();
     void constrain(int column);
+    // Log-probabilities (include/torch_engine.h, ABI 10; kernels::logprobs over the used vocabulary) of columns
+    // first .. first + n - 1 of the last window (1 <= n <= kMaxColumns): the log-probability of tokens[c] (-1: none),
+    // the log of the sum, and the `top` most likely tokens. Read only: call it before accept(), and before constrain()
+    // changes the column. kept: of the row keep_logits() set aside instead (first 0, n 1). Valid until the next call;
+    // throws Error when the GPU fails.
+    std::span<const kernels::LogprobResult> logprobs(int first, int n, std::span<const int32_t> tokens, int top,
+                                                     bool kept = false);
+    // Sets column `column`'s logits of the last window aside, for logprobs(..., kept) until the next keep_logits().
+    void keep_logits(int column);
+    // With top >= 0 (at most kernels::kMaxLogprobTop; -1: off), a checked prefill chunk also takes the
+    // log-probabilities of the columns it keeps, each of its prediction, in the kept path's order (chunk_logprobs(),
+    // valid until the next chunk), and sets the last kept column's logits aside as keep_logits() does.
+    void set_logprobs(int top) noexcept;
+    std::span<const kernels::LogprobResult> chunk_logprobs() const noexcept;
     const std::string& error() const noexcept;
 
     // Changes Options::swaps_per_window from the next window on (for example fewer during a prompt's one-token

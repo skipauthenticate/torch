@@ -23,6 +23,8 @@ from tokenizers import Tokenizer
 THINK, END_THINK = 248068, 248069
 TOOL_CALL, END_TOOL_CALL = 248058, 248059
 END_IDS = (248044, 248046)  # <|endoftext|>, <|im_end|>: both end a turn
+# Tags of the text formats: text even where the tokenizer marks them special (Qwen4-35B-A3B's, not Qwen3.8-Flash-Next's)
+TEXT_TAGS = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}
 # A call as the template asks for it and writes it back: <function=NAME>, then <parameter=KEY>\nVALUE\n</parameter> each
 NAME = r"[^\s<>=]{1,256}"  # what <function=NAME> and <parameter=KEY> can carry
 FUNCTION = re.compile(rf"\s*<function=({NAME})>(.*)</function>\s*", re.S)
@@ -105,7 +107,7 @@ class Chat:
             self.system_start = self.encode("<|begin_of_text|><|start|>system<|message|>")
             self.system_end = [eot]
         # id -> bytes of text: BPE tokens through the byte-level alphabet, added tokens as their UTF-8 unless special
-        # (control tokens never become text), unused padding ids as nothing
+        # (control tokens never become text) and not a format tag (TEXT_TAGS), unused padding ids as nothing
         data = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
         alphabet = _byte_level_alphabet()
         vocab = data["model"]["vocab"]
@@ -114,7 +116,7 @@ class Chat:
             self.bytes[i] = bytes(alphabet[c] for c in token)
         for t in data["added_tokens"]:
             self.bytes.extend([b""] * (t["id"] + 1 - len(self.bytes)))
-            self.bytes[t["id"]] = b"" if t["special"] else t["content"].encode()
+            self.bytes[t["id"]] = b"" if t["special"] and t["content"] not in TEXT_TAGS else t["content"].encode()
         # added tokens' text in a tool result is quoted (prompt()); Muse Glimmer's template breaks every "<|" itself
         self.added = [] if self.glimmer else [t["content"] for t in data["added_tokens"]]
         self.image_token = self.tokenizer.token_to_id("<|image_pad|>")  # an image's placeholder in a rendered prompt

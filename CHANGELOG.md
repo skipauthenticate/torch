@@ -3,6 +3,26 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.2] - 2026-12-29
+
+### Added
+
+- `logprobs` and `top_logprobs` (0 to 20) on `/v1/chat/completions`, in answers and streams: each token's
+  log-probability under the model, from the raw logits before temperature, penalties, sampling filters and a grammar
+  ([server.md](docs/server.md)). C API ABI 10: `on_logprobs`, `top_logprobs` and `logprobs_from`. The tokens are the
+  same with it on or off, and a request without it runs as fast as before; with it on, drafted decoding is up to
+  about 3% slower at `top_logprobs` 20.
+- `reasoning.max_tokens` limits thinking: at the limit the server writes `</think>` and the answer follows
+  ([server.md](docs/server.md)). Not for Muse Glimmer 1.5.
+
+### Fixed
+
+- Qwen4-35B-A3B answers keep `<think>`, `<tool_call>` and the other format tags where the server shows what the model
+  wrote: a malformed or cut-off call, a call with `tool_choice` `none` or without tools, a tag inside the reasoning,
+  in answers and streams alike. Its tokenizer marks those tags as special, and they came back as nothing.
+- The server tests pass with Qwen4-35B-A3B's and Muse Glimmer's tokenizers, and CI runs them with both; the C API test
+  runs on every model.
+
 ## [0.9.1] - 2026-12-28
 
 ### Added

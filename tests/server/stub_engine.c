@@ -11,7 +11,8 @@
  * constrained request (ABI 8: params.allowed, whose unmasked token is the answer's next one) goes one token a window,
  * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). A continuing
  * request (ABI 9: params.continues) whose ids extend the last request's prompt and generated tokens counts what that
- * one read as cached, the last generated token not included, as the engine reads only the rest. The
+ * one read as cached, the last generated token not included, as the engine reads only the rest. Log-probabilities
+ * (ABI 10: params.on_logprobs) are stub_logprob()'s, the top ones the token's and the next ids' one less each. The
  * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
@@ -166,6 +167,22 @@ static void remember(torch_engine* e, const int32_t* ids, int32_t n, int kind) {
     *slot = (struct saved_prefix){copy, n, kind, ++e->age};
 }
 
+/* A token's log-probability at a sequence index, and the entries of n tokens from index on (1 + top each). */
+static float stub_logprob(int32_t index, int32_t token) {
+    return -0.125f * (float)((index + token) % 8);
+}
+static void send_logprobs(const torch_engine_params* p, void* user, int32_t index, const int32_t* tokens, int32_t n) {
+    torch_engine_logprob entries[64 * (1 + TORCH_ENGINE_MAX_TOP_LOGPROBS)];
+    int32_t k = 0;
+    for (int32_t i = 0; i < n && i < 64; ++i) {
+        const float lp = stub_logprob(index + i, tokens[i]);
+        entries[k++] = (torch_engine_logprob){tokens[i], lp};
+        for (int32_t j = 0; j < p->top_logprobs; ++j)
+            entries[k++] = (torch_engine_logprob){(tokens[i] + j) % VOCAB, lp - (float)j};
+    }
+    p->on_logprobs(user, index, entries, n < 64 ? n : 64);
+}
+
 /* A constrained request's next token: the answer's when the mask allows it, else the lowest allowed id (refused), or
  * -1 when none is. */
 static int32_t allowed_token(const uint32_t* mask, int32_t token) {
@@ -199,7 +216,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     }
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
-        (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, continues) &&
+        (p->struct_size != sizeof(torch_engine_params) &&
+         p->struct_size != offsetof(torch_engine_params, on_logprobs) &&
+         p->struct_size != offsetof(torch_engine_params, continues) &&
          p->struct_size != offsetof(torch_engine_params, allowed) &&
          p->struct_size != offsetof(torch_engine_params, images) &&
          p->struct_size != offsetof(torch_engine_params, checkpoints)) ||
@@ -213,7 +232,15 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     const int n_images = p->struct_size >= offsetof(torch_engine_params, allowed) ? p->n_images : 0;
     const torch_engine_on_allowed allowed =
         p->struct_size >= offsetof(torch_engine_params, continues) ? p->allowed : NULL;
-    const int continues = p->struct_size == sizeof(*p) && p->continues;
+    const int continues = p->struct_size >= offsetof(torch_engine_params, on_logprobs) && p->continues;
+    const int logprobs = p->struct_size == sizeof(*p) && p->on_logprobs;
+    if (logprobs && (p->top_logprobs < 0 || p->top_logprobs > TORCH_ENGINE_MAX_TOP_LOGPROBS ||
+                     (p->logprobs_from && p->logprobs_from != n_ids &&
+                      (p->logprobs_from <= (stable ? stable : n_ids) || p->logprobs_from > n_ids)))) {
+        snprintf(e->error, sizeof e->error, "stub: invalid log-probabilities");
+        atomic_fetch_sub(&e->busy, 1);
+        return TORCH_ENGINE_INVALID;
+    }
     /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
     int32_t* keyed = malloc(sizeof(int32_t) * (size_t)n_ids);
     memcpy(keyed, ids, sizeof(int32_t) * (size_t)n_ids);
@@ -314,6 +341,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         }
     }
     double prompt_s = (double)(clock() - t0) / CLOCKS_PER_SEC;
+    if (status == TORCH_ENGINE_OK && logprobs && p->logprobs_from > 0 && p->logprobs_from < n_ids)
+        send_logprobs(p, user, p->logprobs_from, ids + p->logprobs_from, n_ids - p->logprobs_from);
     int32_t* answer = malloc(sizeof(int32_t) * MAX_IDS);
     int32_t* drawn = malloc(sizeof(int32_t) * MAX_IDS); /* the generated tokens, for a continuing request */
     const int32_t count = status == TORCH_ENGINE_OK ? read_answer(e->answer_path, answer, MAX_IDS) : 0;
@@ -347,6 +376,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             break;
         for (int32_t k = 0; k < n && n_ids + generated + k < MAX_IDS; ++k)
             drawn[generated + k] = out[k];
+        if (logprobs)
+            send_logprobs(p, user, n_ids + generated, out, n);
         generated += n, ++windows;
         if (on_tokens && on_tokens(user, out, n)) {
             stopped = 1;

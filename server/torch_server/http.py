@@ -56,6 +56,16 @@ def _number(body, key, low, high, default, integer=False, low_open=False):
     return v
 
 
+def _logprob(chat, token, logprob, top):
+    """An entry of choices[].logprobs.content: a token's text, its log-probability and UTF-8 bytes (a special token's
+    text is its name), and the most likely tokens' the same way. -9999 stands for -infinity, as JSON has none."""
+    def one(t, lp):
+        b = (chat.bytes[t] if 0 <= t < len(chat.bytes) else b"") or (chat.tokenizer.id_to_token(t) or "").encode()
+        return {"token": b.decode("utf-8", "replace"), "logprob": lp if lp > -9999.0 else -9999.0, "bytes": list(b)}
+
+    return one(token, logprob) | {"top_logprobs": [one(t, lp) for t, lp in top]}
+
+
 MAX_IMAGES = 64  # a prompt's images (the engine's limit for a sequence)
 
 
@@ -178,6 +188,9 @@ class Job:
         self.gone = False  # the client closed its connection (seen by a write or a poll)
         self.gone_at = None  # (time, tokens the engine had generated) when that was seen
         self.generated = 0
+        self.top = None  # logprobs: the top_logprobs each entry carries (None: no logprobs)
+        self.raw = []  # the engine's entries of the tokens it gives on_tokens next
+        self.logprobs, self.sent = [], 0  # the answer's entries (choices[].logprobs.content); those sent in deltas
 
     def mark_gone(self):
         if not self.gone:
@@ -201,9 +214,9 @@ class Job:
 class Worker(threading.Thread):
     """A thread that calls the engine: one request at a time from the server's queue."""
 
-    def __init__(self, engine, jobs, index):
+    def __init__(self, engine, jobs, index, chat):
         super().__init__(name=f"engine-{index}", daemon=True)
-        self.engine, self.jobs = engine, jobs
+        self.engine, self.jobs, self.chat = engine, jobs, chat
 
     def run(self):
         while True:
@@ -217,10 +230,15 @@ class Worker(threading.Thread):
 
             def on_tokens(tokens, job=job):
                 job.generated += len(tokens)
-                for t in tokens:
+                raw, job.raw = job.raw[: len(tokens)], job.raw[len(tokens) :]
+                for k, t in enumerate(tokens):
+                    counted = job.output.tokens
                     delta = job.output.feed(t)
+                    if k < len(raw) and raw[k][0] == t and job.output.tokens > counted:  # one entry a completion token
+                        job.logprobs.append(_logprob(self.chat, *raw[k]))
                     if delta["reasoning"] or delta["content"]:
-                        job.events.put(("delta", delta))
+                        job.events.put(("delta", delta, job.logprobs[job.sent :]))
+                        job.sent = len(job.logprobs)
                 job.events.put(("tokens", list(tokens)))
                 return job.output.stopped or job.gone
 
@@ -252,7 +270,8 @@ class Worker(threading.Thread):
         is written the same way, and the rest of that window dropped (when the slot has read some of it, the engine
         reads the reasoning in again); one that ends before it, with no start to write, stays one call. A JSON answer
         (job.constraint) is the last call's, one token at a time from the tokens its grammar allows; the tokens it
-        holds back (with tools, before a call) are not shown."""
+        holds back (with tools, before a call) are not shown. With logprobs, the tokens the server writes are shown
+        once the engine has read them, with the model's log-probabilities of them."""
         last, answer, allowed = job.params, on_tokens, None
         if job.constraint:
             last, allowed = job.params | {"speculative": False, "long_copy": False}, job.constraint.allowed
@@ -271,10 +290,9 @@ class Worker(threading.Thread):
         left = job.params["max_tokens"] - len(force)
         if not job.thinking:
             if left < 1:
-                return self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
-            on_tokens(force)
-            return self.engine.generate(job.ids + force, job.stable, job.params | {"max_tokens": left}, on_tokens,
-                                        on_progress)
+                return self.call(job, job.ids, job.params, on_tokens, on_progress)
+            return self.call(job, job.ids + force, job.params | {"max_tokens": left}, on_tokens, on_progress,
+                             written=(on_tokens, force))
         thought, cut = [], False
 
         def reasoning(tokens):
@@ -288,7 +306,7 @@ class Worker(threading.Thread):
             return on_tokens(tokens) or cut
 
         first = job.params if job.force is None else job.params | {"stop_ids": job.params["stop_ids"] + [END_THINK]}
-        status, stats, raised = self.engine.generate(job.ids, job.stable, first, reasoning, on_progress)
+        status, stats, raised = self.call(job, job.ids, first, reasoning, on_progress)
         ended = job.force is not None and thought[-1:] == [END_THINK]
         if status != E.OK or raised or job.gone or not (cut or ended):
             return status, stats, raised  # failed, cancelled, the reasoning never ended, or no start to write
@@ -299,20 +317,36 @@ class Worker(threading.Thread):
         if left < 1:
             stats.finish = E.FINISH_LENGTH  # the reasoning took max_tokens: no room for the call or the answer
             return status, stats, raised
-        on_tokens(force)
         status, after, raised = self.reply(job, job.ids + thought + force,
-                                           last | {"max_tokens": left, "continues": True}, answer, on_progress, allowed)
+                                           last | {"max_tokens": left, "continues": True}, answer, on_progress, allowed,
+                                           (on_tokens, force))
         return status, _joined(stats, after, len(force)), raised
 
-    def reply(self, job, ids, params, on_tokens, on_progress, allowed):
+    def reply(self, job, ids, params, on_tokens, on_progress, allowed, written=None):
         """The answer's engine call. A JSON answer whose start was neither a call nor the JSON (Constraint.again) is
         generated again from its beginning, as the JSON; that call reads its prompt in again (the slot read past it)."""
-        status, stats, raised = self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        status, stats, raised = self.call(job, ids, params, on_tokens, on_progress, allowed, written)
         if status != E.OK or raised or job.gone or not (job.constraint and job.constraint.again()):
             return status, stats, raised
-        status, after, raised = self.engine.generate(ids, job.stable, params | {"continues": False}, on_tokens,
-                                                     on_progress, allowed)
+        status, after, raised = self.call(job, ids, params | {"continues": False}, on_tokens, on_progress, allowed)
         return status, _joined(stats, after), raised
+
+    def call(self, job, ids, params, on_tokens, on_progress, allowed=None, written=None):
+        """One engine call. written: (on_tokens, tokens) the server wrote at the end of ids, shown before the call, or
+        with logprobs once the engine has read them (their entries come first)."""
+        if job.top is None:
+            if written:
+                written[0](written[1])
+            return self.engine.generate(ids, job.stable, params, on_tokens, on_progress, allowed)
+        at = len(ids) - len(written[1]) if written else 0
+
+        def on_logprobs(index, entries):
+            job.raw = entries
+            if written and index == at:
+                written[0](written[1])
+
+        return self.engine.generate(ids, job.stable, params | {"logprobs_from": at}, on_tokens, on_progress, allowed,
+                                    on_logprobs)
 
 
 def _joined(first, after, written=0):
@@ -341,7 +375,7 @@ class Server(ThreadingHTTPServer):
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
         self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
         self.jobs = queue.Queue(maxsize=queue_depth)
-        self.workers = [Worker(engine, self.jobs, i) for i in range(slots)]
+        self.workers = [Worker(engine, self.jobs, i, chat) for i in range(slots)]
         for w in self.workers:
             w.start()
 
@@ -473,8 +507,12 @@ class Handler(BaseHTTPRequestHandler):
         if _number(body, "n", 1, 128, 1, integer=True) != 1:
             raise RequestError(400, "Only n = 1 is supported.", "n")
         json_format = _response_format(body.get("response_format"))
-        if body.get("logprobs") or body.get("top_logprobs"):
-            raise RequestError(400, "Log probabilities are not supported.", "logprobs")
+        logprobs = body.get("logprobs")
+        if logprobs is not None and not isinstance(logprobs, bool):
+            raise RequestError(400, "logprobs must be true or false.", "logprobs")
+        if body.get("top_logprobs") is not None and not logprobs:
+            raise RequestError(400, "top_logprobs needs logprobs: true.", "top_logprobs")
+        top = _number(body, "top_logprobs", 0, E.MAX_TOP_LOGPROBS, 0, integer=True) if logprobs else None
         if body.get("logit_bias"):
             raise RequestError(400, "logit_bias is not supported.", "logit_bias")
         messages = body.get("messages")
@@ -603,7 +641,10 @@ class Handler(BaseHTTPRequestHandler):
             if not thinking:  # all of it one token at a time; with thinking, the reasoning has drafts
                 params["speculative"] = params["long_copy"] = False
         output = s.chat.output(thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
+        if top is not None:
+            params["top_logprobs"] = top
         job = Job(self.connection, ids, stable, params, output, constraint)
+        job.top = top
         # Muse Glimmer's forced call is its first message (Chat.call_start): no reasoning first
         job.ext, job.thinking, job.created = ext, thinking and not (forcing and s.chat.glimmer), int(time.time())
         job.force = (s.chat.call_start(name, thinking) if forcing
@@ -641,6 +682,12 @@ class Handler(BaseHTTPRequestHandler):
                    "predicted_n": out.tokens, "predicted_ms": round(decode * 1000, 1),
                    "predicted_per_second": torch["decode_tokens_per_second"]}
         return usage, {"torch": torch, "timings": timings}
+
+    @staticmethod
+    def _logprobs(job, entries):
+        """choices[].logprobs: the entries of the completion tokens, reasoning tokens included, or None without
+        logprobs."""
+        return None if job.top is None else {"content": list(entries), "refusal": None}
 
     def _finish_reason(self, job, stats):
         if job.output.calls:
@@ -685,15 +732,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"id": job.id, "object": "chat.completion", "created": job.created,
                              "model": self.server.model_name,
                              "choices": [{"index": 0, "message": msg, "finish_reason": self._finish_reason(job, stats),
-                                          "logprobs": None}],
+                                          "logprobs": self._logprobs(job, job.logprobs)}],
                              "usage": usage} | extra)
 
     def _stream(self, job, include_usage):
-        def chunk(delta, finish=None, usage=None, extra=None):
+        def chunk(delta, finish=None, usage=None, extra=None, logprobs=()):
             body = {"id": job.id, "object": "chat.completion.chunk", "created": job.created,
                     "model": self.server.model_name,
                     "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish,
-                                                          "logprobs": None}]}
+                                                          "logprobs": self._logprobs(job, logprobs)}]}
             if usage is not None:
                 body["usage"] = usage
             if extra is not None:
@@ -729,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                 quiet = time.monotonic()
             elif ev[0] == "delta":
                 d = {k if k == "content" else "reasoning_content": v for k, v in ev[1].items() if v}
-                send(chunk(d))
+                send(chunk(d, logprobs=ev[2]))
             elif ev[0] == "done":
                 _, status, stats, message = ev
                 if status == E.CANCELLED or job.gone:
@@ -740,8 +787,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 tail = job.output.finish()
                 d = {k if k == "content" else "reasoning_content": v for k, v in tail.items() if v}
-                if d:
-                    send(chunk(d))
+                if d or job.sent < len(job.logprobs):  # the entries not sent yet: tokens without text of their own
+                    send(chunk(d, logprobs=job.logprobs[job.sent :]))
                 for i, call in enumerate(job.output.calls or []):
                     send(chunk({"tool_calls": [{"index": i} | call]}))
                 usage, extra = self._answer_parts(job, stats, None)

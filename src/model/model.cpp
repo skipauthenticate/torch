@@ -413,6 +413,12 @@ struct Model::Impl {
         // A constrained request (Model::allowed): mapped memory with the tokens allowed next, then the argmax's scratch
         // and result over the masked logits, and its device address; made at the slot's first such request.
         uint32_t *allowed = nullptr, *allowed_device = nullptr;
+        // Log-probabilities (Model::logprobs): mapped memory with lp_capacity results, then the columns' tokens, and
+        // its device address; and the row keep_logits() set aside, on the device. Made at the slot's first such
+        // request. lp_top: what a checked chunk takes (Model::set_logprobs, -1: none); lp_count: the columns it took.
+        kernels::LogprobResult *lp = nullptr, *lp_device = nullptr;
+        int lp_capacity = 0, lp_top = -1, lp_count = 0;
+        float* kept_row = nullptr;
         // The last window's results, pinned (HostBuffers::result_bytes): each column's argmax and (Options::logits)
         // logits; and its columns' residuals on the GPU (Model::residual): the windows' own with one slot, else st's.
         uint8_t* results = nullptr;
@@ -1346,6 +1352,10 @@ struct Model::Impl {
                 cudaFreeHost(s->sampling_host);
             if (s->allowed)
                 cudaFreeHost(s->allowed);
+            if (s->lp)
+                cudaFreeHost(s->lp);
+            if (s->kept_row)
+                cudaFree(s->kept_row);
             if (s->snapshot)
                 cudaFree(s->snapshot);
             if (s->mrope)
@@ -2590,6 +2600,61 @@ struct Model::Impl {
         s.argmax[column] = best;
     }
 
+    // Model::logprobs and keep_logits: read the last window's logits (or the kept row) on the GPU, into mapped memory.
+    std::span<const kernels::LogprobResult> logprobs(Slot& s, int first, int n, std::span<const int32_t> tokens,
+                                                     int top, bool from_kept) {
+        if (n < 1 || n > kMaxColumns || tokens.size() != static_cast<size_t>(n) ||
+            (from_kept ? !s.kept_row || first != 0 || n != 1
+                       : s.last_logits == nullptr || first < 0 || first + n > s.window))
+            throw Error("Take log-probabilities of columns of the last window, before accept().");
+        if (!from_kept && output_index && s.last_logits == cols[0].logits)
+            throw Error("Log-probabilities need every logit; this model holds the greedy output index.");
+        lp_room(s);
+        std::copy(tokens.begin(), tokens.end(), reinterpret_cast<int32_t*>(s.lp + s.lp_capacity));
+        enqueue_logprobs(s, from_kept ? s.kept_row : s.last_logits + int64_t{first} * cfg.n_vocab, n, top, 0);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaGetLastError());
+        return {s.lp, static_cast<size_t>(n)};
+    }
+
+    // The slot's mapped log-probability results: for a window's columns or a checked chunk's.
+    void lp_room(Slot& s) {
+        if (s.lp)
+            return;
+        const int capacity = std::max(kMaxColumns, copy_window_limit());
+        void* h = nullptr;
+        TORCH_CUDA_CHECK(
+            cudaHostAlloc(&h, static_cast<size_t>(capacity) * (sizeof(kernels::LogprobResult) + sizeof(int32_t)),
+                          cudaHostAllocMapped));
+        s.lp = static_cast<kernels::LogprobResult*>(h);
+        TORCH_CUDA_CHECK(cudaHostGetDevicePointer(&h, s.lp, 0));
+        s.lp_device = static_cast<kernels::LogprobResult*>(h);
+        s.lp_capacity = capacity;
+    }
+
+    // kernels::logprobs of n columns of logits from x into results at .. at + n - 1, of the tokens there.
+    void enqueue_logprobs(Slot& s, const float* x, int n, int top, int at) {
+        const int used = cfg.n_vocab_used > 0 ? cfg.n_vocab_used : cfg.n_vocab;
+        kernels::logprobs(x, used, cfg.n_vocab, n, reinterpret_cast<const int32_t*>(s.lp_device + s.lp_capacity) + at,
+                          top, s.lp_device + at, stream);
+    }
+
+    void keep_row(Slot& s, const float* x) {
+        const size_t bytes = sizeof(float) * static_cast<size_t>(cfg.n_vocab);
+        if (!s.kept_row)
+            TORCH_CUDA_CHECK(cudaMalloc(&s.kept_row, bytes));
+        TORCH_CUDA_CHECK(cudaMemcpyAsync(s.kept_row, x, bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void keep_logits(Slot& s, int column) {
+        if (s.last_logits == nullptr || column < 0 || column >= s.window)
+            throw Error("Keep a column of the last window, before accept().");
+        if (output_index && s.last_logits == cols[0].logits)
+            throw Error("Log-probabilities need every logit; this model holds the greedy output index.");
+        keep_row(s, s.last_logits + int64_t{column} * cfg.n_vocab);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
     // What f enqueues on the stream, recorded as a graph (nothing is kept when f throws; the stream stays usable).
     template <class F>
     cudaGraphExec_t capture(F&& f) {
@@ -3245,6 +3310,24 @@ struct Model::Impl {
             while (const int c = child(path.back()))
                 path.push_back(c);
             const int right = static_cast<int>(path.size()) - 1;
+            s.lp_count = 0;
+            if (s.lp_top >= 0) {  // Model::set_logprobs: the kept columns' (their predictions), before keep_columns()
+                lp_room(s);
+                const float* logits = chunk.xn;
+                auto* lp_tokens = reinterpret_cast<int32_t*>(s.lp + s.lp_capacity);
+                for (size_t i = 0; i < path.size(); ++i)
+                    lp_tokens[i] = predictions[static_cast<size_t>(path[i])];
+                if (tree)
+                    for (size_t i = 0; i < path.size(); ++i)
+                        enqueue_logprobs(s, logits + static_cast<size_t>(path[i]) * cfg.n_vocab, 1, s.lp_top,
+                                         static_cast<int>(i));
+                else
+                    enqueue_logprobs(s, logits, static_cast<int>(path.size()), s.lp_top, 0);
+                keep_row(s, logits + static_cast<size_t>(path.back()) * cfg.n_vocab);
+                TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+                TORCH_CUDA_CHECK(cudaGetLastError());
+                s.lp_count = static_cast<int>(path.size());
+            }
             const bool match = right == n - 1;
             if (!match) {
                 restore_state(s, undo, window_start);
@@ -3895,6 +3978,26 @@ std::span<uint32_t> Model::allowed() {
 void Model::constrain(int column) {
     const auto on = stream_lock();  // it rewrites the window's logits: after accept()'s replay, if one runs
     impl_->constrain(impl_->at(slot_), column);
+}
+
+std::span<const kernels::LogprobResult> Model::logprobs(int first, int n, std::span<const int32_t> tokens, int top,
+                                                        bool kept) {
+    const std::lock_guard on(impl_->gpu);
+    return impl_->logprobs(impl_->at(slot_), first, n, tokens, top, kept);
+}
+
+void Model::set_logprobs(int top) noexcept {
+    impl_->at(slot_).lp_top = top;
+}
+
+std::span<const kernels::LogprobResult> Model::chunk_logprobs() const noexcept {
+    const auto& s = impl_->at(slot_);
+    return {s.lp, static_cast<size_t>(s.lp_count)};
+}
+
+void Model::keep_logits(int column) {
+    const std::lock_guard on(impl_->gpu);
+    impl_->keep_logits(impl_->at(slot_), column);
 }
 
 const std::string& Model::error() const noexcept {
