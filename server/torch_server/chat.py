@@ -478,6 +478,22 @@ class Output:
         return ""
 
 
+class TextOutput(Output):
+    """The ids of a /v1/completions answer to text: all of it content as decode() gives it (no reasoning, no calls,
+    leading newlines kept), stop strings found as Output finds them."""
+
+    def __init__(self, chat, stop_strings):
+        super().__init__(chat, False, stop_strings)
+        self.started = True
+
+    def feed(self, token):
+        out = {"reasoning": "", "content": ""}
+        if not self.stopped:
+            self.tokens += 1
+            out["content"] = self._content(self.decoders["content"].decode(self._bytes(token)))
+        return out
+
+
 class GlimmerOutput(Output):
     """Output for Muse Glimmer's messages. The generation prompt ends with <|start|>assistant; the model writes
     messages ` to=RECIPIENT<|message|>TEXT`, each closed by <|eom|> (another one follows, after <|start|>assistant) or

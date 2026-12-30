@@ -576,7 +576,7 @@ class Basic(unittest.TestCase):
                                         {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", {"messages": USER},
                                         {"Host": "evil.example:80"})[0], 403)
-        self.assertEqual(self.s.request("POST", "/v1/completions", {"prompt": "x"})[0], 404)
+        self.assertEqual(self.s.request("POST", "/v1/embeddings", {"input": "x"})[0], 404)
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", raw=b"{not json")[0], 400)
 
     def test_detokenizer_equals_library(self):

@@ -67,10 +67,9 @@ on where no option reaches (C API callers set `fast_prefill`, ABI 2).
 | Endpoint | |
 | --- | --- |
 | `POST /v1/chat/completions` | Streamed (server-sent events) or not |
+| `POST /v1/completions` | A prompt as it is, without the chat template: [Completions](#completions) |
 | `GET /v1/models` | The one model, by the id `--model-name` gives (default: from the file name), with `context_length` (`--context`) |
 | `GET /health` | `{"status": "ok", "queued": N}` |
-
-There is no `/v1/completions`.
 
 ## Requests
 
@@ -107,6 +106,25 @@ Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `
 `tool_choice` that names none of the request's tools, `n` above 128 (or above `--queue` when sampled), `top_logprobs` outside 0 to 20 or without
 `logprobs: true`, a `logit_bias` outside the limits above, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
+
+## Completions
+
+`POST /v1/completions` continues a prompt as it is: no chat template, no reasoning or tool calls, the same engine
+path as chat requests.
+
+- `prompt`: a string (encoded with the model's tokenizer; special tokens' text becomes those tokens) or a list of
+  token ids; one prompt per request (a list of one is taken as it).
+- `max_tokens` (default 16), `temperature`, `top_p`, `top_k`, `min_p`, the penalties, `seed`, `stop`, `n`,
+  `logit_bias`, `stream`, `stream_options.include_usage` and `torch` as on `/v1/chat/completions`, with the model's
+  sampling defaults.
+- `logprobs`: 0 to 20 (the legacy form): `choices[].logprobs` is `{"tokens", "token_logprobs", "top_logprobs",
+  "text_offset"}`, `top_logprobs` that many tokens each (as an object of text to log-probability), the values the
+  same raw model's as chat's. `echo: true` puts the prompt's text before the answer's; not with `logprobs` (400).
+  `suffix` and `best_of` above 1 are refused.
+- The answer is `{"object": "text_completion", "choices": [{"text", "index", "logprobs", "finish_reason"}], "usage"}`
+  with `torch` and `timings` as for chat; a stream sends `text_completion` chunks with the text since the last one,
+  then `usage` and `[DONE]`. The answer's text keeps leading newlines, and an end token adds none.
+- All but the prompt's last token are its stable part, so a later prompt that starts with this one restores it.
 
 ## Images
 

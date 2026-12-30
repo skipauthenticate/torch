@@ -14,6 +14,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
   logits before the token is chosen). Such a request decodes one token at a time; log-probabilities stay the raw
   model's. C API ABI 11: `logit_bias_ids`, `logit_bias_values` and `n_logit_bias`. Requests without a bias give the
   same tokens and logits as before.
+- `POST /v1/completions`: a prompt (a string or token ids) as it is, without the chat template, with max_tokens,
+  sampling, stop, seed, n, logit_bias, streams, legacy `logprobs` and `echo` ([server.md](docs/server.md)).
 
 ### Fixed
 

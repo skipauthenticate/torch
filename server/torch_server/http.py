@@ -1,4 +1,4 @@
-"""The HTTP side: POST /v1/chat/completions (streamed or not), GET /v1/models, GET /health.
+"""The HTTP side: POST /v1/chat/completions and /v1/completions (streamed or not), GET /v1/models, GET /health.
 
 Standard library only. HTTP threads parse and check requests; worker threads, one per engine slot, run them from one
 short queue (429 when it is full), each request in a slot of its own. A worker polls its client's socket between
@@ -21,7 +21,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import engine as E
-from .chat import END_THINK, NAME, ChatError
+from .chat import END_THINK, NAME, ChatError, TextOutput
 
 log = logging.getLogger("torch_server")
 
@@ -205,6 +205,7 @@ class Job:
         self.constraint = constraint  # grammar.Constraint: a JSON answer
         self.events = queue.Queue()  # (job, event): one queue for a request's choices
         self.indices = [0]  # the choices this job answers: several when they are all the same (greedy n > 1)
+        self.text, self.echo = False, None  # /v1/completions; its prompt's text, when the answer repeats it
         self.gone = False  # the client closed its connection (seen by a write or a poll)
         self.gone_at = None  # (time, tokens the engine had generated) when that was seen
         self.stopped = False  # another choice of the request failed or was cancelled: this one stops too
@@ -484,8 +485,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         try:
             self._check(True)
-            if self.path != "/v1/chat/completions":
-                raise RequestError(404, f"There is no POST {self.path}; the server has /v1/chat/completions.")
+            if self.path not in ("/v1/chat/completions", "/v1/completions"):
+                raise RequestError(404, f"There is no POST {self.path}; the server has /v1/chat/completions and "
+                                        "/v1/completions.")
             length = self.headers.get("Content-Length")
             if length is None or not length.isdigit():
                 raise RequestError(411, "Send a Content-Length header with the request body.")
@@ -500,7 +502,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict):
                 raise RequestError(400, "The request body must be a JSON object.")
-            jobs, stream, usage = self._prepare(body)
+            prepare = self._prepare if self.path == "/v1/chat/completions" else self._prepare_text
+            jobs, stream, usage = prepare(body)
             self.server.submit(jobs)
         except RequestError as e:
             self.close_connection = True
@@ -546,7 +549,6 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("top_logprobs") is not None and not logprobs:
             raise RequestError(400, "top_logprobs needs logprobs: true.", "top_logprobs")
         top = _number(body, "top_logprobs", 0, E.MAX_TOP_LOGPROBS, 0, integer=True) if logprobs else None
-        bias = _logit_bias(body.get("logit_bias"), len(s.chat.bytes))
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise RequestError(400, "messages must be a non-empty list.", "messages")
@@ -600,58 +602,11 @@ class Handler(BaseHTTPRequestHandler):
         except ChatError as e:
             raise RequestError(400, str(e), "messages") from None
 
-        # limits before any GPU work
-        room = s.engine.context - len(ids)
-        if room < 1:
-            raise RequestError(400, f"The prompt is {len(ids):,} tokens; the server's context holds {s.engine.context:,}.",
-                               "messages", "context_length_exceeded")
-        asked = body.get("max_completion_tokens", body.get("max_tokens"))
-        if asked is not None:
-            asked = _number({"max_tokens": asked}, "max_tokens", 1, 1 << 30, None, integer=True)
-            if asked > room:
-                raise RequestError(400, f"The prompt ({len(ids):,} tokens) and max_tokens ({asked:,}) are more than the "
-                                        f"server's context of {s.engine.context:,} tokens.", "max_tokens",
-                                   "context_length_exceeded")
-        max_tokens = asked if asked is not None else min(room, s.max_tokens_default or room)
-
-        # sampling
-        defaults = s.chat.defaults  # the model card's sampling
-        temperature = _number(body, "temperature", 0.0, 2.0, defaults["temperature"])
-        params = {
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": _number(body, "top_p", 0.0, 1.0, defaults["top_p"], low_open=True),
-            "top_k": _number(body, "top_k", 0, 1 << 20, defaults["top_k"], integer=True),
-            "min_p": _number(body, "min_p", 0.0, 1.0, 0.0),
-            "presence_penalty": _number(body, "presence_penalty", -2.0, 2.0, 0.0),
-            "frequency_penalty": _number(body, "frequency_penalty", -2.0, 2.0, 0.0),
-            "repetition_penalty": _number(body, "repetition_penalty", 0.0, 10.0, 1.0, low_open=True),
-            "stop_ids": list(s.chat.end_ids),
-            "images": [(rgb, w, h, start) for (rgb, w, h), start in zip(images, starts)],
-        }
-        penalties = (params["presence_penalty"] != 0 or params["frequency_penalty"] != 0
-                     or params["repetition_penalty"] != 1)
-        params["sample"] = temperature > 0 or penalties  # temperature 0 without penalties: the greedy argmax
-        seed = body.get("seed")
-        if seed is not None:
-            if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 1 << 64:
-                raise RequestError(400, "seed must be a whole number from 0 to 2^64 - 1.", "seed")
-        elif params["sample"]:
-            seed = secrets.randbits(64)  # a new seed per request, returned in the answer
-        params["seed"] = seed
-        ext = body.get("torch") or {}
-        if not isinstance(ext, dict):
-            raise RequestError(400, "torch must be an object of this server's extensions.", "torch")
+        params, stops, ext = self._params(body, ids, "messages", s.max_tokens_default)
+        params["images"] = [(rgb, w, h, start) for (rgb, w, h), start in zip(images, starts)]
         # a shared system prompt and tools: a new conversation with the same ones restores them (saved prefixes). The
         # last system block only: each saved block holds its own state, and one per request keeps 0.8.6's memory use.
         params["checkpoints"] = [(end, 1) for end in s.chat.system_boundaries(ids, stable)[-1:]]
-        params["speculative"] = s.engine.has_draft and ext.get("speculative", True) is not False and not bias
-        if bias:  # one token a window
-            params["logit_bias"] = bias
-        stop = body.get("stop")
-        stops = [stop] if isinstance(stop, str) else (stop or [])
-        if not isinstance(stops, list) or len(stops) > 16 or not all(isinstance(x, str) and x for x in stops):
-            raise RequestError(400, "stop must be a string or a list of up to 16 non-empty strings.", "stop")
 
         stream = body.get("stream") is True
         long_copy = ext.get("long_copy", False)
@@ -660,6 +615,7 @@ class Handler(BaseHTTPRequestHandler):
         params["long_copy"] = long_copy and params["speculative"] and not (stream or stops or schemas or params["sample"])
         options = body.get("stream_options") or {}
         usage = stream and isinstance(options, dict) and options.get("include_usage") is True
+
         def new_constraint():
             if not json_format or forcing:  # a forced call is the answer: no JSON this turn
                 return None
@@ -693,6 +649,124 @@ class Handler(BaseHTTPRequestHandler):
         job.end = s.chat.encode("\n") + [END_THINK]  # as the model ends its reasoning
         job.id = "chatcmpl-" + uuid.uuid4().hex
         return [job] if n == 1 else self._choices(job, n, new_output, new_constraint), stream, usage
+
+    def _prepare_text(self, body):
+        """POST /v1/completions: a prompt (a string or token ids) as it is, no chat template."""
+        s = self.server
+        for key in ("suffix", "best_of"):
+            if body.get(key) not in (None, "", 1):
+                raise RequestError(400, f"{key} is not supported by this server.", key)
+        prompt = body.get("prompt")
+        if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
+            prompt = prompt[0]  # one prompt, in a list
+        if isinstance(prompt, str) and prompt:
+            ids = s.chat.encode(prompt)
+        elif (isinstance(prompt, list) and prompt
+              and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < len(s.chat.bytes) for t in prompt)):
+            ids = list(prompt)
+        else:
+            raise RequestError(400, f"prompt must be a non-empty string or list of token ids below "
+                                    f"{len(s.chat.bytes):,}; one prompt per request.", "prompt")
+        if not ids:
+            raise RequestError(400, "The prompt has no tokens.", "prompt")
+        n = _number(body, "n", 1, 128, 1, integer=True)
+        logprobs = body.get("logprobs")
+        if logprobs is not None:
+            logprobs = _number(body, "logprobs", 0, E.MAX_TOP_LOGPROBS, None, integer=True)
+        echo = body.get("echo", False)
+        if not isinstance(echo, bool):
+            raise RequestError(400, "echo must be true or false.", "echo")
+        if echo and logprobs is not None:
+            raise RequestError(400, "echo with logprobs is not supported (the prompt's log-probabilities).", "echo")
+        params, stops, ext = self._params(body, ids, "prompt", 16)
+        params["checkpoints"], params["long_copy"] = [], False
+        if logprobs is not None:
+            params["top_logprobs"] = logprobs
+        stream = body.get("stream") is True
+        options = body.get("stream_options") or {}
+        usage = stream and isinstance(options, dict) and options.get("include_usage") is True
+
+        def new_output():
+            return TextOutput(s.chat, stops)
+
+        # the stable prompt: all but the last token, which goes in as a window (a later prompt that starts with this
+        # one resumes there)
+        job = Job(self.connection, ids, len(ids) - 1, params, new_output())
+        job.top, job.text, job.echo = logprobs, True, (s.chat.decode(ids) if echo else None)
+        job.ext, job.thinking, job.created = ext, False, int(time.time())
+        job.force = job.limit = None
+        job.id = "cmpl-" + uuid.uuid4().hex
+        return [job] if n == 1 else self._choices(job, n, new_output, lambda: None), stream, usage
+
+    @staticmethod
+    def _legacy_logprobs(job, entries, offset):
+        """A completion choice's logprobs: tokens, token_logprobs, top_logprobs and text_offset (each token's start in
+        the choice's text, from offset), or None without logprobs."""
+        if job.top is None:
+            return None
+        out = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []}
+        for e in entries:
+            out["tokens"].append(e["token"])
+            out["token_logprobs"].append(e["logprob"])
+            out["top_logprobs"].append({t["token"]: t["logprob"] for t in e["top_logprobs"]})
+            out["text_offset"].append(offset)
+            offset += len(e["token"])
+        return out
+
+    def _params(self, body, ids, param, default_max):
+        """The engine parameters both endpoints share, checked before any GPU work: max_tokens (default_max or what
+        the context has left), sampling, seed, logit_bias and speculation; with the stop strings and the torch
+        extensions. param: the prompt's field, for errors."""
+        s = self.server
+        room = s.engine.context - len(ids)
+        if room < 1:
+            raise RequestError(400, f"The prompt is {len(ids):,} tokens; the server's context holds {s.engine.context:,}.",
+                               param, "context_length_exceeded")
+        asked = body.get("max_completion_tokens", body.get("max_tokens"))
+        if asked is not None:
+            asked = _number({"max_tokens": asked}, "max_tokens", 1, 1 << 30, None, integer=True)
+            if asked > room:
+                raise RequestError(400, f"The prompt ({len(ids):,} tokens) and max_tokens ({asked:,}) are more than the "
+                                        f"server's context of {s.engine.context:,} tokens.", "max_tokens",
+                                   "context_length_exceeded")
+        max_tokens = asked if asked is not None else min(room, default_max or room)
+
+        # sampling
+        defaults = s.chat.defaults  # the model card's sampling
+        temperature = _number(body, "temperature", 0.0, 2.0, defaults["temperature"])
+        params = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": _number(body, "top_p", 0.0, 1.0, defaults["top_p"], low_open=True),
+            "top_k": _number(body, "top_k", 0, 1 << 20, defaults["top_k"], integer=True),
+            "min_p": _number(body, "min_p", 0.0, 1.0, 0.0),
+            "presence_penalty": _number(body, "presence_penalty", -2.0, 2.0, 0.0),
+            "frequency_penalty": _number(body, "frequency_penalty", -2.0, 2.0, 0.0),
+            "repetition_penalty": _number(body, "repetition_penalty", 0.0, 10.0, 1.0, low_open=True),
+            "stop_ids": list(s.chat.end_ids),
+        }
+        penalties = (params["presence_penalty"] != 0 or params["frequency_penalty"] != 0
+                     or params["repetition_penalty"] != 1)
+        params["sample"] = temperature > 0 or penalties  # temperature 0 without penalties: the greedy argmax
+        seed = body.get("seed")
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 1 << 64:
+                raise RequestError(400, "seed must be a whole number from 0 to 2^64 - 1.", "seed")
+        elif params["sample"]:
+            seed = secrets.randbits(64)  # a new seed per request, returned in the answer
+        params["seed"] = seed
+        ext = body.get("torch") or {}
+        if not isinstance(ext, dict):
+            raise RequestError(400, "torch must be an object of this server's extensions.", "torch")
+        bias = _logit_bias(body.get("logit_bias"), len(s.chat.bytes))
+        params["speculative"] = s.engine.has_draft and ext.get("speculative", True) is not False and not bias
+        if bias:  # one token a window
+            params["logit_bias"] = bias
+        stop = body.get("stop")
+        stops = [stop] if isinstance(stop, str) else (stop or [])
+        if not isinstance(stops, list) or len(stops) > 16 or not all(isinstance(x, str) and x for x in stops):
+            raise RequestError(400, "stop must be a string or a list of up to 16 non-empty strings.", "stop")
+        return params, stops, ext
 
     def _choices(self, job, n, new_output, new_constraint):
         """The jobs of n choices. Greedy ones are all the same: one job answers them all. Sampled choice i is the
@@ -801,6 +875,12 @@ class Handler(BaseHTTPRequestHandler):
             usages.append((job, usage))
             if extra is None:
                 extra = parts
+            if job.text:
+                echo = job.echo or ""
+                choices += [{"text": echo + job.output.text["content"], "index": i,
+                             "logprobs": self._legacy_logprobs(job, job.logprobs, len(echo)),
+                             "finish_reason": self._finish_reason(job, stats)} for i in job.indices]
+                continue
             msg = {"role": "assistant", "content": job.output.text["content"]}
             if job.thinking or job.output.text["reasoning"]:
                 msg["reasoning_content"] = job.output.text["reasoning"].strip()
@@ -810,19 +890,32 @@ class Handler(BaseHTTPRequestHandler):
                          "logprobs": self._logprobs(job, job.logprobs)} for i in job.indices]
         if len(jobs) > 1:  # each sampled choice's seed
             extra["torch"]["seeds"] = [j.params["seed"] for j in jobs]
-        self._json(200, {"id": jobs[0].id, "object": "chat.completion", "created": jobs[0].created,
+        kind = "text_completion" if jobs[0].text else "chat.completion"
+        self._json(200, {"id": jobs[0].id, "object": kind, "created": jobs[0].created,
                          "model": self.server.model_name, "choices": sorted(choices, key=lambda c: c["index"]),
                          "usage": self._usage(usages)} | extra)
 
     def _stream(self, jobs, include_usage):
         first = jobs[0]
+        offsets = {}  # completions: each job's text sent so far, for text_offset
+
+        def text_choices(job, delta, finish, logprobs):
+            text, at = delta.get("content", ""), offsets.get(job, 0)
+            offsets[job] = at + len(text)
+            return [{"text": text, "index": i, "logprobs": self._legacy_logprobs(job, logprobs, at),
+                     "finish_reason": finish} for i in job.indices]
 
         def chunk(job, delta, finish=None, usage=None, extra=None, logprobs=()):
-            body = {"id": first.id, "object": "chat.completion.chunk", "created": first.created,
-                    "model": self.server.model_name,
-                    "choices": [] if delta is None else [{"index": i, "delta": delta, "finish_reason": finish,
-                                                          "logprobs": self._logprobs(job, logprobs)}
-                                                         for i in job.indices]}
+            if job.text:
+                body = {"id": first.id, "object": "text_completion", "created": first.created,
+                        "model": self.server.model_name,
+                        "choices": [] if delta is None else text_choices(job, delta, finish, logprobs)}
+            else:
+                body = {"id": first.id, "object": "chat.completion.chunk", "created": first.created,
+                        "model": self.server.model_name,
+                        "choices": [] if delta is None else [{"index": i, "delta": delta, "finish_reason": finish,
+                                                              "logprobs": self._logprobs(job, logprobs)}
+                                                             for i in job.indices]}
             if usage is not None:
                 body["usage"] = usage
             if extra is not None:
@@ -851,7 +944,10 @@ class Handler(BaseHTTPRequestHandler):
             for j in jobs:
                 j.mark_gone()
         for job in jobs:
-            send(chunk(job, {"role": "assistant", "content": ""}))
+            if not job.text:
+                send(chunk(job, {"role": "assistant", "content": ""}))
+            elif job.echo:
+                send(chunk(job, {"content": job.echo}))
         quiet, usages = time.monotonic(), []
         for job, ev in self._events(jobs):
             if ev[0] == "prefill" and job is first:
