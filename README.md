@@ -80,7 +80,7 @@ Qwen4-35B-A3B is the fastest of the three.
 <sub>Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context: decoding three kinds
 of 256-token greedy answer, then reading 4,096-token prompts, the median of three requests each. Code review and prose
 are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.1
-on the command line unless a model says otherwise; 0.9.2 measures the same.
+on the command line unless a model says otherwise; 0.9.2 and 0.9.3 measure the same.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
