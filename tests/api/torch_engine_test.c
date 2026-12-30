@@ -67,6 +67,8 @@ static int on_tokens(void* user, const int32_t* t, int32_t n) {
     pthread_mutex_lock(&r->lock);
     for (int32_t i = 0; i < n && r->count < 4096; ++i)
         r->tokens[r->count++] = t[i];
+    if (r->cancel_count < 0 && r->count >= -r->cancel_count && !r->triggered) /* from this thread, at once */
+        r->triggered = 1, torch_engine_cancel(r->engine);
     if (r->cancel_count > 0 && r->count >= r->cancel_count && !r->triggered)
         r->triggered = 1, pthread_cond_signal(&r->wake);
     pthread_mutex_unlock(&r->lock);
@@ -151,7 +153,8 @@ static torch_engine_params params(int sample, uint64_t seed, int speculative) {
     return p;
 }
 
-/* Runs one request; with cancel_fed or cancel_count > 0 a second thread cancels it there. */
+/* Runs one request; with cancel_fed or cancel_count > 0 a second thread cancels it there, with cancel_count < 0 the
+ * tokens callback once -cancel_count tokens are in. */
 static torch_engine_status run(torch_engine* e, const int32_t* ids, int32_t n, int32_t stable,
                                const torch_engine_params* p, Run* r, torch_engine_stats* s, int32_t cancel_fed,
                                int32_t cancel_count) {
@@ -280,8 +283,7 @@ int main(int argc, const char** argv) {
     check(run(e, p1, n1, stable1, &greedy, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1),
           "then the same request = an uncancelled run");
     printf("  it kept %d tokens\n", s.cached_tokens);
-    /* cancels after the first token: the request reads the cancel after its next window, which takes up to 17 of the
-     * 32 tokens with a block drafter's tree */
+    /* cancels after the first token: from another thread the cancel can come after the next window's pass started */
     check(run(e, p1, n1, stable1, &greedy, &a, &s, 0, 1) == TORCH_ENGINE_CANCELLED && a.count < g1.count,
           "cancel from another thread mid-decode (greedy)");
     check(run(e, p1, n1, stable1, &greedy, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1),
@@ -289,6 +291,13 @@ int main(int argc, const char** argv) {
     check(run(e, p1, n1, stable1, &sampled1, &a, &s, 0, 1) == TORCH_ENGINE_CANCELLED && a.count < s1.count,
           "cancel from another thread mid-decode (seeded)");
     printf("  cancelled after %d of %d tokens, %.2f tokens per window\n", a.count, s1.count, s.tokens_per_window);
+    /* a cancel made before the next window's pass (here in the tokens callback, after the first token) ends the
+     * request without that window, whatever the drafts */
+    check(run(e, p1, n1, stable1, &greedy, &a, &s, 0, -1) == TORCH_ENGINE_CANCELLED && a.count == 1,
+          "cancel from the tokens callback: no window after it (greedy)");
+    check(run(e, p1, n1, stable1, &sampled1, &b, &s, 0, -1) == TORCH_ENGINE_CANCELLED && b.count == 1,
+          "cancel from the tokens callback: no window after it (seeded)");
+    printf("  %d and %d tokens\n", a.count, b.count);
     check(run(e, p1, n1, stable1, &sampled1, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &s1),
           "then the same request = an uncancelled run");
     /* ABI 8: constrained requests run one token at a time, speculative or not. */

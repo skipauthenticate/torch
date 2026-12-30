@@ -7,6 +7,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `torch_engine_cancel()` ends a speculative request before its next window's pass, once that window's drafts are
+  made, instead of after it: a cancel let up to one more window of tokens through (about 30 with Glimmer's block
+  drafter). Uncancelled requests give the same tokens and logits.
+
 - The server's exported tokenizer folder is removed on SIGTERM (a systemd stop) as well as on a normal exit, and a
   start removes the folders of servers that were killed outright. Before, every stop left about 12 MB in the
   temporary directory.

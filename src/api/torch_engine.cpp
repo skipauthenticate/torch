@@ -38,7 +38,7 @@ struct torch_engine {
     std::vector<char> busy;         // the slots running a request
     std::vector<uint64_t> used;     // when each slot last took a request
     uint64_t clock = 0;
-    std::atomic<uint64_t> cancels{0};  // torch_engine_cancel()s: a request reads it after each window and chunk
+    std::atomic<uint64_t> cancels{0};  // torch_engine_cancel()s: read after each window and chunk, and before a pass
     std::map<std::thread::id, std::string> errors;  // the last failure of each thread's calls
     std::map<std::thread::id, torch_engine_stats> last;
 };
@@ -389,6 +389,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             return e->cancels.load() == cancels &&
                    !(on_progress && on_progress(user, static_cast<int32_t>(fed), static_cast<int32_t>(prompt)) != 0);
         };
+        o.cancelled = [&] { return e->cancels.load() != cancels; };
         if (allowed)
             o.on_allowed = [&](std::span<uint32_t> bits, int32_t unmasked) {
                 return allowed(user, bits.data(), static_cast<int32_t>(bits.size()), unmasked) == 0;

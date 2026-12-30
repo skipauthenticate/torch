@@ -200,8 +200,9 @@ TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine,
                                                            torch_engine_on_progress on_progress, void* user,
                                                            torch_engine_stats* stats);
 
-/* From any thread: the running requests stop before their next window or chunk and return
- * TORCH_ENGINE_CANCELLED. Without a running request it does nothing. */
+/* From any thread: the running requests stop before their next window or chunk (a speculative request once its drafts
+ * for the next window are made, before that window's pass) and return TORCH_ENGINE_CANCELLED. Without a running
+ * request it does nothing. */
 TORCH_ENGINE_API void torch_engine_cancel(torch_engine* engine);
 
 /* Starts new, empty sequences in every slot and drops every saved prefix: the checkpoints in memory and on disk

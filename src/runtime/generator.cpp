@@ -543,7 +543,7 @@ Result Generator::generate(const Request& r, const Observer& o) {
             }
             return short_copy;
         };
-        while (sequence.size() < total && !(out.cancelled = cancel_now)) {
+        while (sequence.size() < total && !(out.cancelled = cancel_now || (o.cancelled && o.cancelled()))) {
             const int p = m_.position();           // the window's first position, that of sequence.back()
             int use = static_cast<int>(d.size());  // drafts to verify
             // Other slots decode too: their windows share the pass's columns. This one offers its drafts, at most
