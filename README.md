@@ -116,8 +116,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 - **The chat API:** streaming, thinking (`reasoning_content`, with a token limit), tool calls (forced ones too), JSON
-  answers that follow a schema, stop strings, seeds and token log-probabilities. Your client runs the tools.
-  [Server guide](docs/server.md)
+  answers that follow a schema, stop strings, seeds, token log-probabilities, `n` choices and `logit_bias`, plus
+  `/v1/completions` and an optional `/metrics`. Your client runs the tools. [Server guide](docs/server.md)
 - **Images** with Qwen4-35B-A3B: `image_url` parts with base64 data URLs, as in the OpenAI API.
   [Images](docs/server.md#images)
 - **Several requests at once:** `--slots 4` decodes about 100 tok/s together with Qwen4-35B-A3B, and each request gets
