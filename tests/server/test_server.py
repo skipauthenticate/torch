@@ -94,14 +94,14 @@ def look(url, text="What is in the picture?"):
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
                  prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
-                 kv_tokens=0, chat=None):
+                 kv_tokens=0, chat=None, metrics=False):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
                                vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
                                kv_tokens=kv_tokens)
         self.server = Server(("127.0.0.1", 0), chat or CHAT, self.engine, "test-model", api_key, queue, max_tokens,
-                             slots=self.engine.slots)
+                             slots=self.engine.slots, metrics=metrics)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -631,6 +631,40 @@ class LogitBias(unittest.TestCase):
                      {str(vocab): 1}, {str(i): 1 for i in range(1025)}):
             status, r = self.s.chat({"logit_bias": bias})
             self.assertEqual((status, r["error"]["param"]), (400, "logit_bias"), bias)
+
+
+class Metrics(unittest.TestCase):
+    def test_off_by_default(self):
+        s = Running()
+        try:
+            self.assertEqual(s.request("GET", "/metrics")[0], 404)
+        finally:
+            s.close()
+
+    def test_counters_and_gauges(self):
+        s = Running(slots=2, metrics=True)
+        try:
+            ids = answer("A secret answer.")
+            self.assertEqual(s.chat({"reasoning_effort": "none", "temperature": 0})[0], 200)
+            self.assertEqual(s.chat({"temperature": 9})[0], 400)
+            self.assertEqual(s.request("POST", "/v1/completions", {"prompt": "A secret prompt", "temperature": 0,
+                                                                   "max_tokens": 100})[0], 200)
+            status, text = s.request("GET", "/metrics")
+            self.assertEqual(status, 200)
+            values = {line.rsplit(" ", 1)[0]: float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
+                      if line and not line.startswith("#")}
+            prompt = len(CHAT.prompt(USER, False, None)[0]) + len(CHAT.encode("A secret prompt"))
+            self.assertEqual(values, values | {
+                'torch_requests_total{endpoint="chat",code="200"}': 1,
+                'torch_requests_total{endpoint="chat",code="400"}': 1,
+                'torch_requests_total{endpoint="completions",code="200"}': 1,
+                'torch_engine_runs_total{status="ok"}': 2, "torch_prompt_tokens_total": prompt,
+                "torch_generated_tokens_total": 2 * len(ids), "torch_slots": 2, "torch_slots_busy": 0,
+                "torch_queue_length": 0})
+            self.assertGreater(values["torch_decode_seconds_total"], 0)
+            self.assertNotIn("secret", text)  # numbers only
+        finally:
+            s.close()
 
 
 class Choices(unittest.TestCase):

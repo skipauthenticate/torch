@@ -61,8 +61,8 @@ def _logit_bias(bias, vocab):
     """logit_bias: {"token id": value from -100 to 100} as (id, value) pairs, the zeros left out; [] when absent."""
     if bias is None:
         return []
-    message = (f"logit_bias must be an object of up to 1,024 token ids below {vocab:,} (as strings) and values from -100 "
-               "to 100.")
+    message = (f"logit_bias must be an object of up to 1,024 token ids below {vocab:,} (as strings) and values from "
+               "-100 to 100.")
     if not isinstance(bias, dict) or len(bias) > 1024:
         raise RequestError(400, message, "logit_bias")
     out = []
@@ -243,12 +243,70 @@ class Job:
         return self.gone
 
 
+class Metrics:
+    """GET /metrics (--metrics): counters and gauges in Prometheus' text format. Numbers only: never a request's
+    content, prompt or token ids."""
+
+    COUNTERS = (("prompt_tokens", "Prompt tokens of the engine's runs, restored ones included"),
+                ("cached_tokens", "Prompt tokens restored from a saved prefix or the slot's last prompt"),
+                ("generated_tokens", "Tokens the engine generated"),
+                ("prefill_seconds", "Seconds the engine spent on prompts"),
+                ("decode_seconds", "Seconds the engine spent generating"))
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = {}  # (endpoint, HTTP status) -> answered requests
+        self.runs = {}  # status -> engine runs (a request's choices and calls each)
+        self.totals = dict.fromkeys([name for name, _ in self.COUNTERS], 0)
+        self.busy = 0
+
+    def request(self, endpoint, status):
+        with self.lock:
+            self.requests[endpoint, status] = self.requests.get((endpoint, status), 0) + 1
+
+    def run(self, status, stats):
+        with self.lock:
+            self.runs[status] = self.runs.get(status, 0) + 1
+            if stats is not None:
+                t = self.totals
+                t["prompt_tokens"] += stats.prompt_tokens
+                t["cached_tokens"] += stats.cached_tokens
+                t["generated_tokens"] += stats.generated_tokens
+                t["prefill_seconds"] += stats.prompt_seconds
+                t["decode_seconds"] += stats.decode_seconds
+
+    def slot(self, change):
+        with self.lock:
+            self.busy += change
+
+    def text(self, slots, queued):
+        with self.lock:
+            lines = ["# HELP torch_requests_total Requests answered, by endpoint and HTTP status (0: the client left "
+                     "before an answer).", "# TYPE torch_requests_total counter"]
+            lines += [f'torch_requests_total{{endpoint="{e}",code="{c}"}} {n}'
+                      for (e, c), n in sorted(self.requests.items())]
+            lines += ["# HELP torch_engine_runs_total Engine runs (each choice of a request), by how they ended.",
+                      "# TYPE torch_engine_runs_total counter"]
+            lines += [f'torch_engine_runs_total{{status="{k}"}} {n}' for k, n in sorted(self.runs.items())]
+            for name, about in self.COUNTERS:
+                lines += [f"# HELP torch_{name}_total {about}.", f"# TYPE torch_{name}_total counter",
+                          f"torch_{name}_total {self.totals[name]}"]
+            gauges = (("slots", "Engine slots", slots), ("slots_busy", "Slots running a request", self.busy),
+                      ("queue_length", "Requests waiting for a slot", queued))
+            for name, about, value in gauges:
+                lines += [f"# HELP torch_{name} {about}.", f"# TYPE torch_{name} gauge", f"torch_{name} {value}"]
+        return "\n".join(lines) + "\n"
+
+
+RUN_STATUS = {E.OK: "ok", E.CANCELLED: "cancelled"}  # Metrics.run: anything else is an error
+
+
 class Worker(threading.Thread):
     """A thread that calls the engine: one request at a time from the server's queue."""
 
-    def __init__(self, engine, jobs, index, chat):
+    def __init__(self, engine, jobs, index, chat, metrics=None):
         super().__init__(name=f"engine-{index}", daemon=True)
-        self.engine, self.jobs, self.chat = engine, jobs, chat
+        self.engine, self.jobs, self.chat, self.metrics = engine, jobs, chat, metrics
 
     def run(self):
         while True:
@@ -259,6 +317,8 @@ class Worker(threading.Thread):
                 job.put("done", E.CANCELLED, None, None)
                 continue
             job.put("started")
+            if self.metrics:
+                self.metrics.slot(1)
 
             def on_tokens(tokens, job=job):
                 job.generated += len(tokens)
@@ -293,6 +353,9 @@ class Worker(threading.Thread):
             if job.gone_at is not None:  # how fast a closed connection stopped the engine
                 log.info("client gone: the engine stopped %d tokens and %.0f ms after it was seen",
                          job.generated - job.gone_at[1], 1000 * (time.monotonic() - job.gone_at[0]))
+            if self.metrics:
+                self.metrics.slot(-1)
+                self.metrics.run(RUN_STATUS.get(status, "error"), stats)
             job.put("done", status, stats, message)
 
     def generate(self, job, on_tokens, on_progress):
@@ -398,7 +461,7 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, chat, engine, model_name, api_key=None, queue_depth=4, max_tokens_default=None,
-                 max_body=16 << 20, slots=1):
+                 max_body=16 << 20, slots=1, metrics=False):
         super().__init__(address, Handler)
         self.chat, self.engine, self.model_name, self.api_key = chat, engine, model_name, api_key
         self.max_tokens_default, self.max_body = max_tokens_default, max_body
@@ -408,7 +471,8 @@ class Server(ThreadingHTTPServer):
         self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
         self.jobs = queue.Queue(maxsize=queue_depth)
         self.submitting = threading.Lock()
-        self.workers = [Worker(engine, self.jobs, i, chat) for i in range(slots)]
+        self.metrics = Metrics() if metrics else None  # off: no /metrics, and nothing counted
+        self.workers = [Worker(engine, self.jobs, i, chat, self.metrics) for i in range(slots)]
         for w in self.workers:
             w.start()
 
@@ -434,6 +498,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # no prompt text in logs: method, path and status only
         log.info("%s %s", self.address_string(), fmt % args)
+
+    def send_response(self, code, message=None):
+        self.status = code  # the request's status, for Metrics
+        super().send_response(code, message)
 
     # ---- plumbing
 
@@ -474,6 +542,13 @@ class Handler(BaseHTTPRequestHandler):
             self._check(False)
             if self.path in ("/health", "/v1/health"):
                 return self._json(200, {"status": "ok", "queued": self.server.jobs.qsize()})
+            if self.path == "/metrics" and self.server.metrics:
+                data = self.server.metrics.text(len(self.server.workers), self.server.jobs.qsize()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                return self.wfile.write(data)
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [
                     {"id": self.server.model_name, "object": "model", "created": self.server.created,
@@ -483,6 +558,15 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e)
 
     def do_POST(self):  # noqa: N802
+        self.status = 0
+        try:
+            self._post()
+        finally:
+            if self.server.metrics:
+                endpoint = {"/v1/chat/completions": "chat", "/v1/completions": "completions"}.get(self.path, "other")
+                self.server.metrics.request(endpoint, self.status)
+
+    def _post(self):
         try:
             self._check(True)
             if self.path not in ("/v1/chat/completions", "/v1/completions"):

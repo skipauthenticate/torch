@@ -16,6 +16,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
   same tokens and logits as before.
 - `POST /v1/completions`: a prompt (a string or token ids) as it is, without the chat template, with max_tokens,
   sampling, stop, seed, n, logit_bias, streams, legacy `logprobs` and `echo` ([server.md](docs/server.md)).
+- `GET /metrics` with the new `--metrics` flag (off by default): requests, engine runs, prompt, cached and generated
+  tokens, prefill and decode seconds, slots, busy slots and queue length in Prometheus' text format, never request
+  content.
 
 ### Fixed
 

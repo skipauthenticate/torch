@@ -131,6 +131,9 @@ def main(argv=None):
                    help="require 'Authorization: Bearer KEY' (default: $TORCH_SERVER_API_KEY)")
     p.add_argument("--model-name", help="the model id the API reports (default: from --model's file name)")
     p.add_argument("--queue", type=int, default=4, help="requests that may wait for the engine (more: HTTP 429)")
+    p.add_argument("--metrics", action="store_true",
+                   help="serve GET /metrics: counters and gauges in Prometheus' text format, never request content "
+                        "(default: off)")
     p.add_argument("--max-tokens-default", type=int,
                    help="the most tokens a request that gives no max_tokens may generate (default: what the context "
                         "has left)")
@@ -189,7 +192,8 @@ def main(argv=None):
                             a.kv_tokens)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
-        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
+        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots,
+                        metrics=a.metrics)
         logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
                      a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",

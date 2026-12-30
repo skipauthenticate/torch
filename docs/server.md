@@ -70,6 +70,7 @@ on where no option reaches (C API callers set `fast_prefill`, ABI 2).
 | `POST /v1/completions` | A prompt as it is, without the chat template: [Completions](#completions) |
 | `GET /v1/models` | The one model, by the id `--model-name` gives (default: from the file name), with `context_length` (`--context`) |
 | `GET /health` | `{"status": "ok", "queued": N}` |
+| `GET /metrics` | With `--metrics` only (off by default): Prometheus text, counters and gauges, never request content: [Metrics](#metrics) |
 
 ## Requests
 
@@ -362,8 +363,23 @@ reason `length`.
   sends nothing until its answer, so prompts above about 100K tokens need streaming or a client timeout above the
   usual 10 minutes.
 
+## Metrics
+
+`--metrics` serves `GET /metrics` in Prometheus' text format (behind `--api-key` like the rest). Without the flag
+there is no `/metrics` and nothing is counted. Numbers only, never a prompt, an answer or token ids:
+
+| Metric | |
+| --- | --- |
+| `torch_requests_total{endpoint, code}` | Counter: POST requests by endpoint (`chat`, `completions`, `other`) and HTTP status; 0 when the client left before an answer |
+| `torch_engine_runs_total{status}` | Counter: engine runs (each sampled choice, and each call of a request the server continues) that ended `ok`, `cancelled` or with an `error` |
+| `torch_prompt_tokens_total`, `torch_cached_tokens_total` | Counters: the runs' prompt tokens, and those of them restored instead of read |
+| `torch_generated_tokens_total` | Counter: tokens the engine generated |
+| `torch_prefill_seconds_total`, `torch_decode_seconds_total` | Counters: the engine's prompt and generation time |
+| `torch_slots`, `torch_slots_busy`, `torch_queue_length` | Gauges: slots, slots running a request, requests waiting for one |
+
 ## Security
 
+- `/metrics` exists only with `--metrics`, and holds counts and times, no request content.
 - The server listens on 127.0.0.1. Another `--host` needs `--api-key` (`Authorization: Bearer KEY`, compared in
   constant time). There is no TLS.
 - Against web pages posting to a local server: requests must be `Content-Type: application/json` (a browser has to
