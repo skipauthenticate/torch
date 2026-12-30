@@ -88,6 +88,7 @@ There is no `/v1/completions`.
 | `seed` | 0 to 2^64 - 1. Without one, a sampled request gets a new random seed, returned as `torch.seed` |
 | `stop` | A string or up to 16; matched on the answer's text, across tokens and windows |
 | `stream`, `stream_options.include_usage` | |
+| `n` | 1 to 128 choices, default 1. Choice i is exactly the answer the request alone gives: greedy choices are all the same (one run answers them all), and sampled choice i uses seed + i (mod 2^64), so the request with that seed and `n` 1 gives it. Sampled choices run at once in the free slots and wait in the queue together, so there are at most `--queue` of them. `usage` counts the prompt once and every choice's tokens; `torch` and `timings` are choice 0's, and `torch.seeds` lists the sampled choices' seeds. A stream sends each choice's deltas and finish under its `index`, then one `usage` and one `[DONE]` |
 | `reasoning_effort` | `none` turns thinking off; `minimal` and `low` give the template's low, `medium` medium, `high` and `xhigh` its xhigh |
 | `reasoning.enabled`, `reasoning.effort` | Another spelling some clients send: `enabled: false` or `effort: "none"` turns thinking off, and an effort maps as `reasoning_effort`'s does; `reasoning_effort` wins when both are given |
 | `reasoning.max_tokens` | At least 1; default: no limit. The most tokens of thinking before the answer: see [Answers](#answers). Not for Muse Glimmer 1.5 (400) |
@@ -103,7 +104,7 @@ a request turns it off, as in the model's template. Penalties count only the tok
 
 Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
 `logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
-`tool_choice` that names none of the request's tools, `n` above 1, `top_logprobs` outside 0 to 20 or without
+`tool_choice` that names none of the request's tools, `n` above 128 (or above `--queue` when sampled), `top_logprobs` outside 0 to 20 or without
 `logprobs: true`, a non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
 

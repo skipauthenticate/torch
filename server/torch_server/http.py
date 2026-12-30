@@ -5,6 +5,7 @@ short queue (429 when it is full), each request in a slot of its own. A worker p
 windows and prefill chunks (the C API's progress callback) and cancels when the client has gone, also for requests that
 do not stream.
 """
+import copy
 import hmac
 import ipaddress
 import json
@@ -184,13 +185,25 @@ class Job:
     def __init__(self, conn, ids, stable, params, output, constraint=None):
         self.conn, self.ids, self.stable, self.params, self.output = conn, ids, stable, params, output
         self.constraint = constraint  # grammar.Constraint: a JSON answer
-        self.events = queue.Queue()
+        self.events = queue.Queue()  # (job, event): one queue for a request's choices
+        self.indices = [0]  # the choices this job answers: several when they are all the same (greedy n > 1)
         self.gone = False  # the client closed its connection (seen by a write or a poll)
         self.gone_at = None  # (time, tokens the engine had generated) when that was seen
+        self.stopped = False  # another choice of the request failed or was cancelled: this one stops too
         self.generated = 0
         self.top = None  # logprobs: the top_logprobs each entry carries (None: no logprobs)
         self.raw = []  # the engine's entries of the tokens it gives on_tokens next
         self.logprobs, self.sent = [], 0  # the answer's entries (choices[].logprobs.content); those sent in deltas
+
+    def put(self, *event):
+        self.events.put((self, event))
+
+    def choice(self, index, params, output, constraint):
+        """Another choice of the same request (n > 1): the same prompt and queue, its own run."""
+        c = copy.copy(self)
+        c.indices, c.params, c.output, c.constraint = [index], params, output, constraint
+        c.gone, c.gone_at, c.stopped, c.generated, c.raw, c.logprobs, c.sent = False, None, False, 0, [], [], 0
+        return c
 
     def mark_gone(self):
         if not self.gone:
@@ -223,10 +236,10 @@ class Worker(threading.Thread):
             job = self.jobs.get()
             if job is None:
                 return
-            if job.client_gone():
-                job.events.put(("done", E.CANCELLED, None, None))
+            if job.stopped or job.client_gone():
+                job.put("done", E.CANCELLED, None, None)
                 continue
-            job.events.put(("started",))
+            job.put("started")
 
             def on_tokens(tokens, job=job):
                 job.generated += len(tokens)
@@ -237,16 +250,16 @@ class Worker(threading.Thread):
                     if k < len(raw) and raw[k][0] == t and job.output.tokens > counted:  # one entry a completion token
                         job.logprobs.append(_logprob(self.chat, *raw[k]))
                     if delta["reasoning"] or delta["content"]:
-                        job.events.put(("delta", delta, job.logprobs[job.sent :]))
+                        job.put("delta", delta, job.logprobs[job.sent :])
                         job.sent = len(job.logprobs)
-                job.events.put(("tokens", list(tokens)))
-                return job.output.stopped or job.gone
+                job.put("tokens", list(tokens))
+                return job.output.stopped or job.gone or job.stopped
 
             def on_progress(fed, total, job=job):
-                if job.client_gone():
+                if job.stopped or job.client_gone():
                     return True
                 if fed < total:
-                    job.events.put(("prefill", fed, total))
+                    job.put("prefill", fed, total)
                 return False
 
             try:
@@ -261,7 +274,7 @@ class Worker(threading.Thread):
             if job.gone_at is not None:  # how fast a closed connection stopped the engine
                 log.info("client gone: the engine stopped %d tokens and %.0f ms after it was seen",
                          job.generated - job.gone_at[1], 1000 * (time.monotonic() - job.gone_at[0]))
-            job.events.put(("done", status, stats, message))
+            job.put("done", status, stats, message)
 
     def generate(self, job, on_tokens, on_progress):
         """The engine's generate(); a forced call's start (job.force) is written as if the model had: after the prompt,
@@ -375,16 +388,19 @@ class Server(ThreadingHTTPServer):
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
         self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
         self.jobs = queue.Queue(maxsize=queue_depth)
+        self.submitting = threading.Lock()
         self.workers = [Worker(engine, self.jobs, i, chat) for i in range(slots)]
         for w in self.workers:
             w.start()
 
-    def submit(self, job):
-        try:
-            self.jobs.put_nowait(job)
-        except queue.Full:
-            raise RequestError(429, "The server is busy with other requests; try again shortly.", code="busy",
-                               kind="rate_limit_error") from None
+    def submit(self, jobs):
+        """Queues a request's jobs (its choices) together, or none of them."""
+        with self.submitting:
+            if 0 < self.jobs.maxsize < self.jobs.qsize() + len(jobs):  # --queue 0 or less: no limit
+                raise RequestError(429, "The server is busy with other requests; try again shortly.", code="busy",
+                                   kind="rate_limit_error")
+            for job in jobs:
+                self.jobs.put_nowait(job)
 
     def server_close(self):
         for _ in self.workers:
@@ -466,15 +482,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict):
                 raise RequestError(400, "The request body must be a JSON object.")
-            job, stream, usage = self._prepare(body)
-            self.server.submit(job)
+            jobs, stream, usage = self._prepare(body)
+            self.server.submit(jobs)
         except RequestError as e:
             self.close_connection = True
             return self._error(e)
         if stream:
-            self._stream(job, usage)
+            self._stream(jobs, usage)
         else:
-            self._complete(job)
+            self._complete(jobs)
 
     # ---- the request
 
@@ -504,8 +520,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(400, "tool_choice must be auto, none, required or a named function.", "tool_choice")
         if choice == "none":  # the tools stay in the prompt (it keeps its cached prefix); calls stay text
             schemas = None
-        if _number(body, "n", 1, 128, 1, integer=True) != 1:
-            raise RequestError(400, "Only n = 1 is supported.", "n")
+        n = _number(body, "n", 1, 128, 1, integer=True)
         json_format = _response_format(body.get("response_format"))
         logprobs = body.get("logprobs")
         if logprobs is not None and not isinstance(logprobs, bool):
@@ -626,21 +641,27 @@ class Handler(BaseHTTPRequestHandler):
         params["long_copy"] = long_copy and params["speculative"] and not (stream or stops or schemas or params["sample"])
         options = body.get("stream_options") or {}
         usage = stream and isinstance(options, dict) and options.get("include_usage") is True
-        constraint = None
-        if json_format and not forcing:  # a forced call is the answer: no JSON this turn
+        def new_constraint():
+            if not json_format or forcing:  # a forced call is the answer: no JSON this turn
+                return None
             from .grammar import Constraint, GrammarError, MessagesConstraint  # llguidance only when asked for
 
             try:
                 if s.chat.glimmer:
-                    constraint = MessagesConstraint(s.chat.tokenizer_file, s.chat.end_ids, *json_format,
-                                                    tuple(schemas or ()))
-                else:
-                    constraint = Constraint(s.chat.tokenizer_file, *json_format, calls=bool(schemas))
+                    return MessagesConstraint(s.chat.tokenizer_file, s.chat.end_ids, *json_format,
+                                              tuple(schemas or ()))
+                return Constraint(s.chat.tokenizer_file, *json_format, calls=bool(schemas))
             except GrammarError as e:
                 raise RequestError(400, f"response_format: {e}", "response_format") from None
-            if not thinking:  # all of it one token at a time; with thinking, the reasoning has drafts
-                params["speculative"] = params["long_copy"] = False
-        output = s.chat.output(thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
+
+        constraint = new_constraint()
+        if constraint and not thinking:  # all of it one token at a time; with thinking, the reasoning has drafts
+            params["speculative"] = params["long_copy"] = False
+
+        def new_output():
+            return s.chat.output(thinking, stops, schemas, body.get("parallel_tool_calls") is not False)
+
+        output = new_output()
         if top is not None:
             params["top_logprobs"] = top
         job = Job(self.connection, ids, stable, params, output, constraint)
@@ -652,7 +673,21 @@ class Handler(BaseHTTPRequestHandler):
         job.limit = limit if thinking else None  # tokens of reasoning, after which the server writes job.end
         job.end = s.chat.encode("\n") + [END_THINK]  # as the model ends its reasoning
         job.id = "chatcmpl-" + uuid.uuid4().hex
-        return job, stream, usage
+        return [job] if n == 1 else self._choices(job, n, new_output, new_constraint), stream, usage
+
+    def _choices(self, job, n, new_output, new_constraint):
+        """The jobs of n choices. Greedy ones are all the same: one job answers them all. Sampled choice i is the
+        request with seed + i (mod 2^64), a job each, in parallel in the free slots; they wait in the queue together,
+        so n is at most its size."""
+        if not job.params["sample"]:
+            job.indices = list(range(n))
+            return [job]
+        if 0 < self.server.jobs.maxsize < n:
+            raise RequestError(400, f"A sampled request has at most {self.server.jobs.maxsize} choices (the server's "
+                                    "--queue).", "n")
+        seed = job.params["seed"]
+        return [job] + [job.choice(i, job.params | {"seed": (seed + i) % (1 << 64)}, new_output(), new_constraint())
+                        for i in range(1, n)]
 
     def _answer_parts(self, job, stats, finish):
         out = job.output
@@ -696,51 +731,79 @@ class Handler(BaseHTTPRequestHandler):
             return "stop"
         return "length"
 
-    def _events(self, job):
-        """The job's events until done; gathers the token ids."""
-        job.tokens = []
-        while True:
-            ev = job.events.get()
+    @staticmethod
+    def _usage(usages):
+        """usage of a request's choices: (job, its usage) each; the prompt once, every choice's tokens."""
+        (job, first), more = usages[0], usages[1:]
+        if not more and len(job.indices) == 1:
+            return first
+        tokens = sum(u["completion_tokens"] * len(j.indices) for j, u in usages)
+        reasoning = sum(u["completion_tokens_details"]["reasoning_tokens"] * len(j.indices) for j, u in usages)
+        return first | {"completion_tokens": tokens, "total_tokens": first["prompt_tokens"] + tokens,
+                        "completion_tokens_details": {"reasoning_tokens": reasoning}}
+
+    def _events(self, jobs):
+        """(job, event) of the request's jobs until all are done; gathers each job's token ids."""
+        for job in jobs:
+            job.tokens = []
+        left = len(jobs)
+        while left:
+            job, ev = jobs[0].events.get()
             if ev[0] == "tokens":
                 job.tokens.extend(ev[1])
-            yield ev
-            if ev[0] == "done":
-                return
+            elif ev[0] == "done":
+                left -= 1
+            yield job, ev
 
     def _failed(self, status, message):
         if status == E.BUSY:
             return RequestError(503, "The engine is busy; try again.", code="busy", kind="server_error")
         return RequestError(500, message or f"The engine failed (status {status}).", kind="server_error")
 
-    def _complete(self, job):
-        for ev in self._events(job):
+    def _complete(self, jobs):
+        done = {}
+        for job, ev in self._events(jobs):
             if ev[0] != "done":
                 continue
             _, status, stats, message = ev
-            if status == E.CANCELLED or job.gone:
-                self.close_connection = True
-                return
-            if status != E.OK:
+            if status == E.CANCELLED or job.gone or status != E.OK:
+                for j in jobs:  # the other choices stop at their next window
+                    j.stopped = True
+                if status == E.CANCELLED or job.gone:
+                    self.close_connection = True
+                    return
                 return self._error(self._failed(status, message))
+            done[job] = stats
+        choices, usages, extra = [], [], None
+        for job in jobs:
+            stats = done[job]
             job.output.finish()
-            usage, extra = self._answer_parts(job, stats, None)
+            usage, parts = self._answer_parts(job, stats, None)
+            usages.append((job, usage))
+            if extra is None:
+                extra = parts
             msg = {"role": "assistant", "content": job.output.text["content"]}
             if job.thinking or job.output.text["reasoning"]:
                 msg["reasoning_content"] = job.output.text["reasoning"].strip()
             if job.output.calls:
                 msg["content"], msg["tool_calls"] = msg["content"] or None, job.output.calls
-            self._json(200, {"id": job.id, "object": "chat.completion", "created": job.created,
-                             "model": self.server.model_name,
-                             "choices": [{"index": 0, "message": msg, "finish_reason": self._finish_reason(job, stats),
-                                          "logprobs": self._logprobs(job, job.logprobs)}],
-                             "usage": usage} | extra)
+            choices += [{"index": i, "message": msg, "finish_reason": self._finish_reason(job, stats),
+                         "logprobs": self._logprobs(job, job.logprobs)} for i in job.indices]
+        if len(jobs) > 1:  # each sampled choice's seed
+            extra["torch"]["seeds"] = [j.params["seed"] for j in jobs]
+        self._json(200, {"id": jobs[0].id, "object": "chat.completion", "created": jobs[0].created,
+                         "model": self.server.model_name, "choices": sorted(choices, key=lambda c: c["index"]),
+                         "usage": self._usage(usages)} | extra)
 
-    def _stream(self, job, include_usage):
-        def chunk(delta, finish=None, usage=None, extra=None, logprobs=()):
-            body = {"id": job.id, "object": "chat.completion.chunk", "created": job.created,
+    def _stream(self, jobs, include_usage):
+        first = jobs[0]
+
+        def chunk(job, delta, finish=None, usage=None, extra=None, logprobs=()):
+            body = {"id": first.id, "object": "chat.completion.chunk", "created": first.created,
                     "model": self.server.model_name,
-                    "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish,
-                                                          "logprobs": self._logprobs(job, logprobs)}]}
+                    "choices": [] if delta is None else [{"index": i, "delta": delta, "finish_reason": finish,
+                                                          "logprobs": self._logprobs(job, logprobs)}
+                                                         for i in job.indices]}
             if usage is not None:
                 body["usage"] = usage
             if extra is not None:
@@ -748,13 +811,14 @@ class Handler(BaseHTTPRequestHandler):
             return b"data: " + json.dumps(body, ensure_ascii=False).encode() + b"\n\n"
 
         def send(data):
-            if job.gone:
+            if first.gone:
                 return
             try:
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                 self.wfile.flush()
             except OSError:
-                job.mark_gone()  # the engine thread stops at the next window or chunk
+                for j in jobs:
+                    j.mark_gone()  # the engine threads stop at the next window or chunk
 
         self.close_connection = True
         try:
@@ -765,35 +829,40 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
         except OSError:
-            job.mark_gone()
-        send(chunk({"role": "assistant", "content": ""}))
-        quiet = time.monotonic()
-        for ev in self._events(job):
-            if ev[0] == "prefill":
+            for j in jobs:
+                j.mark_gone()
+        for job in jobs:
+            send(chunk(job, {"role": "assistant", "content": ""}))
+        quiet, usages = time.monotonic(), []
+        for job, ev in self._events(jobs):
+            if ev[0] == "prefill" and job is first:
                 send(b": prefill %d/%d\n\n" % (ev[1], ev[2]))  # keeps client and proxy read timeouts from firing
             elif ev[0] == "tokens" and job.output.tail is not None and time.monotonic() - quiet > 5:
                 send(b": tool call %d tokens\n\n" % len(job.output.tail))  # tool calls are sent whole, at the end
                 quiet = time.monotonic()
             elif ev[0] == "delta":
                 d = {k if k == "content" else "reasoning_content": v for k, v in ev[1].items() if v}
-                send(chunk(d, logprobs=ev[2]))
+                send(chunk(job, d, logprobs=ev[2]))
             elif ev[0] == "done":
                 _, status, stats, message = ev
-                if status == E.CANCELLED or job.gone:
-                    break
-                if status != E.OK:
-                    e = self._failed(status, message)
-                    send(b"data: " + json.dumps(e.body()).encode() + b"\n\n")
+                if status == E.CANCELLED or job.gone or status != E.OK:
+                    if status not in (E.CANCELLED, E.OK) and not job.gone:
+                        e = self._failed(status, message)
+                        send(b"data: " + json.dumps(e.body()).encode() + b"\n\n")
+                    for j in jobs:
+                        j.stopped = True
                     break
                 tail = job.output.finish()
                 d = {k if k == "content" else "reasoning_content": v for k, v in tail.items() if v}
                 if d or job.sent < len(job.logprobs):  # the entries not sent yet: tokens without text of their own
-                    send(chunk(d, logprobs=job.logprobs[job.sent :]))
+                    send(chunk(job, d, logprobs=job.logprobs[job.sent :]))
                 for i, call in enumerate(job.output.calls or []):
-                    send(chunk({"tool_calls": [{"index": i} | call]}))
+                    send(chunk(job, {"tool_calls": [{"index": i} | call]}))
                 usage, extra = self._answer_parts(job, stats, None)
-                send(chunk({}, self._finish_reason(job, stats), extra=extra))
-                if include_usage:
-                    send(chunk(None, usage=usage))
-                send(b"data: [DONE]\n\n")
+                usages.append((job, usage))
+                send(chunk(job, {}, self._finish_reason(job, stats), extra=extra))
+                if len(usages) == len(jobs):
+                    if include_usage:
+                        send(chunk(job, None, usage=self._usage(usages)))
+                    send(b"data: [DONE]\n\n")
         send(b"")  # the last chunk of the chunked body

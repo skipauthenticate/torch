@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `n` up to 128 on `/v1/chat/completions`: choice i is the answer the request alone gives (greedy choices are one
+  run; sampled choice i uses seed + i), sampled choices run at once in free slots, and `usage` counts every choice
+  ([server.md](docs/server.md)).
+
 ### Fixed
 
 - `torch_engine_cancel()` ends a speculative request before its next window's pass, once that window's drafts are
