@@ -10,6 +10,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `n` up to 128 on `/v1/chat/completions`: choice i is the answer the request alone gives (greedy choices are one
   run; sampled choice i uses seed + i), sampled choices run at once in free slots, and `usage` counts every choice
   ([server.md](docs/server.md)).
+- `logit_bias` on `/v1/chat/completions` (OpenAI's format: up to 1,024 token ids, -100 to 100 added to the raw
+  logits before the token is chosen). Such a request decodes one token at a time; log-probabilities stay the raw
+  model's. C API ABI 11: `logit_bias_ids`, `logit_bias_values` and `n_logit_bias`. Requests without a bias give the
+  same tokens and logits as before.
 
 ### Fixed
 

@@ -234,6 +234,10 @@ public:
     // is allowed.
     std::span<uint32_t> allowed();
     void constrain(int column);
+    // A logit bias (include/torch_engine.h, ABI 11): adds values[j] to column `column`'s logit of token ids[j] (ids
+    // distinct, each below the vocabulary's size) and takes its argmax again, so that argmax() and sample() draw from
+    // the biased logits. Call it before them, and before constrain(); throws Error when the GPU fails.
+    void bias(int column, std::span<const int32_t> ids, std::span<const float> values);
     // Log-probabilities (include/torch_engine.h, ABI 10; kernels::logprobs over the used vocabulary) of columns
     // first .. first + n - 1 of the last window (1 <= n <= kMaxColumns): the log-probability of tokens[c] (-1: none),
     // the log of the sum, and the `top` most likely tokens. Read only: call it before accept(), and before constrain()

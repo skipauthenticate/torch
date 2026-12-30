@@ -121,6 +121,8 @@ Result Generator::generate(const Request& r, const Observer& o) {
         }
     }
     const std::vector<int32_t>& prompt = r.images.empty() ? r.prompt : keyed;
+    if (!r.bias_ids.empty() && (r.spec > 0 || r.bias_ids.size() != r.bias_values.size()))
+        throw Error("A logit bias needs one value per token and one token a window.");
     m_.set_images(spans);  // before anything runs: a restored prefix's draft pass rotates at these positions
     std::vector<std::pair<size_t, PrefixKind>> boundaries;
     if (prefix_) {
@@ -343,12 +345,20 @@ Result Generator::generate(const Request& r, const Observer& o) {
                 // without them (a sampled draw is a function of the position: drawing twice changes nothing); that
                 // counts in the decode time
                 bool masked = false;
+                if (!r.bias_ids.empty() && sequence.size() < total) {
+                    const auto bias_start = Clock::now();
+                    if ((masked = r.logprobs))
+                        m_.keep_logits(column);  // the model's own logits, before the bias
+                    m_.bias(column, r.bias_ids, r.bias_values);
+                    if (i >= prompt.size())
+                        out.decode_ms += ms_since(bias_start);
+                }
                 if (o.on_allowed && sequence.size() < total) {
                     const auto mask_start = Clock::now();
                     const int32_t unmasked = r.sample ? m_.sample(params, column, 1)[0] : m_.argmax(column);
                     if (o.on_allowed(m_.allowed(), unmasked)) {
-                        if ((masked = r.logprobs))
-                            m_.keep_logits(column);  // the model's own logits, before the mask
+                        if (r.logprobs && !masked)
+                            masked = true, m_.keep_logits(column);  // the model's own logits, before the mask
                         m_.constrain(column);
                     } else {
                         total = sequence.size(), out.stopped = true;

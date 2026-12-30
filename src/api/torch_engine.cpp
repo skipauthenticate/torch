@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -111,6 +112,8 @@ constexpr size_t kAbi3Params = offsetof(torch_engine_params, images);
 constexpr size_t kAbi4Params = offsetof(torch_engine_params, allowed);
 constexpr size_t kAbi8Params = offsetof(torch_engine_params, continues);
 constexpr size_t kAbi9Params = offsetof(torch_engine_params, on_logprobs);
+constexpr size_t kAbi10Params = offsetof(torch_engine_params, logit_bias_ids);
+static_assert(sizeof(torch_engine_params) != kAbi10Params);
 static_assert(sizeof(torch_engine_logprob) == sizeof(runtime::Logprob) &&
               offsetof(torch_engine_logprob, logprob) == offsetof(runtime::Logprob, logprob));
 constexpr size_t kOldStats = offsetof(torch_engine_stats, restored_tier);
@@ -238,7 +241,8 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     if (!e)
         return TORCH_ENGINE_INVALID;
     fail(e, "");
-    const bool abi10 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi11 = p && p->struct_size == sizeof(torch_engine_params);
+    const bool abi10 = abi11 || (p && p->struct_size == kAbi10Params);
     const bool abi9 = abi10 || (p && p->struct_size == kAbi9Params);
     const bool abi8 = abi9 || (p && p->struct_size == kAbi8Params);
     const bool continues = abi9 && p->continues != 0;
@@ -273,6 +277,24 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         fail(e, "Pass top_logprobs of 0 to " + std::to_string(TORCH_ENGINE_MAX_TOP_LOGPROBS) +
                     " and logprobs_from of 0, n_ids or an index after the stable length.");
         return TORCH_ENGINE_INVALID;
+    }
+    const int n_bias = abi11 ? p->n_logit_bias : 0;
+    if (n_bias != 0) {
+        const auto& cfg = e->models[0]->config();
+        const int vocab = cfg.n_vocab_used ? cfg.n_vocab_used : cfg.n_vocab;  // never a padding id
+        std::vector<bool> seen(static_cast<size_t>(vocab));
+        bool valid = n_bias > 0 && p->logit_bias_ids && p->logit_bias_values;
+        for (int i = 0; valid && i < n_bias; ++i) {
+            const int32_t id = p->logit_bias_ids[i];
+            valid = id >= 0 && id < vocab && !seen[static_cast<size_t>(id)] && std::isfinite(p->logit_bias_values[i]);
+            if (valid)
+                seen[static_cast<size_t>(id)] = true;
+        }
+        if (!valid) {
+            fail(e, "Give each logit bias a distinct token id below " + std::to_string(vocab) +
+                        " and a finite value, with their count.");
+            return TORCH_ENGINE_INVALID;
+        }
     }
     const int n_images = abi4 ? p->n_images : 0;
     if (n_images != 0 && (n_images < 0 || !p->images || !e->vision)) {
@@ -353,7 +375,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                                            static_cast<PrefixKind>(p->checkpoint_kinds[i]));
         const torch_engine_on_allowed allowed = abi8 ? p->allowed : nullptr;  // one token at a time
         const bool block = !e->drafts.empty() && e->drafts[0]->block();
-        r.spec = p->speculative && !allowed ? (block ? model::BlockDraft::kDrafts : kSpecDrafts) : 0;
+        r.spec = p->speculative && !allowed && !n_bias ? (block ? model::BlockDraft::kDrafts : kSpecDrafts) : 0;
         r.copy_depth = r.spec ? model::kMaxColumns - 1 : 0;
         // Long copied passages, checked up to copy_window_limit() positions at once (the generator decides when), for
         // every speculative request of an ABI 3 caller: TORCH_ENGINE_SPECULATIVE_BUFFERED no longer differs.
@@ -365,6 +387,10 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         r.stable = static_cast<size_t>(stable);
         r.rewind_only = true;
         r.extend = continues;
+        if (n_bias) {  // one token a window (r.spec 0)
+            r.bias_ids.assign(p->logit_bias_ids, p->logit_bias_ids + n_bias);
+            r.bias_values.assign(p->logit_bias_values, p->logit_bias_values + n_bias);
+        }
         if ((r.logprobs = on_logprobs != nullptr)) {
             r.top_logprobs = p->top_logprobs;
             r.logprobs_from = p->logprobs_from ? static_cast<size_t>(p->logprobs_from) : r.prompt.size();

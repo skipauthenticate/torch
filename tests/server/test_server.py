@@ -593,6 +593,46 @@ class Basic(unittest.TestCase):
             self.assertEqual(text, want, g["text"][:40])
 
 
+class LogitBias(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.s = Running()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+
+    def bias(self):
+        ids, values = (ctypes.c_int32 * 2048)(), (ctypes.c_float * 2048)()
+        n = STUB.torch_stub_last_bias(ids, values, 2048)
+        return [(ids[i], values[i]) for i in range(n)]
+
+    def test_absent_or_empty_changes_nothing(self):
+        answer("x")
+        for body in ({}, {"logit_bias": None}, {"logit_bias": {}}, {"logit_bias": {"5": 0}}):
+            status, r = self.s.chat({"reasoning_effort": "none"} | body)
+            self.assertEqual(status, 200, r)
+            self.assertEqual((last_params().n_logit_bias, last_params().speculative), (0, 1), body)
+            self.assertTrue(r["torch"]["speculative"])
+
+    def test_bias_reaches_the_engine(self):
+        answer("x")
+        status, r = self.s.chat({"reasoning_effort": "none", "logit_bias": {"100": 5.5, "7": -100, "3": 0}})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(self.bias(), [(7, -100.0), (100, 5.5)])
+        self.assertEqual(last_params().speculative, 0)  # one token a window
+        self.assertFalse(r["torch"]["speculative"])
+        self.s.chat({"reasoning_effort": "none", "logit_bias": {str(i): 1 for i in range(1024)}})
+        self.assertEqual(len(self.bias()), 1024)
+
+    def test_refused(self):
+        vocab = len(CHAT.bytes)
+        for bias in ([1], "x", {"-1": 1}, {"01": 1}, {"x": 1}, {"5": 101}, {"5": -100.5}, {"5": True}, {"5": "1"},
+                     {str(vocab): 1}, {str(i): 1 for i in range(1025)}):
+            status, r = self.s.chat({"logit_bias": bias})
+            self.assertEqual((status, r["error"]["param"]), (400, "logit_bias"), bias)
+
+
 class Choices(unittest.TestCase):
     """n > 1: choice i is the request alone, with seed + i when sampled."""
 

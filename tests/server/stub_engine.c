@@ -12,8 +12,9 @@
  * each the answer's next one when the mask allows it, else the lowest allowed id (counted as refused). A continuing
  * request (ABI 9: params.continues) whose ids extend the last request's prompt and generated tokens counts what that
  * one read as cached, the last generated token not included, as the engine reads only the rest. Log-probabilities
- * (ABI 10: params.on_logprobs) are stub_logprob()'s, the top ones the token's and the next ids' one less each. The
- * torch_stub_* functions let a test see the last request. */
+ * (ABI 10: params.on_logprobs) are stub_logprob()'s, the top ones the token's and the next ids' one less each. A
+ * request with a logit bias (ABI 11) goes one token a window, the tokens unchanged. The torch_stub_* functions let a
+ * test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,8 @@ static struct {
     torch_engine_params params; /* its stop_ids point at the copy above: the caller's array is gone after the call */
     int cancelled_by_progress, stopped_by_tokens, requests, refused, cached;
     int32_t images[64][4], n_images; /* width, height, start, a hash of the pixels */
+    int32_t bias_ids[1024], n_bias;
+    float bias_values[1024];
 } last_request;
 
 enum { IMAGE_TOKEN = 248056, VOCAB = 248320 };
@@ -217,6 +220,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     torch_engine_status status = TORCH_ENGINE_OK;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
         (p->struct_size != sizeof(torch_engine_params) &&
+         p->struct_size != offsetof(torch_engine_params, logit_bias_ids) &&
          p->struct_size != offsetof(torch_engine_params, on_logprobs) &&
          p->struct_size != offsetof(torch_engine_params, continues) &&
          p->struct_size != offsetof(torch_engine_params, allowed) &&
@@ -233,7 +237,13 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     const torch_engine_on_allowed allowed =
         p->struct_size >= offsetof(torch_engine_params, continues) ? p->allowed : NULL;
     const int continues = p->struct_size >= offsetof(torch_engine_params, on_logprobs) && p->continues;
-    const int logprobs = p->struct_size == sizeof(*p) && p->on_logprobs;
+    const int logprobs = p->struct_size >= offsetof(torch_engine_params, logit_bias_ids) && p->on_logprobs;
+    const int n_bias = p->struct_size == sizeof(*p) ? p->n_logit_bias : 0;
+    if (n_bias < 0 || n_bias > 1024 || (n_bias && (!p->logit_bias_ids || !p->logit_bias_values))) {
+        snprintf(e->error, sizeof e->error, "stub: invalid logit bias");
+        atomic_fetch_sub(&e->busy, 1);
+        return TORCH_ENGINE_INVALID;
+    }
     if (logprobs && (p->top_logprobs < 0 || p->top_logprobs > TORCH_ENGINE_MAX_TOP_LOGPROBS ||
                      (p->logprobs_from && p->logprobs_from != n_ids &&
                       (p->logprobs_from <= (stable ? stable : n_ids) || p->logprobs_from > n_ids)))) {
@@ -293,6 +303,13 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     memset(&last_request.params, 0, sizeof last_request.params);
     memcpy(&last_request.params, p, p->struct_size);
     last_request.params.images = NULL;
+    last_request.n_bias = n_bias;
+    if (n_bias) {
+        memcpy(last_request.bias_ids, p->logit_bias_ids, sizeof(int32_t) * (size_t)n_bias);
+        memcpy(last_request.bias_values, p->logit_bias_values, sizeof(float) * (size_t)n_bias);
+    }
+    last_request.params.logit_bias_ids = last_request.bias_ids;
+    last_request.params.logit_bias_values = last_request.bias_values;
     if (marks) {
         memcpy(last_request.checkpoints, p->checkpoints, (size_t)marks * sizeof(int32_t));
         memcpy(last_request.kinds, p->checkpoint_kinds, (size_t)marks);
@@ -351,7 +368,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     for (int32_t k = count < n_ids ? count : n_ids; k >= 2 && !at; --k)
         if (!memcmp(answer, ids + n_ids - k, sizeof(int32_t) * (size_t)k))
             at = k;
-    const int32_t window = p->speculative && !allowed ? e->window : 1;
+    const int32_t window = p->speculative && !allowed && !n_bias ? e->window : 1;
     int32_t windows = 0;
     uint32_t mask[(VOCAB + 31) / 32]; /* the tokens allowed next */
     while (status == TORCH_ENGINE_OK && generated < p->max_tokens && count > 0) {
@@ -517,6 +534,12 @@ TORCH_ENGINE_API int torch_stub_requests(void) {
 /* The last constrained request's tokens that the mask refused (each replaced by the lowest allowed id). */
 TORCH_ENGINE_API int torch_stub_last_refused(void) {
     return last_request.refused;
+}
+/* The last request's logit bias (ABI 11): ids and values into the arrays; returns how many. */
+TORCH_ENGINE_API int32_t torch_stub_last_bias(int32_t* ids, float* values, int32_t cap) {
+    for (int32_t i = 0; i < last_request.n_bias && i < cap; ++i)
+        ids[i] = last_request.bias_ids[i], values[i] = last_request.bias_values[i];
+    return last_request.n_bias;
 }
 /* The last request's images: (width, height, start, pixel hash) each into out; returns how many. */
 TORCH_ENGINE_API int32_t torch_stub_last_images(int32_t* out, int32_t cap) {

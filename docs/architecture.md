@@ -529,6 +529,14 @@ restore a later prefill end reads its prompt again. A continued request (ABI 9) 
 right after a stop id that the last window had already read gets that token's row from the slot: the request that
 stopped set the window's next column aside. Requests without `on_logprobs` run the same launches as before.
 
+A request can bias chosen tokens' logits (C API ABI 11, `logit_bias_ids` and `logit_bias_values`): before each
+generated token is chosen, `kernels::add_bias` adds the values to the column's raw logits (one thread an entry, the
+entries in mapped memory) and the argmax is taken again over them, as a constrained request's mask does, so the
+argmax, the sampler and a mask then see the biased logits. Such a request runs one token a window: drafts verified
+against biased logits would need the bias in every column's argmax and in the sampler's acceptance. With
+log-probabilities the column's raw logits are set aside first (`keep_logits`). Requests without a bias run the same
+launches as before.
+
 ### 14. Measured, not guessed
 
 Every kernel has a microbenchmark that reports achieved GB/s against the bytes it must move, and CI fails a kernel

@@ -97,15 +97,15 @@ There is no `/v1/completions`.
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
 | `torch.token_ids` (extension) | true: the answer's token ids in `torch.token_ids` |
 | `response_format` | `text` (the default), `json_object` or `json_schema`: see [JSON answers](#json-answers) |
+| `logit_bias` | Up to 1,024 token ids (as strings, below the vocabulary's size) and values from -100 to 100, added to those tokens' raw logits before each answer token is chosen (before temperature, penalties, the sampling filters and a JSON answer's grammar); -100 all but bans a token and 100 all but forces it. Log-probabilities stay the raw, unbiased model's. A request with a bias decodes one token at a time, without speculation (`torch.speculative` is then false). Entries of 0, and an empty or absent object, change nothing |
 | `logprobs`, `top_logprobs` | `logprobs: true` gives each answer token's log-probability; `top_logprobs` 0 to 20 (default 0) adds that many of the most likely tokens at each place, and needs `logprobs: true`. See [Answers](#answers) |
 
 The defaults are the model file's recommended sampling (temperature 1.0, top_k 20, top_p 0.95). Thinking is on unless
 a request turns it off, as in the model's template. Penalties count only the tokens this request has generated.
 
-Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
-`logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
+Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
 `tool_choice` that names none of the request's tools, `n` above 128 (or above `--queue` when sampled), `top_logprobs` outside 0 to 20 or without
-`logprobs: true`, a non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
+`logprobs: true`, a `logit_bias` outside the limits above, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
 
 ## Images
@@ -166,8 +166,8 @@ images, as the OpenAI chat API sends them:
   before a JSON answer after thinking) have the model's log-probabilities of them. A stream's chunks carry the entries
   of the tokens since the last chunk, in `choices[].logprobs` beside each delta; tokens without text of their own
   (tags, a call before it is complete) go with the next chunk that is sent. The values are the model's own
-  distribution: the F32 log-softmax of the raw logits over the vocabulary, before temperature, penalties, `top_k`,
-  `top_p`, `min_p` and a JSON answer's grammar, at each token's own place (a speculative window's verified columns),
+  distribution: the F32 log-softmax of the raw logits over the vocabulary, before `logit_bias`, temperature,
+  penalties, `top_k`, `top_p`, `min_p` and a JSON answer's grammar, at each token's own place (a speculative window's verified columns),
   so a sampled token's entry is not the probability it was drawn with. -9999 stands for minus infinity. The tokens
   are the same with and without `logprobs`.
 - Errors are `{"error": {"message", "type", "param", "code"}}`, also as an event once a stream has started.

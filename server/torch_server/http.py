@@ -57,6 +57,24 @@ def _number(body, key, low, high, default, integer=False, low_open=False):
     return v
 
 
+def _logit_bias(bias, vocab):
+    """logit_bias: {"token id": value from -100 to 100} as (id, value) pairs, the zeros left out; [] when absent."""
+    if bias is None:
+        return []
+    message = (f"logit_bias must be an object of up to 1,024 token ids below {vocab:,} (as strings) and values from -100 "
+               "to 100.")
+    if not isinstance(bias, dict) or len(bias) > 1024:
+        raise RequestError(400, message, "logit_bias")
+    out = []
+    for k, v in bias.items():
+        if (not k.isascii() or not k.isdigit() or str(int(k)) != k or int(k) >= vocab or isinstance(v, bool)
+                or not isinstance(v, (int, float)) or not -100 <= v <= 100):
+            raise RequestError(400, message, "logit_bias")
+        if v:
+            out.append((int(k), float(v)))
+    return sorted(out)
+
+
 def _logprob(chat, token, logprob, top):
     """An entry of choices[].logprobs.content: a token's text, its log-probability and UTF-8 bytes (a special token's
     text is its name), and the most likely tokens' the same way. -9999 stands for -infinity, as JSON has none."""
@@ -528,8 +546,7 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("top_logprobs") is not None and not logprobs:
             raise RequestError(400, "top_logprobs needs logprobs: true.", "top_logprobs")
         top = _number(body, "top_logprobs", 0, E.MAX_TOP_LOGPROBS, 0, integer=True) if logprobs else None
-        if body.get("logit_bias"):
-            raise RequestError(400, "logit_bias is not supported.", "logit_bias")
+        bias = _logit_bias(body.get("logit_bias"), len(s.chat.bytes))
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise RequestError(400, "messages must be a non-empty list.", "messages")
@@ -628,7 +645,9 @@ class Handler(BaseHTTPRequestHandler):
         # a shared system prompt and tools: a new conversation with the same ones restores them (saved prefixes). The
         # last system block only: each saved block holds its own state, and one per request keeps 0.8.6's memory use.
         params["checkpoints"] = [(end, 1) for end in s.chat.system_boundaries(ids, stable)[-1:]]
-        params["speculative"] = s.engine.has_draft and ext.get("speculative", True) is not False
+        params["speculative"] = s.engine.has_draft and ext.get("speculative", True) is not False and not bias
+        if bias:  # one token a window
+            params["logit_bias"] = bias
         stop = body.get("stop")
         stops = [stop] if isinstance(stop, str) else (stop or [])
         if not isinstance(stops, list) or len(stops) > 16 or not all(isinstance(x, str) and x for x in stops):

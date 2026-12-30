@@ -14,6 +14,7 @@
  * tok/s and resident experts, for A/B runs against torch run. */
 #include "torch_engine.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -415,6 +416,55 @@ int main(int argc, const char** argv) {
     bad.top_logprobs = 0, bad.logprobs_from = stable1;
     check(run(e, p1, n1, stable1, &bad, &a, &s, 0, 0) == TORCH_ENGINE_INVALID,
           "log-probabilities of stable prompt tokens: INVALID");
+    /* ABI 11: a logit bias, added to the raw logits before the argmax or the draw; log-probabilities stay raw. */
+    {
+        torch_engine_params lp = greedy;
+        lp.on_logprobs = on_logprobs, lp.top_logprobs = TOP;
+        lp_reset(n1);
+        check(run(e, p1, n1, stable1, &lp, &a, &s, 0, 0) == TORCH_ENGINE_OK && same(&a, &g1) && lp_count > 0,
+              "logit bias: the unbiased entries");
+        torch_engine_logprob raw[1 + TOP];
+        memcpy(raw, lp_got[0], sizeof raw);
+        const int32_t banned = g1.tokens[0];
+        const float down = -100.0f;
+        torch_engine_params biased = lp;
+        biased.logit_bias_ids = &banned, biased.logit_bias_values = &down, biased.n_logit_bias = 1;
+        lp_reset(n1);
+        check(run(e, p1, n1, stable1, &biased, &b, &s, 0, 0) == TORCH_ENGINE_OK && b.count > 0 &&
+                  b.tokens[0] == raw[2].token && lp_got[0][0].token == raw[2].token &&
+                  lp_got[0][0].logprob == raw[2].logprob &&
+                  memcmp(&lp_got[0][1], &raw[1], sizeof raw - sizeof raw[0]) == 0 && s.tokens_per_window == 1.0,
+              "-100 on the greedy first token: the runner-up, its raw log-probability, one token a window");
+        const int32_t pushed = g1.tokens[g1.count / 2];
+        const float up = 100.0f;
+        for (int k = 0; k < 2; ++k) {
+            torch_engine_params on = k ? sampled1 : greedy;
+            on.logit_bias_ids = &pushed, on.logit_bias_values = &up, on.n_logit_bias = 1;
+            int all = run(e, p1, n1, stable1, &on, &b, &s, 0, 0) == TORCH_ENGINE_OK && b.count > 0;
+            for (int32_t i = 0; i < b.count; ++i)
+                all &= b.tokens[i] == pushed;
+            check(all, k ? "+100 on a token, seeded: only that token" : "+100 on a token, greedy: only that token");
+        }
+        torch_engine_params empty = greedy, abi10 = greedy;
+        empty.logit_bias_ids = &pushed, empty.logit_bias_values = &up, empty.n_logit_bias = 0;
+        check(run(e, p1, n1, stable1, &empty, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1) &&
+                  s.tokens_per_window > 1.0,
+              "no bias entries: the same ids, speculative");
+        abi10.logit_bias_ids = &pushed, abi10.logit_bias_values = &up, abi10.n_logit_bias = 1;
+        abi10.struct_size = offsetof(torch_engine_params, logit_bias_ids);
+        check(run(e, p1, n1, stable1, &abi10, &b, &s, 0, 0) == TORCH_ENGINE_OK && same(&b, &g1),
+              "  ABI 10 params size: no bias read");
+        const int32_t twice[2] = {pushed, pushed}, outside = 1 << 30;
+        const float values[2] = {1.0f, 2.0f}, nan = NAN;
+        torch_engine_params wrong = greedy;
+        wrong.logit_bias_ids = twice, wrong.logit_bias_values = values, wrong.n_logit_bias = 2;
+        int invalid = run(e, p1, n1, stable1, &wrong, &b, &s, 0, 0) == TORCH_ENGINE_INVALID;
+        wrong.logit_bias_ids = &outside, wrong.n_logit_bias = 1;
+        invalid &= run(e, p1, n1, stable1, &wrong, &b, &s, 0, 0) == TORCH_ENGINE_INVALID;
+        wrong.logit_bias_ids = &pushed, wrong.logit_bias_values = &nan;
+        invalid &= run(e, p1, n1, stable1, &wrong, &b, &s, 0, 0) == TORCH_ENGINE_INVALID;
+        check(invalid, "a repeated id, an id past the vocabulary, a NaN value: INVALID");
+    }
     /* ABI 3's params size checks long copied passages with any nonzero speculative (2,
      * TORCH_ENGINE_SPECULATIVE_BUFFERED, is the same as 1); an older caller's nonzero means "on": windows of at most
      * 8 tokens and the same ids. 256 tokens, so a long copy could start (it needs 24 copied tokens, then 63 still to

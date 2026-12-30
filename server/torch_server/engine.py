@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 10
+ABI_VERSION = 11
 MAX_TOP_LOGPROBS = 20
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
@@ -46,7 +46,8 @@ class Params(Structure):
                 ("checkpoints", POINTER(c_int32)), ("n_checkpoints", c_int32),
                 ("checkpoint_kinds", POINTER(ctypes.c_uint8)), ("images", POINTER(Image)), ("n_images", c_int32),
                 ("allowed", ON_ALLOWED), ("continues", c_int32), ("on_logprobs", ON_LOGPROBS),
-                ("top_logprobs", c_int32), ("logprobs_from", c_int32)]
+                ("top_logprobs", c_int32), ("logprobs_from", c_int32), ("logit_bias_ids", POINTER(c_int32)),
+                ("logit_bias_values", POINTER(c_float)), ("n_logit_bias", c_int32)]
 
 
 class Stats(Structure):
@@ -114,7 +115,8 @@ class Engine:
     def generate(self, ids, stable, params, on_tokens, on_progress, on_allowed=None, on_logprobs=None):
         """Runs one request in a free slot. on_tokens(list of ids) and on_progress(fed, prompt_tokens) return True to
         stop it; so does on_allowed(bits, words, unmasked), which fills the tokens allowed next, given the token the
-        request would draw without them (a constrained request: one token at a time). on_logprobs(index, entries) gets
+        request would draw without them (a constrained request: one token at a time); params["logit_bias"], (token id,
+        value) each, is added to the raw logits (one token at a time too). on_logprobs(index, entries) gets
         the log-probabilities of the tokens from index on, (token, logprob, [(id, logprob)] * top_logprobs) each: the
         prompt's from logprobs_from at once, then each generated token's just before on_tokens. Returns (status, Stats,
         the first exception a callback raised or None)."""
@@ -172,6 +174,9 @@ class Engine:
         p.continues = int(params.get("continues", False))  # ids extend the slot's last request: read only the new ones
         p.on_logprobs = ON_LOGPROBS(logprobs) if on_logprobs else ON_LOGPROBS()
         p.top_logprobs, p.logprobs_from = top, params.get("logprobs_from", 0)
+        bias = params.get("logit_bias", ())  # (token id, value) each: one token a window
+        bias_ids, bias_values = (c_int32 * len(bias))(*(t for t, _ in bias)), (c_float * len(bias))(*(v for _, v in bias))
+        p.logit_bias_ids, p.logit_bias_values, p.n_logit_bias = bias_ids, bias_values, len(bias)
         s = Stats(ctypes.sizeof(Stats))
         array = (c_int32 * len(ids))(*ids)
         status = self._lib.torch_engine_generate(self._handle, array, len(ids), stable, ctypes.byref(p),

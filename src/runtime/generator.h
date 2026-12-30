@@ -86,6 +86,10 @@ struct Request {
     // tokens (at most kernels::kMaxLogprobTop): a window's columns', or a checked chunk's kept columns'.
     bool logprobs = false;
     int top_logprobs = 0;
+    // A logit bias (Model::bias): added to each generated token's logits before the argmax or the draw (and before
+    // on_allowed's mask); log-probabilities stay the raw logits'. Needs spec 0 (one token a window).
+    std::vector<int32_t> bias_ids;
+    std::vector<float> bias_values;
     size_t logprobs_from = SIZE_MAX;
     int cancel_after = 0;         // tests: Model::cancel() after this many generated windows (0: never)
     int cancel_prompt_after = 0;  // tests: Model::cancel() after this many prompt windows or chunks (0: never)
