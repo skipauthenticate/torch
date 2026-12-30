@@ -356,7 +356,7 @@ reason `length`.
 
 - `--slots` requests run at once (default 1), each on an engine thread of its own; `--queue` more may wait (default
   4). Beyond that: 429 with `Retry-After: 1`.
-- The body is at most 16 MiB, and a client has 60 s to send its request.
+- The body is at most 16 MiB (`--max-body-mib`), and a client has 60 s to send its request.
 - Between windows and between prefill chunks the engine thread checks the client's connection and stops when it has
   closed, streaming or not. During the prompt the check comes once per prefill chunk, so a cancel there takes effect
   at the end of the current chunk: about 19 s at the default 4,096-token chunks. A request that does not stream
@@ -384,7 +384,8 @@ there is no `/metrics` and nothing is counted. Numbers only, never a prompt, an 
   constant time). There is no TLS.
 - Against web pages posting to a local server: requests must be `Content-Type: application/json` (a browser has to
   ask first, and the server answers no such question), the server sends no CORS headers, and on a loopback address
-  the `Host` header must name localhost, 127.0.0.1 or ::1 (DNS rebinding).
+  the `Host` header must name localhost, 127.0.0.1 or ::1 (DNS rebinding). `--allowed-hosts NAME ...` allows more
+  names, for a proxy that passes its caller's `Host` on; `'*'` allows any and so turns this check off.
 - Logs hold the method, path and status, never prompt text.
 - Message text is not isolated from the chat structure: `<|im_start|>` typed inside a message becomes the control
   token, as with the model's own renderer. Tool results are the exception, because nobody typed them (a fetched page,

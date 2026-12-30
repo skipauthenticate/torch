@@ -131,6 +131,10 @@ def main(argv=None):
                    help="require 'Authorization: Bearer KEY' (default: $TORCH_SERVER_API_KEY)")
     p.add_argument("--model-name", help="the model id the API reports (default: from --model's file name)")
     p.add_argument("--queue", type=int, default=4, help="requests that may wait for the engine (more: HTTP 429)")
+    p.add_argument("--allowed-hosts", nargs="+", default=[], metavar="NAME",
+                   help="more names the Host header may have, without ports, for a proxy that passes its caller's on; "
+                        "'*' allows any (default: localhost, 127.0.0.1 and ::1)")
+    p.add_argument("--max-body-mib", type=int, default=16, help="the largest request body in MiB (default %(default)s)")
     p.add_argument("--metrics", action="store_true",
                    help="serve GET /metrics: counters and gauges in Prometheus' text format, never request content "
                         "(default: off)")
@@ -146,6 +150,8 @@ def main(argv=None):
     disk_bytes = int((a.prefix_disk_gib or 8) * 2**30) if a.prefix_disk else 0
     if not 64 <= a.vision_max_tokens <= 16384:
         p.error("--vision-max-tokens takes 64 to 16,384.")
+    if a.max_body_mib < 1:
+        p.error("--max-body-mib takes 1 or more.")
     contexts = None
     if a.contexts:
         try:
@@ -193,7 +199,8 @@ def main(argv=None):
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
         server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots,
-                        metrics=a.metrics)
+                        metrics=a.metrics, max_body=a.max_body_mib << 20,
+                        allowed_hosts=[h.lower() for h in a.allowed_hosts])
         logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
                      a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",
