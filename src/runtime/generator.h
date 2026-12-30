@@ -86,6 +86,10 @@ struct Request {
     // tokens (at most kernels::kMaxLogprobTop): a window's columns', or a checked chunk's kept columns'.
     bool logprobs = false;
     int top_logprobs = 0;
+    // A logit bias (Model::bias): added to each generated token's logits before the argmax or the draw (and before
+    // on_allowed's mask); log-probabilities stay the raw logits'. Needs spec 0 (one token a window).
+    std::vector<int32_t> bias_ids;
+    std::vector<float> bias_values;
     size_t logprobs_from = SIZE_MAX;
     int cancel_after = 0;         // tests: Model::cancel() after this many generated windows (0: never)
     int cancel_prompt_after = 0;  // tests: Model::cancel() after this many prompt windows or chunks (0: never)
@@ -143,6 +147,9 @@ struct Observer {
     // After each window and prefill chunk: the positions fed so far and the prompt's length; false cancels the request
     // before its next window.
     std::function<bool(size_t fed, size_t prompt)> on_progress;
+    // A cancel from another thread, also read before each speculative window's pass: once the drafts (a chain or a
+    // block drafter's tree) are made, true ends the request without the pass. Null: on_progress only.
+    std::function<bool()> cancelled;
     // Paged KV (Model::paged): before each window or chunk, the positions the model must hold (Model::rows) for it;
     // false when they cannot be had: the request ends there, as at max_tokens (a prompt's chunk throws Error). Null:
     // the model holds them already.

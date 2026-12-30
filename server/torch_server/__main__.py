@@ -1,10 +1,13 @@
 """python -m torch_server: load the model and serve the OpenAI chat API on 127.0.0.1 (docs/server.md)."""
 import argparse
+import contextlib
 import ipaddress
 import logging
 import math
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,56 @@ CALIBRATIONS = {
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": "85a51187-Qwen4-UD-Q6_K_XL",
     "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": "38e9fe26-Qwen4-IQ3_XXS",
 }
+
+
+TOKENIZER_PREFIX = "torch-tokenizer-"
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def sweep_tokenizers(root=None):
+    """Removes the exported tokenizers of this user's servers that are gone without removing theirs (killed):
+    torch-tokenizer-PID-* folders whose process no longer runs."""
+    for d in Path(root or tempfile.gettempdir()).glob(TOKENIZER_PREFIX + "*"):
+        m = re.fullmatch(re.escape(TOKENIZER_PREFIX) + r"(\d+)-.+", d.name)
+        try:
+            mine = d.is_dir() and not d.is_symlink() and d.stat().st_uid == os.getuid()
+        except OSError:
+            continue
+        if m and mine and int(m[1]) != os.getpid() and not _alive(int(m[1])):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def exported_tokenizer(torch_bin, model, root=None):
+    """A folder with the model file's tokenizer (torch inspect --export-tokenizer), for the server's lifetime: the
+    chat template and JSON grammars read it after startup. It goes when the server ends, also on SIGTERM (systemd's
+    stop), and a later start removes the folders of servers killed outright (sweep_tokenizers)."""
+    sweep_tokenizers(root)
+    tmp = tempfile.mkdtemp(prefix=f"{TOKENIZER_PREFIX}{os.getpid()}-", dir=root)
+
+    def on_term(signum, frame):  # remove the folder, then end as SIGTERM always did
+        shutil.rmtree(tmp, ignore_errors=True)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        r = subprocess.run([torch_bin, "inspect", "--export-tokenizer", tmp, model], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip() or r.stdout.strip())
+        yield Path(tmp)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def calibration_for(model):
@@ -78,6 +131,9 @@ def main(argv=None):
                    help="require 'Authorization: Bearer KEY' (default: $TORCH_SERVER_API_KEY)")
     p.add_argument("--model-name", help="the model id the API reports (default: from --model's file name)")
     p.add_argument("--queue", type=int, default=4, help="requests that may wait for the engine (more: HTTP 429)")
+    p.add_argument("--metrics", action="store_true",
+                   help="serve GET /metrics: counters and gauges in Prometheus' text format, never request content "
+                        "(default: off)")
     p.add_argument("--max-tokens-default", type=int,
                    help="the most tokens a request that gives no max_tokens may generate (default: what the context "
                         "has left)")
@@ -120,14 +176,13 @@ def main(argv=None):
     loopback = a.host == "localhost" or ipaddress.ip_address(a.host).is_loopback
     if not loopback and not a.api_key:
         p.error(f"--host {a.host} is reachable from other machines: give --api-key as well (there is no TLS).")
-    with tempfile.TemporaryDirectory(prefix="torch-tokenizer-") as tmp:
+    with contextlib.ExitStack() as stack:
         tokenizer = a.tokenizer
         if tokenizer is None:  # from the model file itself, so it cannot drift from it
-            tokenizer = Path(tmp)
-            r = subprocess.run([a.torch_bin, "inspect", "--export-tokenizer", str(tokenizer), a.model],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                p.error(f"exporting the tokenizer failed: {r.stderr.strip() or r.stdout.strip()}")
+            try:
+                tokenizer = stack.enter_context(exported_tokenizer(a.torch_bin, a.model))
+            except RuntimeError as e:
+                p.error(f"exporting the tokenizer failed: {e}")
         chat = Chat(tokenizer)
         name = a.model_name or re.sub(r"-0+1-of-0+\d+\.gguf$|\.gguf$", "", Path(a.model).name)
         try:
@@ -137,7 +192,8 @@ def main(argv=None):
                             a.kv_tokens)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
-        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
+        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots,
+                        metrics=a.metrics)
         logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
                      a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",

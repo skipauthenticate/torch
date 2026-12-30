@@ -413,6 +413,10 @@ struct Model::Impl {
         // A constrained request (Model::allowed): mapped memory with the tokens allowed next, then the argmax's scratch
         // and result over the masked logits, and its device address; made at the slot's first such request.
         uint32_t *allowed = nullptr, *allowed_device = nullptr;
+        // A logit bias (Model::bias): mapped memory with bias_capacity ids, as many values, then the argmax's scratch
+        // and result, and its device address; made (and grown) by the slot's first such request.
+        uint8_t *bias = nullptr, *bias_device = nullptr;
+        size_t bias_capacity = 0;
         // Log-probabilities (Model::logprobs): mapped memory with lp_capacity results, then the columns' tokens, and
         // its device address; and the row keep_logits() set aside, on the device. Made at the slot's first such
         // request. lp_top: what a checked chunk takes (Model::set_logprobs, -1: none); lp_count: the columns it took.
@@ -1352,6 +1356,8 @@ struct Model::Impl {
                 cudaFreeHost(s->sampling_host);
             if (s->allowed)
                 cudaFreeHost(s->allowed);
+            if (s->bias)
+                cudaFreeHost(s->bias);
             if (s->lp)
                 cudaFreeHost(s->lp);
             if (s->kept_row)
@@ -2598,6 +2604,43 @@ struct Model::Impl {
         if (best.value == -INFINITY)
             throw Error("The request allowed no token for its next one.");
         s.argmax[column] = best;
+    }
+
+    // Model::bias: the values added to column `column`'s logits, and its argmax taken again over them.
+    void bias(Slot& s, int column, std::span<const int32_t> ids, std::span<const float> values) {
+        if (s.last_logits == nullptr || column < 0 || column >= s.window || ids.size() != values.size())
+            throw Error("Bias a column of the last window, before accept().");
+        if (output_index && s.last_logits == cols[0].logits)
+            throw Error("A logit bias needs every logit; this model holds the greedy output index.");
+        const size_t n = ids.size();
+        const auto scratch_at = [](size_t capacity) { return (capacity * 8 + 15) / 16 * 16; };
+        if (n > s.bias_capacity || !s.bias) {
+            if (s.bias)
+                TORCH_CUDA_CHECK(cudaFreeHost(s.bias));
+            s.bias = nullptr, s.bias_capacity = 0;
+            const size_t capacity = std::max<size_t>(n, 256);
+            void* h = nullptr;
+            TORCH_CUDA_CHECK(
+                cudaHostAlloc(&h, scratch_at(capacity) + (kernels::kArgmaxBlocks + 1) * sizeof(kernels::ArgmaxResult),
+                              cudaHostAllocMapped));
+            s.bias = static_cast<uint8_t*>(h), s.bias_capacity = capacity;
+            TORCH_CUDA_CHECK(cudaHostGetDevicePointer(&h, s.bias, 0));
+            s.bias_device = static_cast<uint8_t*>(h);
+        }
+        auto* id_host = reinterpret_cast<int32_t*>(s.bias);
+        auto* value_host = reinterpret_cast<float*>(s.bias + s.bias_capacity * 4);
+        std::copy(ids.begin(), ids.end(), id_host);
+        std::copy(values.begin(), values.end(), value_host);
+        auto* scratch = reinterpret_cast<kernels::ArgmaxResult*>(s.bias_device + scratch_at(s.bias_capacity));
+        float* x = s.last_logits + static_cast<int64_t>(column) * cfg.n_vocab;
+        kernels::add_bias(x, reinterpret_cast<const int32_t*>(s.bias_device),
+                          reinterpret_cast<const float*>(s.bias_device + s.bias_capacity * 4), static_cast<int>(n),
+                          stream);
+        kernels::argmax(x, cfg.n_vocab, scratch, scratch + kernels::kArgmaxBlocks, stream);
+        TORCH_CUDA_CHECK(cudaStreamSynchronize(stream));
+        TORCH_CUDA_CHECK(cudaGetLastError());
+        s.argmax[column] =
+            reinterpret_cast<kernels::ArgmaxResult*>(s.bias + scratch_at(s.bias_capacity))[kernels::kArgmaxBlocks];
     }
 
     // Model::logprobs and keep_logits: read the last window's logits (or the kept row) on the GPU, into mapped memory.
@@ -3978,6 +4021,11 @@ std::span<uint32_t> Model::allowed() {
 void Model::constrain(int column) {
     const auto on = stream_lock();  // it rewrites the window's logits: after accept()'s replay, if one runs
     impl_->constrain(impl_->at(slot_), column);
+}
+
+void Model::bias(int column, std::span<const int32_t> ids, std::span<const float> values) {
+    const auto on = stream_lock();  // it rewrites the window's logits, as constrain() does
+    impl_->bias(impl_->at(slot_), column, ids, values);
 }
 
 std::span<const kernels::LogprobResult> Model::logprobs(int first, int n, std::span<const int32_t> tokens, int top,

@@ -80,7 +80,7 @@ Qwen4-35B-A3B is the fastest of the three.
 <sub>Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context: decoding three kinds
 of 256-token greedy answer, then reading 4,096-token prompts, the median of three requests each. Code review and prose
 are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.1
-on the command line unless a model says otherwise; 0.9.2 measures the same.
+on the command line unless a model says otherwise; 0.9.2 and 0.9.3 measure the same.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install
@@ -116,8 +116,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 - **The chat API:** streaming, thinking (`reasoning_content`, with a token limit), tool calls (forced ones too), JSON
-  answers that follow a schema, stop strings, seeds and token log-probabilities. Your client runs the tools.
-  [Server guide](docs/server.md)
+  answers that follow a schema, stop strings, seeds, token log-probabilities, `n` choices and `logit_bias`, plus
+  `/v1/completions` and an optional `/metrics`. Your client runs the tools. [Server guide](docs/server.md)
 - **Images** with Qwen4-35B-A3B: `image_url` parts with base64 data URLs, as in the OpenAI API.
   [Images](docs/server.md#images)
 - **Several requests at once:** `--slots 4` decodes about 100 tok/s together with Qwen4-35B-A3B, and each request gets

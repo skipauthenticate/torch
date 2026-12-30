@@ -94,14 +94,14 @@ def look(url, text="What is in the picture?"):
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
                  prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
-                 kv_tokens=0, chat=None):
+                 kv_tokens=0, chat=None, metrics=False):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
                                vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
                                kv_tokens=kv_tokens)
         self.server = Server(("127.0.0.1", 0), chat or CHAT, self.engine, "test-model", api_key, queue, max_tokens,
-                             slots=self.engine.slots)
+                             slots=self.engine.slots, metrics=metrics)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -558,7 +558,8 @@ class Basic(unittest.TestCase):
         self.assertEqual(r["model"], "test-model")
 
     def test_refused(self):
-        for body, param in [({"tools": [{"type": "function"}]}, "tools[0]"), ({"n": 2}, "n"),
+        for body, param in [({"tools": [{"type": "function"}]}, "tools[0]"), ({"n": 129}, "n"),
+                            ({"n": 5, "temperature": 1}, "n"),  # sampled: at most the queue's 4
                             ({"response_format": {"type": "xml"}}, "response_format"),
                             ({"logprobs": 1}, "logprobs"), ({"top_logprobs": 2}, "top_logprobs"),
                             ({"temperature": 3}, "temperature"),
@@ -575,7 +576,7 @@ class Basic(unittest.TestCase):
                                         {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", {"messages": USER},
                                         {"Host": "evil.example:80"})[0], 403)
-        self.assertEqual(self.s.request("POST", "/v1/completions", {"prompt": "x"})[0], 404)
+        self.assertEqual(self.s.request("POST", "/v1/embeddings", {"input": "x"})[0], 404)
         self.assertEqual(self.s.request("POST", "/v1/chat/completions", raw=b"{not json")[0], 400)
 
     def test_detokenizer_equals_library(self):
@@ -590,6 +591,150 @@ class Basic(unittest.TestCase):
             if any(t in (248068, 248069) for t in g["ids"]):  # think ids switch channels; compare the rest
                 continue
             self.assertEqual(text, want, g["text"][:40])
+
+
+class LogitBias(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.s = Running()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+
+    def bias(self):
+        ids, values = (ctypes.c_int32 * 2048)(), (ctypes.c_float * 2048)()
+        n = STUB.torch_stub_last_bias(ids, values, 2048)
+        return [(ids[i], values[i]) for i in range(n)]
+
+    def test_absent_or_empty_changes_nothing(self):
+        answer("x")
+        for body in ({}, {"logit_bias": None}, {"logit_bias": {}}, {"logit_bias": {"5": 0}}):
+            status, r = self.s.chat({"reasoning_effort": "none"} | body)
+            self.assertEqual(status, 200, r)
+            self.assertEqual((last_params().n_logit_bias, last_params().speculative), (0, 1), body)
+            self.assertTrue(r["torch"]["speculative"])
+
+    def test_bias_reaches_the_engine(self):
+        answer("x")
+        status, r = self.s.chat({"reasoning_effort": "none", "logit_bias": {"100": 5.5, "7": -100, "3": 0}})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(self.bias(), [(7, -100.0), (100, 5.5)])
+        self.assertEqual(last_params().speculative, 0)  # one token a window
+        self.assertFalse(r["torch"]["speculative"])
+        self.s.chat({"reasoning_effort": "none", "logit_bias": {str(i): 1 for i in range(1024)}})
+        self.assertEqual(len(self.bias()), 1024)
+
+    def test_refused(self):
+        vocab = len(CHAT.bytes)
+        for bias in ([1], "x", {"-1": 1}, {"01": 1}, {"x": 1}, {"5": 101}, {"5": -100.5}, {"5": True}, {"5": "1"},
+                     {str(vocab): 1}, {str(i): 1 for i in range(1025)}):
+            status, r = self.s.chat({"logit_bias": bias})
+            self.assertEqual((status, r["error"]["param"]), (400, "logit_bias"), bias)
+
+
+class Metrics(unittest.TestCase):
+    def test_off_by_default(self):
+        s = Running()
+        try:
+            self.assertEqual(s.request("GET", "/metrics")[0], 404)
+        finally:
+            s.close()
+
+    def test_counters_and_gauges(self):
+        s = Running(slots=2, metrics=True)
+        try:
+            ids = answer("A secret answer.")
+            self.assertEqual(s.chat({"reasoning_effort": "none", "temperature": 0})[0], 200)
+            self.assertEqual(s.chat({"temperature": 9})[0], 400)
+            self.assertEqual(s.request("POST", "/v1/completions", {"prompt": "A secret prompt", "temperature": 0,
+                                                                   "max_tokens": 100})[0], 200)
+            status, text = s.request("GET", "/metrics")
+            self.assertEqual(status, 200)
+            values = {line.rsplit(" ", 1)[0]: float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
+                      if line and not line.startswith("#")}
+            prompt = len(CHAT.prompt(USER, False, None)[0]) + len(CHAT.encode("A secret prompt"))
+            self.assertEqual(values, values | {
+                'torch_requests_total{endpoint="chat",code="200"}': 1,
+                'torch_requests_total{endpoint="chat",code="400"}': 1,
+                'torch_requests_total{endpoint="completions",code="200"}': 1,
+                'torch_engine_runs_total{status="ok"}': 2, "torch_prompt_tokens_total": prompt,
+                "torch_generated_tokens_total": 2 * len(ids), "torch_slots": 2, "torch_slots_busy": 0,
+                "torch_queue_length": 0})
+            self.assertGreater(values["torch_decode_seconds_total"], 0)
+            self.assertNotIn("secret", text)  # numbers only
+        finally:
+            s.close()
+
+
+class Choices(unittest.TestCase):
+    """n > 1: choice i is the request alone, with seed + i when sampled."""
+
+    def test_greedy_choices_are_one_run(self):
+        s = Running()
+        try:
+            ids = answer("Same every time.")
+            before = STUB.torch_stub_requests()
+            status, r = s.chat({"reasoning_effort": "none", "temperature": 0, "n": 3})
+            self.assertEqual(status, 200, r)
+            self.assertEqual(STUB.torch_stub_requests() - before, 1)
+            self.assertEqual([c["index"] for c in r["choices"]], [0, 1, 2])
+            self.assertEqual({c["message"]["content"] for c in r["choices"]}, {"Same every time."})
+            self.assertEqual(r["usage"]["completion_tokens"], 3 * len(ids))
+            self.assertEqual(r["usage"]["total_tokens"], r["usage"]["prompt_tokens"] + 3 * len(ids))
+            _, one = s.chat({"reasoning_effort": "none", "temperature": 0})
+            self.assertEqual(r["choices"][0], one["choices"][0])
+        finally:
+            s.close()
+
+    def test_sampled_choices_take_seed_plus_i(self):
+        s = Running()
+        try:
+            ids = answer("Sampled.")
+            before = STUB.torch_stub_requests()
+            status, r = s.chat({"reasoning_effort": "none", "seed": (1 << 64) - 2, "n": 3})
+            self.assertEqual(status, 200, r)
+            self.assertEqual(STUB.torch_stub_requests() - before, 3)
+            self.assertEqual(r["torch"]["seeds"], [(1 << 64) - 2, (1 << 64) - 1, 0])  # mod 2^64
+            self.assertEqual(last_params().seed, 0)  # one slot: the choices in order
+            self.assertEqual([c["index"] for c in r["choices"]], [0, 1, 2])
+            self.assertEqual(r["usage"]["completion_tokens"], 3 * len(ids))
+            _, r = s.chat({"reasoning_effort": "none", "n": 2})  # no seed: a new one, choice 1 the next
+            self.assertEqual(r["torch"]["seeds"][1], (r["torch"]["seeds"][0] + 1) % (1 << 64))
+        finally:
+            s.close()
+
+    def test_stream_choices(self):
+        s = Running()
+        try:
+            ids = answer("Streamed ", "choices.")
+            for body in ({"temperature": 0}, {"seed": 9}):
+                status, text = s.chat({"reasoning_effort": "none", "n": 2, "stream": True,
+                                       "stream_options": {"include_usage": True}} | body)
+                self.assertEqual(status, 200)
+                evs, _ = events(text)
+                self.assertEqual((evs[-1], evs.count("[DONE]")), ("[DONE]", 1))
+                self.assertEqual(evs[-2]["usage"]["completion_tokens"], 2 * len(ids))
+                for i in (0, 1):
+                    mine = [c for e in evs[:-2] for c in e["choices"] if c["index"] == i]
+                    self.assertEqual("".join(c["delta"].get("content", "") for c in mine), "Streamed choices.")
+                    self.assertEqual([c["finish_reason"] for c in mine if c["finish_reason"]], ["stop"])
+        finally:
+            s.close()
+
+    def test_sampled_choices_use_free_slots(self):
+        s = Running(delay_ms=60, slots=2)
+        try:
+            answer(*["word "] * 30)
+            started = time.monotonic()
+            self.assertEqual(s.chat({"reasoning_effort": "none", "seed": 1})[0], 200)
+            alone = time.monotonic() - started
+            started = time.monotonic()
+            status, r = s.chat({"reasoning_effort": "none", "seed": 1, "n": 2})
+            self.assertEqual((status, len(r["choices"])), (200, 2))
+            self.assertLess(time.monotonic() - started, 1.5 * alone)
+        finally:
+            s.close()
 
 
 class Limits(unittest.TestCase):

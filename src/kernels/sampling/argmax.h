@@ -40,6 +40,10 @@ void argmax_prob(const float* x, int n, const ArgmaxResult* best, float* prob, c
 // logits keep their bits.
 void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream);
 
+// A request's logit bias (include/torch_engine.h, ABI 11): x[ids[j]] += values[j] for j < n, one thread each (the ids
+// distinct).
+void add_bias(float* x, const int32_t* ids, const float* values, int n, cudaStream_t stream);
+
 // Log-probabilities (include/torch_engine.h, ABI 10): the F32 log-softmax of the raw logits over i < n, nothing
 // applied to them. For each column c < columns of x (column c at x + c * stride): lse = the log of the sum of
 // exp(x[i]), token = x[tokens[c]] - lse (NaN when tokens is null or tokens[c] < 0), and top[0 .. k) the k largest

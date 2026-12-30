@@ -8,9 +8,9 @@
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. A request can restrict each generated token to the ones its caller allows (ABI 8), for answers that must
  * follow a grammar. A request can continue its slot's last one in place (ABI 9), for tokens the caller writes into the
- * model's answer, and report its tokens' log-probabilities (ABI 10). Calls return a status. torch_engine_error()
- * describes the calling thread's last failure. Each struct starts with its size. The library accepts the sizes from ABI
- * 1 to 10.
+ * model's answer, and report its tokens' log-probabilities (ABI 10), and add a bias to chosen tokens' logits (ABI 11).
+ * Calls return a status. torch_engine_error() describes the calling thread's last failure. Each struct starts with its
+ * size. The library accepts the sizes from ABI 1 to 11.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
  * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
@@ -31,7 +31,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 10
+#define TORCH_ENGINE_ABI_VERSION 11
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -153,6 +153,13 @@ typedef struct torch_engine_params {
     int32_t logprobs_from; /* the index in ids of the first prompt token reported, after the stable length, such as
                             * the tokens a caller writes into the model's answer (the next turn's prompt then holds
                             * them); 0 or n_ids: the generated tokens only. */
+    /* ABI 11: values[j] (finite) added to the raw logit of token ids[j] (distinct, below the vocabulary's used size)
+     * before each generated token is chosen: before temperature, penalties, sampling filters and `allowed`.
+     * Log-probabilities stay the raw logits'. Such a request generates one token at a time: speculative has no effect.
+     * 0: none. */
+    const int32_t* logit_bias_ids;
+    const float* logit_bias_values;
+    int32_t n_logit_bias;
 } torch_engine_params;
 
 typedef struct torch_engine_stats {
@@ -200,8 +207,9 @@ TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine,
                                                            torch_engine_on_progress on_progress, void* user,
                                                            torch_engine_stats* stats);
 
-/* From any thread: the running requests stop before their next window or chunk and return
- * TORCH_ENGINE_CANCELLED. Without a running request it does nothing. */
+/* From any thread: the running requests stop before their next window or chunk (a speculative request once its drafts
+ * for the next window are made, before that window's pass) and return TORCH_ENGINE_CANCELLED. Without a running
+ * request it does nothing. */
 TORCH_ENGINE_API void torch_engine_cancel(torch_engine* engine);
 
 /* Starts new, empty sequences in every slot and drops every saved prefix: the checkpoints in memory and on disk

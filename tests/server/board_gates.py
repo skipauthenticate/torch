@@ -181,7 +181,7 @@ def agents_dry(tokenizer, n, out=None):
                               connection=None)
     for label, bodies in agent_bodies(n):
         for i, body in enumerate(bodies):
-            job, _, _ = Handler._prepare(handler, json.loads(json.dumps(body)))
+            (job,), _, _ = Handler._prepare(handler, json.loads(json.dumps(body)))
             print(f"agents-dry {label} {i}: {len(job.ids)} prompt tokens, stable {job.stable}, "
                   f"checkpoints {job.params['checkpoints']}")
             if out:  # for batch_test block: the ids, and the stable length then the block checkpoints

@@ -78,6 +78,12 @@ __global__ void __launch_bounds__(kThreads) disallow_kernel(float* x, int n, con
         x[i] = -INFINITY;
 }
 
+__global__ void __launch_bounds__(kThreads) add_bias_kernel(float* x, const int32_t* ids, const float* values, int n) {
+    const int j = blockIdx.x * kThreads + threadIdx.x;
+    if (j < n)
+        x[ids[j]] += values[j];
+}
+
 // logits[i] = tanhf((logits[i] * scale) * inv_cap) * cap, the reference's order of roundings.
 __global__ void softcap_kernel(float* logits, int64_t n, float scale, float inv_cap, float cap) {
     for (int64_t i = int64_t{blockIdx.x} * kThreads + threadIdx.x; i < n; i += int64_t{gridDim.x} * kThreads)
@@ -145,6 +151,11 @@ void logprobs(const float* x, int n, int stride, int columns, const int32_t* tok
 
 void disallow(float* x, int n, const uint32_t* allowed, cudaStream_t stream) {
     disallow_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, n, allowed);
+}
+
+void add_bias(float* x, const int32_t* ids, const float* values, int n, cudaStream_t stream) {
+    if (n > 0)
+        add_bias_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, ids, values, n);
 }
 
 void logit_softcap(float* logits, int64_t n, float scale, float cap, cudaStream_t stream) {

@@ -15,8 +15,9 @@ PYTHONPATH=server ~/.local/torch-server/bin/python -m torch_server \
 ```
 
 (`scripts/install.sh` installs `torch-server`, which passes the installed paths.) It exports the tokenizer and chat
-template from the model file at start (`torch inspect --export-tokenizer`, or `--tokenizer DIR` for files exported
-before), loads the model and listens on `http://127.0.0.1:8080/v1`. For each supported model file it uses that file's
+template from the model file at start (`torch inspect --export-tokenizer` into a `torch-tokenizer-PID-*` folder in the
+temporary directory, removed when the server ends, on SIGTERM too, and at the next start if the server was killed;
+or `--tokenizer DIR` for files exported before), loads the model and listens on `http://127.0.0.1:8080/v1`. For each supported model file it uses that file's
 shipped calibration unless told otherwise (`calibration/ed59f920/` for the IQ3_S file, `calibration/f5d175de-UD-IQ3_XXS/`
 for the UD-IQ3_XXS file, chosen by the name of `--model`): the placement for speculative decoding (or for one token at
 a time without a draft file) and the draft head's vocabulary (81,920 rows; 40,960 for the Qwen4 file); `--placement
@@ -66,10 +67,10 @@ on where no option reaches (C API callers set `fast_prefill`, ABI 2).
 | Endpoint | |
 | --- | --- |
 | `POST /v1/chat/completions` | Streamed (server-sent events) or not |
+| `POST /v1/completions` | A prompt as it is, without the chat template: [Completions](#completions) |
 | `GET /v1/models` | The one model, by the id `--model-name` gives (default: from the file name), with `context_length` (`--context`) |
 | `GET /health` | `{"status": "ok", "queued": N}` |
-
-There is no `/v1/completions`.
+| `GET /metrics` | With `--metrics` only (off by default): Prometheus text, counters and gauges, never request content: [Metrics](#metrics) |
 
 ## Requests
 
@@ -87,6 +88,7 @@ There is no `/v1/completions`.
 | `seed` | 0 to 2^64 - 1. Without one, a sampled request gets a new random seed, returned as `torch.seed` |
 | `stop` | A string or up to 16; matched on the answer's text, across tokens and windows |
 | `stream`, `stream_options.include_usage` | |
+| `n` | 1 to 128 choices, default 1. Choice i is exactly the answer the request alone gives: greedy choices are all the same (one run answers them all), and sampled choice i uses seed + i (mod 2^64), so the request with that seed and `n` 1 gives it. Sampled choices run at once in the free slots and wait in the queue together, so there are at most `--queue` of them. `usage` counts the prompt once and every choice's tokens; `torch` and `timings` are choice 0's, and `torch.seeds` lists the sampled choices' seeds. A stream sends each choice's deltas and finish under its `index`, then one `usage` and one `[DONE]` |
 | `reasoning_effort` | `none` turns thinking off; `minimal` and `low` give the template's low, `medium` medium, `high` and `xhigh` its xhigh |
 | `reasoning.enabled`, `reasoning.effort` | Another spelling some clients send: `enabled: false` or `effort: "none"` turns thinking off, and an effort maps as `reasoning_effort`'s does; `reasoning_effort` wins when both are given |
 | `reasoning.max_tokens` | At least 1; default: no limit. The most tokens of thinking before the answer: see [Answers](#answers). Not for Muse Glimmer 1.5 (400) |
@@ -95,16 +97,35 @@ There is no `/v1/completions`.
 | `torch.long_copy` (extension) | Accepted and no longer needed. Every request with speculation checks up to 256 positions at once when the answer copies an earlier passage, also when it streams, samples, calls tools or has custom stops. A request with a repetition, presence or frequency penalty uses short checks. |
 | `torch.token_ids` (extension) | true: the answer's token ids in `torch.token_ids` |
 | `response_format` | `text` (the default), `json_object` or `json_schema`: see [JSON answers](#json-answers) |
+| `logit_bias` | Up to 1,024 token ids (as strings, below the vocabulary's size) and values from -100 to 100, added to those tokens' raw logits before each answer token is chosen (before temperature, penalties, the sampling filters and a JSON answer's grammar); -100 all but bans a token and 100 all but forces it. Log-probabilities stay the raw, unbiased model's. A request with a bias decodes one token at a time, without speculation (`torch.speculative` is then false). Entries of 0, and an empty or absent object, change nothing |
 | `logprobs`, `top_logprobs` | `logprobs: true` gives each answer token's log-probability; `top_logprobs` 0 to 20 (default 0) adds that many of the most likely tokens at each place, and needs `logprobs: true`. See [Answers](#answers) |
 
 The defaults are the model file's recommended sampling (temperature 1.0, top_k 20, top_p 0.95). Thinking is on unless
 a request turns it off, as in the model's template. Penalties count only the tokens this request has generated.
 
-Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`, an empty
-`logit_bias`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
-`tool_choice` that names none of the request's tools, `n` above 1, `top_logprobs` outside 0 to 20 or without
-`logprobs: true`, a non-empty `logit_bias`, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
+Ignored: `model` (any name works; answers carry the real id), `user`, `store`, `metadata`, `service_tier`. Refused with 400 and a sentence that says why: the legacy `functions` and `function_call`, a
+`tool_choice` that names none of the request's tools, `n` above 128 (or above `--queue` when sampled), `top_logprobs` outside 0 to 20 or without
+`logprobs: true`, a `logit_bias` outside the limits above, audio parts, image parts without `--vision`, and a prompt plus `max_tokens` longer than the
 context (`context_length_exceeded`), all before any GPU work.
+
+## Completions
+
+`POST /v1/completions` continues a prompt as it is: no chat template, no reasoning or tool calls, the same engine
+path as chat requests.
+
+- `prompt`: a string (encoded with the model's tokenizer; special tokens' text becomes those tokens) or a list of
+  token ids; one prompt per request (a list of one is taken as it).
+- `max_tokens` (default 16), `temperature`, `top_p`, `top_k`, `min_p`, the penalties, `seed`, `stop`, `n`,
+  `logit_bias`, `stream`, `stream_options.include_usage` and `torch` as on `/v1/chat/completions`, with the model's
+  sampling defaults.
+- `logprobs`: 0 to 20 (the legacy form): `choices[].logprobs` is `{"tokens", "token_logprobs", "top_logprobs",
+  "text_offset"}`, `top_logprobs` that many tokens each (as an object of text to log-probability), the values the
+  same raw model's as chat's. `echo: true` puts the prompt's text before the answer's; not with `logprobs` (400).
+  `suffix` and `best_of` above 1 are refused.
+- The answer is `{"object": "text_completion", "choices": [{"text", "index", "logprobs", "finish_reason"}], "usage"}`
+  with `torch` and `timings` as for chat; a stream sends `text_completion` chunks with the text since the last one,
+  then `usage` and `[DONE]`. The answer's text keeps leading newlines, and an end token adds none.
+- All but the prompt's last token are its stable part, so a later prompt that starts with this one restores it.
 
 ## Images
 
@@ -164,8 +185,8 @@ images, as the OpenAI chat API sends them:
   before a JSON answer after thinking) have the model's log-probabilities of them. A stream's chunks carry the entries
   of the tokens since the last chunk, in `choices[].logprobs` beside each delta; tokens without text of their own
   (tags, a call before it is complete) go with the next chunk that is sent. The values are the model's own
-  distribution: the F32 log-softmax of the raw logits over the vocabulary, before temperature, penalties, `top_k`,
-  `top_p`, `min_p` and a JSON answer's grammar, at each token's own place (a speculative window's verified columns),
+  distribution: the F32 log-softmax of the raw logits over the vocabulary, before `logit_bias`, temperature,
+  penalties, `top_k`, `top_p`, `min_p` and a JSON answer's grammar, at each token's own place (a speculative window's verified columns),
   so a sampled token's entry is not the probability it was drawn with. -9999 stands for minus infinity. The tokens
   are the same with and without `logprobs`.
 - Errors are `{"error": {"message", "type", "param", "code"}}`, also as an event once a stream has started.
@@ -342,8 +363,23 @@ reason `length`.
   sends nothing until its answer, so prompts above about 100K tokens need streaming or a client timeout above the
   usual 10 minutes.
 
+## Metrics
+
+`--metrics` serves `GET /metrics` in Prometheus' text format (behind `--api-key` like the rest). Without the flag
+there is no `/metrics` and nothing is counted. Numbers only, never a prompt, an answer or token ids:
+
+| Metric | |
+| --- | --- |
+| `torch_requests_total{endpoint, code}` | Counter: POST requests by endpoint (`chat`, `completions`, `other`) and HTTP status; 0 when the client left before an answer |
+| `torch_engine_runs_total{status}` | Counter: engine runs (each sampled choice, and each call of a request the server continues) that ended `ok`, `cancelled` or with an `error` |
+| `torch_prompt_tokens_total`, `torch_cached_tokens_total` | Counters: the runs' prompt tokens, and those of them restored instead of read |
+| `torch_generated_tokens_total` | Counter: tokens the engine generated |
+| `torch_prefill_seconds_total`, `torch_decode_seconds_total` | Counters: the engine's prompt and generation time |
+| `torch_slots`, `torch_slots_busy`, `torch_queue_length` | Gauges: slots, slots running a request, requests waiting for one |
+
 ## Security
 
+- `/metrics` exists only with `--metrics`, and holds counts and times, no request content.
 - The server listens on 127.0.0.1. Another `--host` needs `--api-key` (`Authorization: Bearer KEY`, compared in
   constant time). There is no TLS.
 - Against web pages posting to a local server: requests must be `Content-Type: application/json` (a browser has to

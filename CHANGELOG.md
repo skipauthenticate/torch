@@ -3,6 +3,32 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.3] - 2026-12-30
+
+### Added
+
+- `n` up to 128 on `/v1/chat/completions`: choice i is the answer the request alone gives (greedy choices are one
+  run; sampled choice i uses seed + i), sampled choices run at once in free slots, and `usage` counts every choice
+  ([server.md](docs/server.md)).
+- `logit_bias` on `/v1/chat/completions` (OpenAI's format: up to 1,024 token ids, -100 to 100 added to the raw
+  logits before the token is chosen). Such a request decodes one token at a time; log-probabilities stay the raw
+  model's. C API ABI 11: `logit_bias_ids`, `logit_bias_values` and `n_logit_bias`. Requests without a bias give the
+  same tokens and logits as before.
+- `POST /v1/completions`: a prompt (a string or token ids) as it is, without the chat template, with max_tokens,
+  sampling, stop, seed, n, logit_bias, streams, legacy `logprobs` and `echo` ([server.md](docs/server.md)).
+- `GET /metrics` with the new `--metrics` flag (off by default): requests, engine runs, prompt, cached and generated
+  tokens, prefill and decode seconds, slots, busy slots and queue length in Prometheus' text format, never request
+  content.
+
+### Fixed
+
+- `torch_engine_cancel()` ends a speculative request before its next window's pass, once that window's drafts are
+  made, instead of after it: a cancel let up to one more window of tokens through (about 30 with Glimmer's block
+  drafter). Uncancelled requests give the same tokens and logits.
+- The server's exported tokenizer folder is removed on SIGTERM (a systemd stop) as well as on a normal exit, and a
+  start removes the folders of servers that were killed outright. Before, every stop left about 12 MB in the
+  temporary directory.
+
 ## [0.9.2] - 2026-12-29
 
 ### Added
