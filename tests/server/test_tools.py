@@ -77,6 +77,10 @@ class Parser(unittest.TestCase):
         self.assertEqual([one("s", v) for v in ("123", "true", '"q"', "{}")], ["123", "true", '"q"', "{}"])
         self.assertEqual([one("n", v) for v in ("7", "null", "7.5", "seven")], [7, None, "7.5", "seven"])
         self.assertEqual([one("x", v) for v in ("1.5", "false", "[1]")], [1.5, False, "[1]"])
+        # Python's names for true, false and null, where the schema allows those; text everywhere else
+        self.assertEqual([one("x", "True"), one("x", "False"), one("n", "None")], [True, False, None])
+        self.assertEqual([one("s", "True"), one("n", "True"), one("x", "None"), one("free", "True")],
+                         ["True", "True", "None", "True"])
         # no stated type (a parameter the schema does not declare): any JSON but a string, else the text
         self.assertEqual([one("free", v) for v in ("[1, 2]", "3", '"q"', "NaN", "plain")],
                          [[1, 2], 3, '"q"', "NaN", "plain"])
