@@ -63,7 +63,7 @@ machine. Measured with Torch 0.8.13 through the server, except UD-IQ3_XXS and th
 
 | File | Size | Code review | Prose | Repetition | Prompt | Prompt, `--fast-prefill` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **UD-Q4_K_XL** · Unsloth | 18.6 GB | 34.0 | 28.9 | 37.9 | 727 | – |
+| **UD-Q4_K_XL** · Unsloth | 17.3 GB | 35.0 | 31.0 | 42.2 | 737 | – |
 | **Q8_0** · Unsloth | 32.6 GB | – | – | – | – | – |
 
 Install with `--quant Glimmer-UD-Q4_K_XL` or `--quant Glimmer-Q8_0`. Q8_0 is the closer of the two to the original
@@ -80,7 +80,8 @@ Qwen4-35B-A3B is the fastest of the three.
 <sub>Tokens per second on a Jetson AGX Orin 64 GB (MAXN, JetPack 7) with a 262,144-token context: decoding three kinds
 of 256-token greedy answer, then reading 4,096-token prompts, the median of three requests each. Code review and prose
 are what most answers look like; repetition gains from copying long passages of the prompt. Measured with Torch 0.9.1
-on the command line unless a model says otherwise; 0.9.2 and 0.9.3 measure the same.
+on the command line unless a model says otherwise (Muse Glimmer: 0.9.4, with its 4-bit drafter); 0.9.2 to 0.9.4
+measure the same.
 [How it is measured](docs/benchmarking.md#the-readmes-speed-table) · [All measurements](docs/performance.md)</sub>
 
 ## Install

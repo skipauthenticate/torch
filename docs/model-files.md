@@ -246,8 +246,8 @@ About 85 GB of free NVMe space for a Qwen3.8-Flash-Next file: the two shards (83
 Building that draft layer also needs 5.2 GB for its BF16 intermediate, which make_draft.py keeps to resume and to
 quantize from. Qwen4-35B-A3B UD-Q6_K_XL needs 52.2 GB and UD-Q8_K_XL 62.3 GB: their draft layer is in shard 1. The
 GSQ-RCO IQ3_XXS file needs 37.3 GB, 21.8 GB of it UD-Q6_K_XL's shard 2. The installer adds each Qwen4 file's vision
-encoder (0.9 GB) and the draft file (2.0 GB). Muse Glimmer 1.5 needs 32.6 GB with the Q8_0 file and 18.6 GB with
-UD-Q4_K_XL, the drafter (2.96 GB) included.
+encoder (0.9 GB) and the draft file (2.0 GB). Muse Glimmer 1.5 needs 32.6 GB with the Q8_0 file and 17.3 GB with
+UD-Q4_K_XL, the drafter included (2.96 GB and 1.63 GB; the 4-bit one is built from a 5.56 GB download).
 
 ## Verifying
 
