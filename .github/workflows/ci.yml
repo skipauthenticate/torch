@@ -62,6 +62,7 @@ jobs:
           cmp "$RUNNER_TEMP/fixtures/quant_blocks.bin" tests/fixtures/quant_blocks.bin
           cmp "$RUNNER_TEMP/fixtures/tiny.gguf" tests/fixtures/tiny.gguf
       - run: python tests/tools/make_draft_test.py
+      - run: python tests/tools/make_glimmer_draft_test.py
       - run: python tests/tools/run_workloads_test.py
       - run: python tests/tools/release_gates_test.py
       - run: python tests/tools/model_report_test.py

@@ -61,6 +61,7 @@ if [ -z "$QUANT" ]; then
     QUANT_FROM=$([ -n "$REMEMBERED" ] && echo "$SHARE/quant" || echo "the default")
 fi
 FOLDER=$QUANT BUILD_DRAFT=1  # the shards' folder in the repository; a Qwen3.8 file's draft layer is built here
+# (BUILD_DRAFT=2: Muse Glimmer's 4-bit block drafter, built here from the repository's BF16 drafter)
 VISION=""                    # the vision encoder, at the repository's root: images in prompts (Qwen4)
 NGRAM=""                     # the repository's n-gram table file that is shard 2 (Qwen4 GSQ-RCO)
 DRAFT_FILE=""                # a draft-layer file in the repository's DRAFT_DIR/ folder, at DRAFT_REVISION
@@ -104,6 +105,8 @@ case "$QUANT" in
         GGUF_REPO=unsloth/Muse-Glimmer-1.5-30B-GGUF GGUF_LICENSE=Apache-2.0 FOLDER="" BUILD_DRAFT=0
         GGUF_REVISION=3fd47b689ebdc2e160b537717cae869a85e1811a
         DRAFT_FILE=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf DRAFT_DIR=dflash DRAFT_REVISION=$GGUF_REVISION
+        # UD-Q4_K_XL's drafter: 4-bit on the model's own grid (tools/make_glimmer_draft.py), faster at equal drafts
+        [ "$QUANT" = Glimmer-Q8_0 ] || DRAFT_FILE="" BUILD_DRAFT=2
         SHARDS=("Muse-Glimmer-1.5-30B-${QUANT#Glimmer-}.gguf")
         # "What is the capital of France? Answer in one word." in its chat template, reasoning effort low; both files
         # begin the same reasoning: " to=self<|message|>What is capital of France? Answer in one word.\n\nWe need"
@@ -211,6 +214,7 @@ EOF
   $DRAFT_REPO (revision ${DRAFT_REVISION:0:8}, MTP/$DRAFT_FILE): Apache-2.0, the draft layer
     https://huggingface.co/$DRAFT_REPO
 EOF
+    [ "$BUILD_DRAFT" != 2 ] || echo "  with its dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf, which the block drafter is built from"
     echo
 fi
 if [ "$ACCEPT" != 1 ]; then
@@ -225,6 +229,7 @@ fi
 MODELS="${MODELS:-$SHARE/models}"
 DRAFT="$SHARE/draft/draft-iq4.gguf"
 [ "$BUILD_DRAFT" = 1 ] || DRAFT="$MODELS/${DRAFT_FILE:-$SHARD1}"
+[ "$BUILD_DRAFT" != 2 ] || DRAFT="$SHARE/draft/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
 mkdir_p "$SHARE"
 echo "model file: $QUANT (from $QUANT_FROM)"
 if [ "$REMEMBERED" != "$QUANT" ]; then  # a later run without --quant keeps this model file
@@ -360,20 +365,52 @@ if step models; then
 fi
 
 # ---- draft layer ----------------------------------------------------------------------------------------------------
+draft_venv() {  # the numpy the draft builders run with
+    mkdir_p "$SHARE/draft"
+    if [ ! -x "$SHARE/draft-venv/bin/python" ]; then
+        python3 -m venv "$SHARE/draft-venv"
+        echo "wrote $SHARE/draft-venv/"
+    fi
+    "$SHARE/draft-venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --require-hashes \
+        -r "$SRC/scripts/draft-requirements.txt"
+}
+built() {  # built PATH NAME: PATH was built here; a warning and a stamp when its sha256 is not the recorded build's
+    echo "wrote $1"
+    if ! verified "$1" "$2"; then  # the draft changes speed, never output
+        echo "install.sh: warning: $1's sha256 differs from the recorded build's; the BF16 input matched." >&2
+        mkdir -p "$SHARE/verified"
+        echo "unrecorded $(stat -c '%s %Y' "$1")" >"$SHARE/verified/$2"
+    fi
+}
 if step draft && [ "$BUILD_DRAFT" = 0 ]; then
     echo "draft layer: ${DRAFT_FILE:-the multi-token-prediction block in $SHARD1}"
+elif step draft && [ "$BUILD_DRAFT" = 2 ]; then
+    name=$(basename "$DRAFT") bf16=dflash-Muse-Glimmer-1.5-30B-BF16.gguf
+    if [ -f "$DRAFT" ] && [ -f "$SHARE/verified/$name" ]; then
+        echo "block drafter: $DRAFT is built"
+    else
+        draft_venv
+        part="$SHARE/draft/$bf16.part"
+        need_space "$SHARE/draft" $((7200000000 - $(part_bytes "$part"))) \
+            "the block drafter (the 5.56 GB BF16 file and the 1.63 GB 4-bit one)"
+        url="${HF_ENDPOINT:-https://huggingface.co}/$GGUF_REPO/resolve/$GGUF_REVISION/dflash/$bf16"
+        if [ "$(part_bytes "$part")" != 5558099616 ]; then  # else complete: stopped while it was verified or built
+            echo "downloading $url to $part (5.56 GB, resuming from $(($(part_bytes "$part") / 1000000)) MB)"
+            curl_auth --fail --location --continue-at - --retry 5 --retry-delay 10 --progress-bar --output "$part" "$url"
+        fi
+        verified "$part" "$bf16" || die "$part does not have the expected sha256: delete it and run again."
+        echo "building the 4-bit block drafter from it"
+        nice -n 10 "$SHARE/draft-venv/bin/python" "$SRC/tools/make_glimmer_draft.py" "$part" "$DRAFT" >/dev/null
+        built "$DRAFT" "$name"
+        rm -f "$part"
+        echo "removed the BF16 drafter (5.56 GB)"
+    fi
 elif step draft; then
     draft="$SHARE/draft/draft-iq4.gguf"
     if [ -f "$draft" ] && [ -f "$SHARE/verified/draft-iq4.gguf" ]; then
         echo "draft layer: $draft is built"
     else
-        mkdir_p "$SHARE/draft"
-        if [ ! -x "$SHARE/draft-venv/bin/python" ]; then
-            python3 -m venv "$SHARE/draft-venv"
-            echo "wrote $SHARE/draft-venv/"
-        fi
-        "$SHARE/draft-venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --require-hashes \
-            -r "$SRC/scripts/draft-requirements.txt"
+        draft_venv
         need_space "$SHARE/draft" 7000000000 "the draft layer (a 5.2 GB intermediate and the 1.48 GB file)"
         echo "building the draft layer from $BASE_REPO's 31 mtp tensors (range requests, about 5.2 GB)"
         "$SHARE/draft-venv/bin/python" "$SRC/tools/make_draft.py" "$SHARE/draft" --experts iq4 --bf16-only
@@ -381,12 +418,7 @@ elif step draft; then
         verified "$SHARE/draft/draft-bf16.gguf" draft-bf16.gguf ||
             die "the BF16 tensors from $BASE_REPO differ from the recorded ones: delete $SHARE/draft and run again."
         nice -n 10 "$SHARE/draft-venv/bin/python" "$SRC/tools/make_draft.py" "$SHARE/draft" --experts iq4
-        echo "wrote $draft"
-        if ! verified "$draft" draft-iq4.gguf; then  # the draft changes speed, never output
-            echo "install.sh: warning: $draft's sha256 differs from the recorded build's; the BF16 input matched." >&2
-            mkdir -p "$SHARE/verified"
-            echo "unrecorded $(stat -c '%s %Y' "$draft")" >"$SHARE/verified/draft-iq4.gguf"
-        fi
+        built "$draft" draft-iq4.gguf
         rm -f "$SHARE/draft/draft-bf16.gguf" "$SHARE/draft/draft-bf16.done"
         echo "removed the BF16 intermediate (5.2 GB)"
     fi

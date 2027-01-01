@@ -3,6 +3,30 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.4] - 2027-01-01
+
+### Added
+
+- `torch-server --allowed-hosts NAME ...` allows more `Host` names on a loopback address, for a proxy that passes
+  its caller's `Host` on (`'*'` turns the check off), and `--max-body-mib` sets the largest request body (default
+  16 MiB) (#61).
+
+### Changed
+
+- Muse Glimmer 1.5 UD-Q4_K_XL drafts with a 4-bit block drafter: its product matrices in Q4_K on the model's own grid
+  (one scale and one min per 256 values), which the window kernels' 4-bit tiles multiply. It keeps about as many drafts
+  as the Q8_0 drafter and takes 16.6 ms a window instead of 26.4: the README's race 32.3 -> 34.2 tok/s, six prompts of
+  our own 42.1 -> 45.5 (sampled 36.9 -> 38.6); 1.23 GiB less memory. `tools/make_glimmer_draft.py` writes it from the
+  repository's BF16 drafter, and `scripts/install.sh --quant Glimmer-UD-Q4_K_XL` builds it. The generated tokens are the
+  same as without drafts. The Q8_0 drafter file still loads.
+- A prompt longer than the context is refused with "The prompt of N tokens exceeds the available context size of M
+  tokens.", wording that agent clients look for to shorten a session (#60).
+
+### Fixed
+
+- Tool-call arguments written as `True`, `False` or `None` count as `true`, `false` and `null` where the schema
+  allows a boolean or null; before, they stayed strings (#62).
+
 ## [0.9.3] - 2026-12-30
 
 ### Added

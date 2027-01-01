@@ -68,9 +68,13 @@ file and are not built.
 
 ## Speculative decoding: the block drafter
 
-The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes
-candidates for the 15 tokens after a window's last one in one pass; every window verifies them, so the output is the
-same with or without it. `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one
+The model's drafter file (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, architecture `dflash`, 2.96 GB) proposes candidates
+for the 15 tokens after a window's last one in one pass; every window verifies them, so the output is the same with or
+without it. Its product matrices may also be Q4_K on the target's own 4-bit grid (one scale and one min per 256 values),
+which the window kernels' 4-bit tiles multiply: `tools/make_glimmer_draft.py` writes that file
+(`dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`, 1.63 GB) from the repository's BF16 drafter, and the installer builds it for
+UD-Q4_K_XL. On UD-Q4_K_XL it keeps about as many drafts (1% more greedy, 2.5% fewer sampled) and drafts in 16.6 ms
+instead of 26.4 (below). `torch run --draft FILE --spec D` (D up to 15) and the server's `--draft FILE` load it (one
 slot). With the Q8_0 file it fits beside a context of 196,608 tokens (the server's default is 16,384) but not
 262,144: `torch run` then asks for 52.42 GiB of free memory, and the Orin had 51.24 GiB (2026-12-21).
 
@@ -91,6 +95,14 @@ slot). With the Q8_0 file it fits beside a context of 196,608 tokens (the server
   of sequence); the kept path's key and value rows, and its tapped residuals, then move to consecutive positions
   (`kv_keep_path`). With penalties a window is a chain of at most 7 drafts, since a penalty counts one window's
   columns.
+- **The 4-bit drafter** (Orin, 2026-12-31, UD-Q4_K_XL, `--spec 15`, 256 tokens; the generated tokens equal those
+  without drafts, greedy and sampled). Six prompts of our own: 5.49 tokens a window against 5.43 with the Q8_0 file,
+  45.5 tok/s against 42.1 (a window 120.5 ms against 129.1: drafting 16.6 ms against 26.4); sampled (temperature 1,
+  top-p 0.95, top-k 64) 4.71 against 4.83 tokens a window, 38.6 tok/s against 36.9. The README's race (a warmup and
+  nine prompts, three runs each, alternating with 0.9.3 and the Q8_0 file): 34.2 tok/s against 32.3 over its 2,560
+  tokens, every prompt faster (+2.9 to +11.5%). Its memory budget line is 1.60 GiB against 2.83. Offline, on 2,444
+  positions of the quant study's text, the drafts it keeps are 1.007 times the Q8_0 file's (95% interval 0.993 to
+  1.020); plain Q4_K (a scale and a min per 32 values) gave 0.998, and 3-bit first and last layers 0.988.
 - **Measured** (Orin, 2026-12-21, the UD-Q4_K_XL file, `--spec 15`, 256 tokens; the generated tokens equal those
   without drafts, greedy and sampled): review-1 of the speed prompts 4.18 tokens a window, 31.9 tok/s (a window takes
   129.5 ms: verifying its 32 columns 104.2 ms, drafting 27.3 ms); six prompts of our own (two code reviews, two essays,
