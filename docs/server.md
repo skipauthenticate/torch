@@ -231,7 +231,8 @@ Answers:
 - Argument types follow each parameter's schema, since the template writes strings as they are and other values as
   JSON: a value is parsed as JSON when its schema allows a type other than string and the JSON is of such a type; a
   parameter of no stated type (or one the schema does not declare) is parsed as JSON unless that gives a string;
-  everything else stays the text as written.
+  everything else stays the text as written. Qwen4-35B-A3B often writes `True`, `False` and `None`: where the schema
+  allows a boolean or null they count as `true`, `false` and `null`.
 - A value ends at the first `</parameter>` that ends the call or comes before the next parameter the tool declares,
   so a value may hold that text, or a whole call, itself.
 - A call to a function the request did not define is returned as a call: the client can answer it with an error.

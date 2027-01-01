@@ -37,6 +37,7 @@ JSON_TYPES = {"integer": lambda v: isinstance(v, int) and not isinstance(v, bool
               "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
               "boolean": lambda v: isinstance(v, bool), "null": lambda v: v is None,
               "object": lambda v: isinstance(v, dict), "array": lambda v: isinstance(v, list)}
+PYTHON_NAMES = {"True": "true", "False": "false", "None": "null"}  # what Qwen4-35B-A3B often writes for these values
 
 
 class ChatError(ValueError):
@@ -277,12 +278,12 @@ def _types(schema):
 def _value(raw, schema):
     """A parameter's text as a JSON value. The template writes strings as they are and other values as JSON, so: JSON
     of a type the schema allows other than string, any JSON but a string when the schema gives no type, else the
-    text as written."""
+    text as written. Where the schema gives a type, True, False and None count as true, false and null."""
+    types = _types(schema)
     try:
-        v = json.loads(raw, parse_constant=_no_constant)
+        v = json.loads(PYTHON_NAMES.get(raw, raw) if types else raw, parse_constant=_no_constant)
     except (ValueError, RecursionError):
         return raw
-    types = _types(schema)
     if isinstance(v, str) or types and not any(JSON_TYPES[t](v) for t in types if t in JSON_TYPES):
         return raw
     return v
