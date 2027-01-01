@@ -94,14 +94,14 @@ def look(url, text="What is in the picture?"):
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
                  prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
-                 kv_tokens=0, chat=None, metrics=False):
+                 kv_tokens=0, chat=None, metrics=False, **options):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
                                vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
                                kv_tokens=kv_tokens)
         self.server = Server(("127.0.0.1", 0), chat or CHAT, self.engine, "test-model", api_key, queue, max_tokens,
-                             slots=self.engine.slots, metrics=metrics)
+                             slots=self.engine.slots, metrics=metrics, **options)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -147,6 +147,23 @@ class Options(unittest.TestCase):
         STUB.torch_engine_close(handle)
         o.struct_size = E.Options.fast_prefill.offset - 4
         self.assertNotEqual(STUB.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error)), E.OK)
+
+    def test_allowed_hosts(self):
+        for allowed, host, status in [("box.example", "Box.example:80", 200), ("box.example", "localhost", 200),
+                                      ("box.example", "evil.example", 403), ("box.example", "*", 403),
+                                      ("*", "evil.example", 200)]:
+            with self.subTest(allowed=allowed, host=host):
+                s = Running(allowed_hosts=[allowed])
+                self.addCleanup(s.close)
+                self.assertEqual(s.request("GET", "/health", headers={"Host": host})[0], status)
+
+    def test_max_body(self):
+        s = Running(max_body=1 << 20)
+        self.addCleanup(s.close)
+        status, text = s.request("POST", "/v1/chat/completions", raw=b"",
+                                 headers={"Content-Length": str((1 << 20) + 1)})
+        self.assertEqual((status, json.loads(text)["error"]["message"]), (413, "The request body is over 1 MiB."))
+        self.assertEqual(s.chat({"user": "x" * ((1 << 20) - 200)})[0], 200)
 
 
 class Images(unittest.TestCase):

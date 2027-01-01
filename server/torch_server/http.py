@@ -461,14 +461,14 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, chat, engine, model_name, api_key=None, queue_depth=4, max_tokens_default=None,
-                 max_body=16 << 20, slots=1, metrics=False):
+                 max_body=16 << 20, slots=1, metrics=False, allowed_hosts=()):
         super().__init__(address, Handler)
         self.chat, self.engine, self.model_name, self.api_key = chat, engine, model_name, api_key
         self.max_tokens_default, self.max_body = max_tokens_default, max_body
         self.created = int(time.time())
         host = address[0]
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
-        self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
+        self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]", *allowed_hosts}
         self.jobs = queue.Queue(maxsize=queue_depth)
         self.submitting = threading.Lock()
         self.metrics = Metrics() if metrics else None  # off: no /metrics, and nothing counted
@@ -521,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
     def _check(self, post):
         """Host (DNS rebinding), the API key and, for POST, the content type: before reading a body."""
         s = self.server
-        if s.loopback:
+        if s.loopback and "*" not in s.hosts:
             host = (self.headers.get("Host") or "").strip().lower()
             name = host[: host.find("]") + 1] if host.startswith("[") else host.rsplit(":", 1)[0]
             if name not in s.hosts:
