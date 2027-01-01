@@ -447,7 +447,8 @@ The files in `tests/fixtures/` are small and synthetic, never model data. `make_
 project's numpy reference of the formats (`reference.py`, written from [formats.md](formats.md)) and its GGUF writer
 (`gguf_writer.py`). `requirements.txt` pins numpy, the only dependency, so each run writes the same bytes. CI
 regenerates them and fails if a byte differs from the committed files, and runs `tests/tools/make_draft_test.py`,
-which checks the draft-layer builder's Q8_0 blocks and writer on synthetic tensors. After changing the script:
+which checks the draft-layer builder's Q8_0 blocks and writer on synthetic tensors, and
+`tests/tools/make_glimmer_draft_test.py`, the same for the 4-bit block drafter's builder. After changing the script:
 
 ```sh
 python3 -m venv .venv
@@ -574,7 +575,7 @@ See [architecture.md](architecture.md#source-layout) for the source layout. What
 | `src/model/` | The model's configuration (`config`), its weights in engine memory (`weights`), the forward pass (`model`), the vision encoder (`vision`) |
 | `src/runtime/` | Direct reads and the read pool, the expert store (residency and the miss path), the PLE row reader, the generation loop (`generator.h`) |
 | `src/api/`, `include/torch_engine.h` | The C API: `libtorch_engine.so` exports only the `torch_engine_*` functions; `tests/api/torch_engine_test.c` runs it on the model (sessions, seeds, cancel from another thread, the token mask) |
-| `tools/` | The `torch` command: `torch inspect`, `torch run`, `torch vision` (an image through the vision encoder alone), `torch --version`; `tools/check_wording.py`; `tools/make_draft.py` (the draft-layer file); `tools/prepare_image.py` (a picture as the PPM `torch run --image` reads, resized as the server resizes it) |
+| `tools/` | The `torch` command: `torch inspect`, `torch run`, `torch vision` (an image through the vision encoder alone), `torch --version`; `tools/check_wording.py`; `tools/make_draft.py` (the draft-layer file); `tools/make_glimmer_draft.py` (Muse Glimmer's 4-bit block drafter); `tools/prepare_image.py` (a picture as the PPM `torch run --image` reads, resized as the server resizes it) |
 | `bench/` | Microbenchmarks: GPU memory bandwidth by memory type, SSD reads by queue depth; `draft_acceptance.py` (the draft layer's acceptance per depth on the workloads, M4) |
 | `tests/` | Unit tests, kernel parity tests, model parity, the fuzz target, the fixtures and the script that writes them |
 

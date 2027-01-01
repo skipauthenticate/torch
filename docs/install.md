@@ -40,8 +40,8 @@ Without `--quant`, the installer uses the model file it installed last (it write
    2, its vision encoder `mmproj-BF16.gguf`, 0.9 GB, from the repository's root, and its draft layer
    `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from `MTP/` at its own revision; Qwen4-IQ3_XXS: 2, shard 2 from the
    repository's `ngram/` folder, its vision encoder `mmproj-Qwen4-35B-A3B-BF16.gguf` from the root, and the same draft
-   layer file from UD-Q6_K_XL's repository; Glimmer-Q8_0 and Glimmer-UD-Q4_K_XL: the one file and the block drafter
-   `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 2.96 GB, from `dflash/`) in `--models DIR` (default
+   layer file from UD-Q6_K_XL's repository; Glimmer-Q8_0: the one file and the block drafter
+   `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 2.96 GB, from `dflash/`; Glimmer-UD-Q4_K_XL: the one file) in `--models DIR` (default
    `PREFIX/share/torch/models`). A shard already there is verified in place; a missing one is
    downloaded from the repository and revision [model-files.md](model-files.md) gives for it with `curl --fail
    --location --continue-at -` into `NAME.part`, which a later run resumes. Before the first download, one check
@@ -52,9 +52,12 @@ Without `--quant`, the installer uses the model file it installed last (it write
    checked file's hash, size and time, and the server never hashes the 83.6 GB again. `HF_TOKEN`, when set, goes to
    Hugging Face as a bearer token through a file descriptor; it is never printed or put on a command line.
    `HF_ENDPOINT`, when set, replaces `https://huggingface.co` for the shards (a mirror).
-6. **draft**: for the Qwen4-35B-A3B and Muse Glimmer files nothing: their draft file is one the models step
+6. **draft**: for the Qwen4-35B-A3B files and Glimmer-Q8_0 nothing: their draft file is one the models step
    downloaded (Qwen's updated multi-token-prediction block; Muse Glimmer's block drafter), which the launcher passes
-   as `--draft`. For the Qwen3.8 files it builds the draft-layer file on this machine with
+   as `--draft`. For Glimmer-UD-Q4_K_XL it downloads the repository's BF16 block drafter
+   (`dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf`, 5.56 GB, resumable, sha256 checked) and builds
+   `PREFIX/share/torch/draft/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (1.63 GB) from it with
+   `tools/make_glimmer_draft.py` in the environment below, then deletes the BF16 file. For the Qwen3.8 files it builds the draft-layer file on this machine with
    `tools/make_draft.py` (numpy pinned with hashes in `scripts/draft-requirements.txt`, its own environment in
    `PREFIX/share/torch/draft-venv`): it reads the 31 `mtp.*` tensors of `Qwen/Qwen3.8-Flash-Next` by range requests
    (5.2 GB), checks that BF16 intermediate's sha256 before quantizing, writes `PREFIX/share/torch/draft/draft-iq4.gguf`,

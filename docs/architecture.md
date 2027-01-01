@@ -698,7 +698,7 @@ src/
   api/         C API used by the server and the tools (include/torch_engine.h, libtorch_engine.so)
 server/torch_server/   OpenAI-compatible HTTP server (Python, over the C API; tokenizer and chat template live
                        here; the package is never named `torch`, a name a widely used Python package already takes)
-tools/         inspect, bench, compare, make_draft
+tools/         inspect, bench, compare, make_draft, make_glimmer_draft
 tests/         unit, fuzz, kernel parity, model parity
 bench/         workloads, kernel microbenchmarks, results/<date>-<commit>.json
 ```
